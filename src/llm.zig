@@ -1,6 +1,6 @@
-//! OpenAI-compatible chat-completions client. Non-streaming; one
-//! round-trip per turn. The base URL is configurable so any
-//! OpenAI-shaped gateway works (LiteLLM, Ollama, llama.cpp, vLLM).
+//! OpenAI-compatible chat-completions client, SSE streaming only. The
+//! base URL is configurable so any OpenAI-shaped gateway works (LiteLLM,
+//! Ollama, llama.cpp, vLLM, NIM).
 const std = @import("std");
 const model = @import("model.zig");
 
@@ -10,10 +10,6 @@ pub const Config = struct {
     base_url: []const u8 = default_base_url,
     api_key: []const u8 = "",
     model: []const u8 = "gpt-4o-mini",
-    /// Per-request timeout.
-    timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(120_000), .clock = .boot } },
-    /// Maximum response body bytes accepted.
-    max_body: std.Io.Limit = .limited(8 * 1024 * 1024),
     temperature: f64 = 0.0,
     /// Retries on transient 429/503 before giving up.
     max_retries: usize = 8,
@@ -21,6 +17,8 @@ pub const Config = struct {
     retry_base_ms: i64 = 2000,
     /// Cap on a single backoff delay.
     retry_max_ms: i64 = 30_000,
+    /// Trace the transport to stderr (ZIGHARNESS_DEBUG).
+    debug: bool = false,
 };
 
 pub const Tool = struct {
@@ -43,20 +41,40 @@ pub const Reply = struct {
     content: []const u8,
     tool_calls: []ToolCall,
     finish_reason: []const u8,
-    /// The raw tool_calls array JSON, for verbatim transcript replay.
+    /// The tool_calls array as JSON, for verbatim transcript replay.
     tool_calls_json: []const u8,
 };
 
 pub const Error = error{
     HttpStatus,
     BadJson,
-    OutOfMemory,
-} || std.http.Client.FetchError || std.Io.Writer.Error;
+    Interrupted,
+    ReadFailed,
+    StreamTooLong,
+    UnsupportedCompressionMethod,
+} || std.http.Client.RequestError || std.http.Client.Request.ReceiveHeadError || std.Io.Writer.Error;
 
-// ---- Wire types (snake_case mirrors the API; std.json maps field names
-// ---- verbatim so no rename machinery is needed).
+/// Callbacks for one streaming call. All run synchronously on the caller's
+/// thread, inside `stream`.
+pub const Handler = struct {
+    ctx: *anyopaque = undefined,
+    /// Each text delta, in order. Never called when the model only calls tools.
+    on_text: *const fn (ctx: *anyopaque, text: []const u8) void = ignoreText,
+    /// Progress for a busy indicator: "retry 2/8", "HTTP 503".
+    on_status: *const fn (ctx: *anyopaque, msg: []const u8) void = ignoreStatus,
+    /// Polled between chunks and throughout retry sleeps so a UI can
+    /// redraw and the caller can abort.
+    tick: *const fn (ctx: *anyopaque) error{Interrupted}!void = ignoreTick,
+
+    fn ignoreText(_: *anyopaque, _: []const u8) void {}
+    fn ignoreStatus(_: *anyopaque, _: []const u8) void {}
+    fn ignoreTick(_: *anyopaque) error{Interrupted}!void {}
+};
+
+// ---- Wire types (snake_case mirrors the API).
 
 const WireToolCall = struct {
+    index: u32 = 0,
     id: []const u8 = "",
     type: []const u8 = "",
     function: struct {
@@ -65,15 +83,15 @@ const WireToolCall = struct {
     } = .{},
 };
 
-const WireMessage = struct {
-    role: []const u8 = "assistant",
+const WireDelta = struct {
+    role: ?[]const u8 = null,
     content: ?[]const u8 = null,
     tool_calls: ?[]WireToolCall = null,
 };
 
 const WireChoice = struct {
-    index: i64 = 0,
-    message: WireMessage = .{},
+    index: u32 = 0,
+    delta: WireDelta = .{},
     finish_reason: ?[]const u8 = null,
 };
 
@@ -84,7 +102,7 @@ const WireError = struct {
     code: ?std.json.Value = null,
 };
 
-const WireResponse = struct {
+const WireChunk = struct {
     choices: []WireChoice = &.{},
     // `error` is a keyword; @"..." keeps the wire name intact.
     @"error": ?WireError = null,
@@ -92,10 +110,9 @@ const WireResponse = struct {
 
 // ---- Request building.
 
-/// Serialize the transcript plus tools as a chat-completions request
-/// body. Messages are replayed verbatim from stored JSON where the
-/// caller supplies it (assistant-with-tool-calls and tool results);
-/// plain user text is built here.
+/// Serialize the transcript plus tools as a streaming chat-completions
+/// request body. Messages are replayed verbatim from stored JSON where the
+/// caller supplies it (assistant-with-tool-calls and tool results).
 pub fn buildRequestBody(
     alloc: std.mem.Allocator,
     cfg: Config,
@@ -108,8 +125,7 @@ pub fn buildRequestBody(
 
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(cfg.model, .{}, w);
-    try w.print(",\"temperature\":{d}", .{cfg.temperature});
-    try w.writeAll(",\"messages\":[");
+    try w.print(",\"temperature\":{d},\"stream\":true,\"messages\":[", .{cfg.temperature});
     for (transcript, 0..) |m, i| {
         if (i > 0) try w.writeByte(',');
         try writeMessage(w, m);
@@ -156,131 +172,258 @@ fn writeMessage(w: *std.Io.Writer, m: model.Message) std.Io.Writer.Error!void {
     try w.writeByte('}');
 }
 
-// ---- Response parsing.
+// ---- Stream assembly.
 
-/// Parse a chat-completions response body. Returned slices are
-/// allocated from `alloc` (independent of `body`).
-pub fn parseResponse(alloc: std.mem.Allocator, body: []const u8) Error!Reply {
-    const parsed = std.json.parseFromSliceLeaky(WireResponse, alloc, body, .{
-        .ignore_unknown_fields = true,
-    }) catch return error.BadJson;
-    if (parsed.@"error") |e| {
-        std.debug.print("llm: api error {s}: {s}\n", .{ e.type, e.message });
-        return error.HttpStatus;
+/// Assembles streamed chunks into one Reply. Pure: feed it the `data:`
+/// payload of each SSE event (everything except `[DONE]`).
+pub const Accumulator = struct {
+    content: std.ArrayList(u8) = .empty,
+    /// Indexed by the wire `index`; names and arguments arrive as
+    /// fragments and are concatenated.
+    calls: std.ArrayList(Call) = .empty,
+    finish_reason: ?[]const u8 = null,
+
+    const Call = struct {
+        id: []const u8 = "",
+        name: std.ArrayList(u8) = .empty,
+        arguments: std.ArrayList(u8) = .empty,
+    };
+
+    pub fn deinit(self: *Accumulator, alloc: std.mem.Allocator) void {
+        self.content.deinit(alloc);
+        for (self.calls.items) |*c| {
+            alloc.free(c.id);
+            c.name.deinit(alloc);
+            c.arguments.deinit(alloc);
+        }
+        self.calls.deinit(alloc);
+        if (self.finish_reason) |f| alloc.free(f);
+        self.* = .{};
     }
-    if (parsed.choices.len == 0) return error.BadJson;
-    const choice = parsed.choices[0];
 
-    var calls_aw: std.Io.Writer.Allocating = .init(alloc);
-    errdefer calls_aw.deinit();
-    var calls = std.ArrayList(ToolCall).empty;
-    errdefer calls.deinit(alloc);
-    if (choice.message.tool_calls) |tc| {
-        try calls_aw.writer.writeAll("[");
-        for (tc, 0..) |c, i| {
-            if (i > 0) try calls_aw.writer.writeByte(',');
-            try calls_aw.writer.writeAll("{\"id\":");
-            try std.json.Stringify.value(c.id, .{}, &calls_aw.writer);
-            try calls_aw.writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
-            try std.json.Stringify.value(c.function.name, .{}, &calls_aw.writer);
-            try calls_aw.writer.writeAll(",\"arguments\":");
-            try std.json.Stringify.value(c.function.arguments, .{}, &calls_aw.writer);
-            try calls_aw.writer.writeAll("}}");
+    /// Feed one chunk. Returns the first choice's content delta (allocated
+    /// from `alloc`) so the caller can forward it, or null.
+    pub fn feed(self: *Accumulator, alloc: std.mem.Allocator, chunk_json: []const u8) Error!?[]const u8 {
+        const chunk = std.json.parseFromSliceLeaky(WireChunk, alloc, chunk_json, .{
+            .ignore_unknown_fields = true,
+        }) catch return error.BadJson;
+        if (chunk.@"error") |e| {
+            std.debug.print("llm: api error {s}: {s}\n", .{ e.type, e.message });
+            return error.HttpStatus;
+        }
+        if (chunk.choices.len == 0) return null; // usage-only trailer
+        const choice = chunk.choices[0];
+        if (choice.finish_reason) |f| {
+            if (self.finish_reason) |old| alloc.free(old);
+            self.finish_reason = try alloc.dupe(u8, f);
+        }
+        if (choice.delta.tool_calls) |tcs| {
+            for (tcs) |tc| try self.feedCall(alloc, tc);
+        }
+        const text = choice.delta.content orelse return null;
+        try self.content.appendSlice(alloc, text);
+        return try alloc.dupe(u8, text);
+    }
+
+    fn feedCall(self: *Accumulator, alloc: std.mem.Allocator, tc: WireToolCall) Error!void {
+        const idx: usize = tc.index;
+        while (self.calls.items.len <= idx) try self.calls.append(alloc, .{});
+        const call = &self.calls.items[idx];
+        if (tc.id.len > 0 and call.id.len == 0) call.id = try alloc.dupe(u8, tc.id);
+        if (tc.function.name.len > 0) try call.name.appendSlice(alloc, tc.function.name);
+        if (tc.function.arguments.len > 0) try call.arguments.appendSlice(alloc, tc.function.arguments);
+    }
+
+    /// The assembled reply. The accumulator is left empty.
+    pub fn finish(self: *Accumulator, alloc: std.mem.Allocator) Error!Reply {
+        var calls: std.ArrayList(ToolCall) = .empty;
+        errdefer calls.deinit(alloc);
+        var json_aw: std.Io.Writer.Allocating = .init(alloc);
+        errdefer json_aw.deinit();
+        try json_aw.writer.writeAll("[");
+        for (self.calls.items, 0..) |c, i| {
+            if (i > 0) try json_aw.writer.writeByte(',');
+            // A call with no id cannot be answered; some gateways omit it
+            // on fragments, never on the first chunk.
+            const id = if (c.id.len > 0) c.id else "call_0";
+            try json_aw.writer.writeAll("{\"id\":");
+            try std.json.Stringify.value(id, .{}, &json_aw.writer);
+            try json_aw.writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+            try std.json.Stringify.value(c.name.items, .{}, &json_aw.writer);
+            try json_aw.writer.writeAll(",\"arguments\":");
+            try std.json.Stringify.value(c.arguments.items, .{}, &json_aw.writer);
+            try json_aw.writer.writeAll("}}");
             try calls.append(alloc, .{
-                .id = try alloc.dupe(u8, c.id),
-                .name = try alloc.dupe(u8, c.function.name),
-                .arguments_json = try alloc.dupe(u8, c.function.arguments),
+                .id = id,
+                .name = try alloc.dupe(u8, c.name.items),
+                .arguments_json = try alloc.dupe(u8, c.arguments.items),
             });
         }
-        try calls_aw.writer.writeAll("]");
-    } else {
-        try calls_aw.writer.writeAll("[]");
+        try json_aw.writer.writeAll("]");
+        const reply = Reply{
+            .content = try self.content.toOwnedSlice(alloc),
+            .tool_calls = try calls.toOwnedSlice(alloc),
+            .finish_reason = self.finish_reason orelse "",
+            .tool_calls_json = try json_aw.toOwnedSlice(),
+        };
+        self.calls.clearRetainingCapacity();
+        self.finish_reason = null;
+        return reply;
     }
-
-    return .{
-        .content = try alloc.dupe(u8, choice.message.content orelse ""),
-        .tool_calls = try calls.toOwnedSlice(alloc),
-        .finish_reason = try alloc.dupe(u8, choice.finish_reason orelse ""),
-        .tool_calls_json = try calls_aw.toOwnedSlice(),
-    };
-}
+};
 
 // ---- Transport.
 
-/// One chat-completions round-trip, retrying on transient 429/503
-/// with linear backoff (NIM's free tier throttles bursts).
-pub fn complete(
+/// Status of the most recent request (for retry classification).
+threadlocal var last_status: u16 = 0;
+
+/// One streaming round-trip, retrying on transient 429/503 with
+/// exponential backoff. Retries only ever happen before the first chunk
+/// (status errors), so text already delivered is never repeated.
+pub fn stream(
     alloc: std.mem.Allocator,
     io: std.Io,
     cfg: Config,
     transcript: []const model.Message,
     tools: []const Tool,
+    handler: Handler,
 ) Error!Reply {
+    const body = try buildRequestBody(alloc, cfg, transcript, tools);
+    defer alloc.free(body);
+
+    const url = try std.fmt.allocPrint(alloc, "{s}/chat/completions", .{cfg.base_url});
+    defer alloc.free(url);
+    const uri = std.Uri.parse(url) catch |e| {
+        std.debug.print("llm: bad base url {s}: {s}\n", .{ cfg.base_url, @errorName(e) });
+        return error.HttpStatus;
+    };
+    const auth = try std.fmt.allocPrint(alloc, "Bearer {s}", .{cfg.api_key});
+    defer alloc.free(auth);
+
     var attempt: usize = 0;
     while (true) {
         attempt += 1;
-        return completeOnce(alloc, io, cfg, transcript, tools) catch |e| {
-            const transient = e == error.HttpStatus and last_status == 429 or e == error.HttpStatus and last_status == 503;
+        return streamOnce(alloc, io, uri, auth, body, handler, cfg) catch |e| {
+            const transient = e == error.HttpStatus and (last_status == 429 or last_status == 503);
             if (!transient or attempt >= cfg.max_retries) return e;
             const scale: u6 = @intCast(@min(attempt - 1, 16));
             const delay_ms: i64 = @min(cfg.retry_base_ms << scale, cfg.retry_max_ms);
-            std.debug.print("llm: HTTP {d}, retrying in {d}ms ({d}/{d})\n", .{ last_status, delay_ms, attempt, cfg.max_retries });
-            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(delay_ms), .clock = .boot } }).sleep(io) catch {};
+            var buf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "retry {d}/{d} after HTTP {d}", .{ attempt, cfg.max_retries, last_status }) catch "retrying";
+            handler.on_status(handler.ctx, msg);
+            try sleepSlices(io, delay_ms, handler);
             continue;
         };
     }
 }
 
-/// Status of the most recent request (for retry classification).
-threadlocal var last_status: u16 = 0;
+/// Sleep in short slices so `tick` keeps running and Ctrl-C stays live.
+fn sleepSlices(io: std.Io, total_ms: i64, handler: Handler) Error!void {
+    var remaining = total_ms;
+    const slice_ms: i64 = 100;
+    while (remaining > 0) {
+        try handler.tick(handler.ctx);
+        const step = @min(remaining, slice_ms);
+        (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(step), .clock = .boot } }).sleep(io) catch {};
+        remaining -= step;
+    }
+}
 
-fn completeOnce(
+fn streamOnce(
     alloc: std.mem.Allocator,
     io: std.Io,
+    uri: std.Uri,
+    auth: []const u8,
+    body: []u8,
+    handler: Handler,
     cfg: Config,
-    transcript: []const model.Message,
-    tools: []const Tool,
 ) Error!Reply {
-    const body = try buildRequestBody(alloc, cfg, transcript, tools);
-    defer alloc.free(body);
-
-    var url_buf: [512]u8 = undefined;
-    const url = std.fmt.bufPrint(&url_buf, "{s}/chat/completions", .{cfg.base_url}) catch return error.HttpStatus;
-
-    var auth_buf: [256]u8 = undefined;
-    const auth = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{cfg.api_key}) catch return error.HttpStatus;
-
     var client: std.http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
 
-    var response_aw: std.Io.Writer.Allocating = .init(alloc);
-    errdefer response_aw.deinit();
-
-    const result = client.fetch(.{
-        .location = .{ .url = url },
-        .method = .POST,
-        .payload = body,
-        .response_writer = &response_aw.writer,
+    var req = try std.http.Client.request(&client, .POST, uri, .{
+        .redirect_behavior = .unhandled,
         .extra_headers = &.{
             .{ .name = "authorization", .value = auth },
             .{ .name = "content-type", .value = "application/json" },
+            .{ .name = "accept", .value = "text/event-stream" },
         },
         .keep_alive = false,
-    }) catch |e| {
-        std.debug.print("llm: request failed: {s}\n", .{@errorName(e)});
-        return e;
-    };
-    last_status = @backingInt(result.status);
-    if (result.status != .ok) {
-        const got = response_aw.written();
-        // Keep the diagnostic on one line: the error body is ours to mutate.
-        for (got) |*c| {
+    });
+    defer req.deinit();
+
+    req.transfer_encoding = .{ .content_length = body.len };
+    try req.sendBodyComplete(body);
+    if (cfg.debug) std.debug.print("llm: request sent ({d} bytes), awaiting head\n", .{body.len});
+
+    var response = try req.receiveHead(&.{});
+    last_status = @intFromEnum(response.head.status);
+    if (cfg.debug) std.debug.print("llm: head status={d} type={s} encoding={s} transfer={s}\n", .{
+        @intFromEnum(response.head.status),
+        response.head.content_type orelse "-",
+        @tagName(response.head.content_encoding),
+        @tagName(response.head.transfer_encoding),
+    });
+    if (response.head.status != .ok) {
+        var tb: [4096]u8 = undefined;
+        const r = response.reader(&tb);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        r.appendRemainingUnlimited(alloc, &text) catch {};
+        for (text.items) |*c| {
             if (c.* == '\n') c.* = ' ';
         }
-        const snippet = got[0..@min(got.len, 512)];
-        std.debug.print("llm: HTTP {d}: {s}\n", .{ @backingInt(result.status), snippet });
+        const snippet = text.items[0..@min(text.items.len, 512)];
+        var buf: [600]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "HTTP {d}: {s}", .{ @intFromEnum(response.head.status), snippet }) catch "HTTP error";
+        handler.on_status(handler.ctx, msg);
         return error.HttpStatus;
     }
 
-    return parseResponse(alloc, response_aw.written());
+    // A single SSE line (one JSON chunk, possibly carrying a large
+    // arguments fragment) must fit the reader's buffer.
+    const transfer_buffer = try alloc.alloc(u8, 256 * 1024);
+    defer alloc.free(transfer_buffer);
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try alloc.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try alloc.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    defer if (decompress_buffer.len > 0) alloc.free(decompress_buffer);
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(transfer_buffer, &decompress, decompress_buffer);
+
+    var acc: Accumulator = .{};
+    defer acc.deinit(alloc);
+    var lines: usize = 0;
+    const started_ms = zomDebugClock(io);
+    while (true) {
+        try handler.tick(handler.ctx);
+        // NOT takeDelimiterExclusive: it tosses only the line, never the
+        // delimiter, so the next call finds a zero-length line at the seek
+        // position and spins forever. `takeDelimiter` consumes both.
+        const line = reader.takeDelimiter('\n') catch |e| switch (e) {
+            error.ReadFailed => return if (response.bodyErr()) |be| mapBodyError(be) else error.ReadFailed,
+            else => |other| return other,
+        } orelse break;
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        if (cfg.debug and lines < 400) {
+            lines += 1;
+            std.debug.print("llm: +{d}ms line {d} ({d} bytes): {s}\n", .{ zomDebugClock(io) - started_ms, lines, line.len, trimmed[0..@min(trimmed.len, 90)] });
+        }
+        if (!std.mem.startsWith(u8, trimmed, "data:")) continue;
+        const data = std.mem.trim(u8, trimmed[5..], " ");
+        if (std.mem.eql(u8, data, "[DONE]")) break;
+        if (try acc.feed(alloc, data)) |delta| handler.on_text(handler.ctx, delta);
+    }
+    return acc.finish(alloc);
+}
+
+fn mapBodyError(_: std.http.Reader.BodyError) Error {
+    return error.ReadFailed;
+}
+
+fn zomDebugClock(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .real).toMilliseconds();
 }

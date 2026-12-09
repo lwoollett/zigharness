@@ -6,6 +6,7 @@ const model = @import("model.zig");
 const llm = @import("llm.zig");
 const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
+const term = @import("term.zig");
 
 // ---- llm.zig
 
@@ -28,6 +29,7 @@ test "buildRequestBody: replays tool_calls verbatim and tool results carry their
 
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
     try testing.expectEqualStrings("m", v.object.get("model").?.string);
+    try testing.expect(v.object.get("stream").?.bool);
     const msgs = v.object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 3), msgs.len);
     try testing.expectEqualStrings("hi \"quoted\" \\ end", msgs[0].object.get("content").?.string);
@@ -44,38 +46,72 @@ test "buildRequestBody: no tools means no tools key" {
     try testing.expect(v.object.get("tools") == null);
 }
 
-test "parseResponse: plain content reply" {
-    var arena = testArena();
-    defer arena.deinit();
-    const r = try llm.parseResponse(arena.allocator(), "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}");
-    try testing.expectEqualStrings("pong", r.content);
-    try testing.expectEqual(@as(usize, 0), r.tool_calls.len);
-    try testing.expectEqualStrings("stop", r.finish_reason);
-    try testing.expectEqualStrings("[]", r.tool_calls_json);
-}
+// ---- llm.zig: stream assembly (chunk shapes recorded from NIM).
 
-test "parseResponse: tool_calls reply yields typed calls and an ARRAY for replay" {
+test "Accumulator: reasoning, text, tool_calls and the usage trailer" {
     var arena = testArena();
     defer arena.deinit();
-    // Includes vendor extras (reasoning_content) that must be ignored.
-    const body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"...\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}";
-    const r = try llm.parseResponse(arena.allocator(), body);
+    const a = arena.allocator();
+    var acc = llm.Accumulator{};
+    defer acc.deinit(a);
+
+    try testing.expect((try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"I\"},\"finish_reason\":null}]}")) == null);
+    try testing.expectEqualStrings("Hi there, friend.", (try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi there, friend.\"},\"finish_reason\":null}]}")).?);
+    try testing.expect((try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-c940\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"/etc/hosts\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}")) == null);
+    try testing.expect((try acc.feed(a, "{\"choices\":[],\"usage\":{\"prompt_tokens\":179}}")) == null);
+
+    const r = try acc.finish(a);
+    try testing.expectEqualStrings("Hi there, friend.", r.content);
+    try testing.expectEqualStrings("tool_calls", r.finish_reason);
     try testing.expectEqual(@as(usize, 1), r.tool_calls.len);
-    try testing.expectEqualStrings("call_1", r.tool_calls[0].id);
-    try testing.expectEqualStrings("bash", r.tool_calls[0].name);
-    try testing.expectEqualStrings("{\"command\":\"ls\"}", r.tool_calls[0].arguments_json);
+    try testing.expectEqualStrings("call-c940", r.tool_calls[0].id);
+    try testing.expectEqualStrings("read", r.tool_calls[0].name);
+    try testing.expectEqualStrings("{\"path\":\"/etc/hosts\"}", r.tool_calls[0].arguments_json);
     // The replay blob must be the array itself. A whole message object
     // here was the live 400: "invalid type: map, expected a sequence".
     try testing.expect(r.tool_calls_json[0] == '[');
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), r.tool_calls_json, .{});
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, r.tool_calls_json, .{});
     try testing.expectEqual(@as(usize, 1), v.array.items.len);
 }
 
-test "parseResponse: API error body and empty choices are distinct errors" {
+test "Accumulator: fragmented tool-call names and arguments reassemble by index" {
     var arena = testArena();
     defer arena.deinit();
-    try testing.expectError(error.HttpStatus, llm.parseResponse(arena.allocator(), "{\"error\":{\"message\":\"overloaded\",\"type\":\"Overloaded\",\"code\":503}}"));
-    try testing.expectError(error.BadJson, llm.parseResponse(arena.allocator(), "{\"choices\":[]}"));
+    const a = arena.allocator();
+    var acc = llm.Accumulator{};
+    defer acc.deinit(a);
+
+    // The first fragment carries the id and a name prefix; later ones
+    // carry only arguments, and a second call arrives in the same chunk.
+    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ed\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}" );
+    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"it\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\"}}]},\"finish_reason\":null}]}" );
+    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"oldText\\\":\\\"x\\\"}\"}},{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}" );
+
+    const r = try acc.finish(a);
+    try testing.expectEqual(@as(usize, 2), r.tool_calls.len);
+    try testing.expectEqualStrings("call_1", r.tool_calls[0].id);
+    try testing.expectEqualStrings("edit", r.tool_calls[0].name);
+    try testing.expectEqualStrings("{\"path\":\"a.txt\",\"oldText\":\"x\"}", r.tool_calls[0].arguments_json);
+    try testing.expectEqualStrings("call_2", r.tool_calls[1].id);
+    try testing.expectEqualStrings("bash", r.tool_calls[1].name);
+}
+
+test "Accumulator: in-stream error chunk is HttpStatus; no chunks is an empty reply" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var acc = llm.Accumulator{};
+    defer acc.deinit(a);
+    try testing.expectError(error.HttpStatus, acc.feed(a, "{\"error\":{\"message\":\"overloaded\",\"type\":\"Overloaded\",\"code\":503}}"));
+    try testing.expectError(error.BadJson, acc.feed(a, "not json"));
+
+    var empty = llm.Accumulator{};
+    defer empty.deinit(a);
+    const r = try empty.finish(a);
+    try testing.expectEqualStrings("", r.content);
+    try testing.expectEqual(@as(usize, 0), r.tool_calls.len);
+    try testing.expectEqualStrings("", r.finish_reason);
+    try testing.expectEqualStrings("[]", r.tool_calls_json);
 }
 
 // ---- tools.zig
@@ -184,4 +220,146 @@ test "two sessions list newest-first and each keeps its own turns" {
     try testing.expectEqual(s1, list[1].serial);
     try testing.expectEqual(@as(usize, 1), list[1].turn_count);
     try testing.expectEqual(@as(usize, 0), list[0].turn_count);
+}
+
+// ---- term.zig
+
+fn decode(a: std.mem.Allocator, dec: *term.KeyDecoder, out: *std.ArrayList(term.Key), chunks: []const []const u8) !void {
+    for (chunks) |c| try dec.feed(a, c, out);
+}
+
+fn freeKeys(a: std.mem.Allocator, keys: *std.ArrayList(term.Key)) void {
+    for (keys.items) |k| {
+        if (k == .paste) a.free(k.paste);
+    }
+    keys.deinit(a);
+}
+
+test "KeyDecoder: text, enter, ctrl-j, backspace and control keys" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dec = term.KeyDecoder{};
+    defer dec.deinit(a);
+    var keys: std.ArrayList(term.Key) = .empty;
+    try decode(a, &dec, &keys, &.{ "hi\r\n\x7f\x01\x1a" });
+    defer freeKeys(a, &keys);
+    const k = keys.items;
+    try testing.expectEqual(@as(usize, 7), k.len);
+    try testing.expectEqual(@as(u21, 'h'), k[0].char);
+    try testing.expectEqual(@as(u21, 'i'), k[1].char);
+    try testing.expectEqual(term.Key.enter, k[2]);
+    // \n is Ctrl-J, deliberately distinct from Enter (\r): a newline in
+    // the prompt rather than submit.
+    try testing.expectEqual(@as(u8, 'j'), k[3].ctrl);
+    try testing.expectEqual(term.Key.backspace, k[4]);
+    try testing.expectEqual(@as(u8, 'a'), k[5].ctrl);
+    try testing.expectEqual(@as(u8, 'z'), k[6].ctrl);
+}
+
+test "KeyDecoder: UTF-8 split across reads is one code point" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dec = term.KeyDecoder{};
+    defer dec.deinit(a);
+    var keys: std.ArrayList(term.Key) = .empty;
+    // "é" = C3 A9 arrives one byte per read; then an intact 4-byte emoji.
+    try decode(a, &dec, &keys, &.{ "\xc3", "\xa9", "\xf0\x9f\x98\x80" });
+    defer freeKeys(a, &keys);
+    try testing.expectEqual(@as(usize, 2), keys.items.len);
+    try testing.expectEqual(@as(u21, 0xE9), keys.items[0].char);
+    try testing.expectEqual(@as(u21, 0x1F600), keys.items[1].char);
+}
+
+test "KeyDecoder: CSI sequences, including one split across reads, and a lone ESC" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dec = term.KeyDecoder{};
+    defer dec.deinit(a);
+    var keys: std.ArrayList(term.Key) = .empty;
+    defer freeKeys(a, &keys);
+    try decode(a, &dec, &keys, &.{"\x1b[A\x1b[3~\x1b[H\x1b[F\x1b["});
+    try testing.expectEqual(@as(usize, 4), keys.items.len);
+    try testing.expectEqual(term.Key.up, keys.items[0]);
+    try testing.expectEqual(term.Key.delete, keys.items[1]);
+    try testing.expectEqual(term.Key.home, keys.items[2]);
+    try testing.expectEqual(term.Key.end, keys.items[3]);
+    // The dangling "ESC [" completes with the next read.
+    try dec.feed(a, "C", &keys);
+    try testing.expectEqual(@as(usize, 5), keys.items.len);
+    try testing.expectEqual(term.Key.right, keys.items[4]);
+    // ESC alone is only settled once nothing follows it.
+    try dec.feed(a, "\x1b", &keys);
+    try testing.expectEqual(@as(usize, 5), keys.items.len);
+    try dec.poll(a, &keys);
+    try testing.expectEqual(term.Key.esc, keys.items[5]);
+    try dec.feed(a, "\x1b\r", &keys);
+    try testing.expectEqual(term.Key.alt_enter, keys.items[6]);
+}
+
+test "KeyDecoder: bracketed paste is one payload even when split across reads" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dec = term.KeyDecoder{};
+    defer dec.deinit(a);
+    var keys: std.ArrayList(term.Key) = .empty;
+    defer freeKeys(a, &keys);
+    try decode(a, &dec, &keys, &.{ "\x1b[200~two\r\nli", "nes\x1b[201~x" });
+    try testing.expectEqual(@as(usize, 2), keys.items.len);
+    try testing.expectEqualStrings("two\r\nlines", keys.items[0].paste);
+    try testing.expectEqual(@as(u21, 'x'), keys.items[1].char);
+}
+
+test "Input: motion is by code point; kill-word and history behave" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var in = term.Input{};
+    defer in.deinit(a);
+
+    try in.insert(a, "h\xc3\xa9llo");
+    try testing.expectEqual(@as(usize, 6), in.cursor);
+    in.cursor = 0;
+    in.right();
+    try testing.expectEqual(@as(usize, 1), in.cursor);
+    in.right();
+    try testing.expectEqual(@as(usize, 3), in.cursor); // over the 2-byte é
+    in.backspace();
+    try testing.expectEqualStrings("hllo", in.buf.items); // é removed
+
+    in.clear();
+    try in.insert(a, "one two  three");
+    in.killWordBefore();
+    try testing.expectEqualStrings("one two  ", in.buf.items);
+    in.killWordBefore();
+    try testing.expectEqualStrings("one ", in.buf.items);
+
+    in.clear();
+    try in.insert(a, "first");
+    const first = try in.take(a);
+    try testing.expectEqualStrings("first", first);
+    try testing.expectEqual(@as(usize, 0), in.buf.items.len);
+    try in.insert(a, "draft");
+    try in.historyUp(a);
+    try testing.expectEqualStrings("first", in.buf.items);
+    in.historyDown();
+    try testing.expectEqualStrings("draft", in.buf.items);
+}
+
+test "windowing counts code points and follows the cursor" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(usize, 3), term.columnsBefore("a\xc3\xa9\n", 4));
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try testing.expectEqual(@as(usize, 4), try term.writeWindowed(&aw.writer, "hello world", 6, 4));
+    try testing.expectEqualStrings("worl", aw.written());
+
+    var aw2: std.Io.Writer.Allocating = .init(a);
+    _ = try term.writeWindowed(&aw2.writer, "a\nb", 0, 10);
+    try testing.expectEqualStrings("a⏎b", aw2.written());
 }

@@ -4,5 +4,8 @@ test {
     _ = @import("llm.zig");
     _ = @import("tools.zig");
     _ = @import("store.zig");
+    _ = @import("agent.zig");
+    _ = @import("term.zig");
+    _ = @import("tui.zig");
     _ = @import("harness_test.zig");
 }

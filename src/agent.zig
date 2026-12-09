@@ -1,0 +1,238 @@
+//! The agent loop, UI-agnostic. One turn is one user prompt driven to a
+//! final answer, emitting events to a Sink so a CLI, a TUI or a test can
+//! render it however it likes. Run it on whichever thread suits the UI.
+const std = @import("std");
+const zom = @import("zom");
+const model = @import("model.zig");
+const llm = @import("llm.zig");
+const tools = @import("tools.zig");
+const store_mod = @import("store.zig");
+
+pub const tool_defs: []const llm.Tool = &.{
+    .{ .name = "read", .description = "Read a file from disk. Returns numbered lines.", .parameters_json = tools.read_schema },
+    .{ .name = "bash", .description = "Run a shell command via bash -c and return stdout, stderr and the exit code.", .parameters_json = tools.bash_schema },
+    .{ .name = "edit", .description = "Replace one exact occurrence of oldText with newText in a file.", .parameters_json = tools.edit_schema },
+    .{ .name = "write", .description = "Create or overwrite a file with the given content.", .parameters_json = tools.write_schema },
+};
+
+pub const Event = union(enum) {
+    /// The user's prompt, as accepted.
+    prompt: []const u8,
+    /// Assistant text delta, in order.
+    text: []const u8,
+    /// The assistant message is complete (final answer, or tool calls follow).
+    text_end: void,
+    tool_start: struct { name: []const u8, summary: []const u8 },
+    tool_end: struct { name: []const u8, summary: []const u8, failed: bool },
+    /// Progress for a busy indicator: "thinking…", "retry 2/8", "bash".
+    status: []const u8,
+    /// A turn was persisted; `turns` is the session's new turn count.
+    persisted: struct { turns: i64 },
+    /// Cut short by `Turn.interrupt` between steps; the session is resumable.
+    interrupted: void,
+    /// The turn ended in an error; the session is resumable.
+    failed: []const u8,
+};
+
+pub const Sink = struct {
+    ctx: *anyopaque,
+    emit: *const fn (ctx: *anyopaque, ev: Event) anyerror!void,
+};
+
+pub const Turn = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    cfg: llm.Config,
+    store: *store_mod.Store,
+    session_serial: u64,
+    transcript: *[]model.Message,
+    prompt: []const u8,
+    tools_ctx: tools.Context,
+    max_turns: usize = 25,
+    /// Set by a UI between steps to cut the turn short.
+    interrupt: ?*std.atomic.Value(bool) = null,
+    sink: Sink,
+};
+
+/// Drive one user prompt to completion: append it, then loop LLM → tools
+/// until a reply has no tool calls, `max_turns` is hit, or `interrupt` is
+/// set between steps. Each round-trip is persisted before the next LLM
+/// call, so a failure mid-loop leaves a session that resumes.
+pub fn runTurn(t: Turn) !void {
+    const alloc = t.alloc;
+    try appendMessage(t.transcript, alloc, .{ .role = .user, .content = t.prompt });
+    try t.sink.emit(t.sink.ctx, .{ .prompt = t.prompt });
+
+    // The user prompt rides with the first round-trip's persisted turn.
+    var turn_messages: std.ArrayList(model.Message) = .empty;
+    defer turn_messages.deinit(alloc);
+    try turn_messages.append(alloc, .{ .role = .user, .content = t.prompt });
+
+    var round: usize = 0;
+    while (round < t.max_turns) : (round += 1) {
+        if (isInterrupted(&t)) {
+            try persist(&t, turn_messages.items);
+            try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
+            return;
+        }
+        try t.sink.emit(t.sink.ctx, .{ .status = "thinking…" });
+        var hs = HandlerState{ .t = &t };
+        defer hs.partial.deinit(alloc);
+        const reply = llm.stream(alloc, t.io, t.cfg, t.transcript.*, tool_defs, .{
+            .ctx = @ptrCast(&hs),
+            .on_text = HandlerState.onText,
+            .on_status = HandlerState.onStatus,
+            .tick = HandlerState.onTick,
+        }) catch |e| {
+            if (e != error.Interrupted) {
+                try t.sink.emit(t.sink.ctx, .{ .failed = @errorName(e) });
+                return e;
+            }
+            // Aborted mid-stream: keep whatever text arrived, so the
+            // stored transcript matches what the user saw.
+            if (hs.partial.items.len > 0) {
+                const m = model.Message{ .role = .assistant, .content = try alloc.dupe(u8, hs.partial.items) };
+                try appendMessage(t.transcript, alloc, m);
+                try turn_messages.append(alloc, m);
+            }
+            try persist(&t, turn_messages.items);
+            try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
+            return;
+        };
+        try t.sink.emit(t.sink.ctx, .{ .text_end = {} });
+        try appendMessage(t.transcript, alloc, .{
+            .role = .assistant,
+            .content = reply.content,
+            .tool_calls_json = if (reply.tool_calls.len > 0) reply.tool_calls_json else null,
+        });
+        try turn_messages.append(alloc, t.transcript.*[t.transcript.*.len - 1]);
+
+        if (reply.tool_calls.len == 0) {
+            try persist(&t, turn_messages.items);
+            return;
+        }
+
+        for (reply.tool_calls, 0..) |call, i| {
+            if (isInterrupted(&t)) {
+                // Answer the calls we never ran so the stored transcript
+                // stays API-valid: every tool_call id needs a result.
+                for (reply.tool_calls[i..]) |rest| {
+                    const m = model.Message{
+                        .role = .tool,
+                        .content = "[interrupted by user]",
+                        .tool_call_id = rest.id,
+                        .tool_name = rest.name,
+                    };
+                    try appendMessage(t.transcript, alloc, m);
+                    try turn_messages.append(alloc, m);
+                }
+                try persist(&t, turn_messages.items);
+                try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
+                return;
+            }
+            const name = try alloc.dupe(u8, call.name);
+            try t.sink.emit(t.sink.ctx, .{ .tool_start = .{ .name = name, .summary = brief(call.arguments_json) } });
+            const res = tools.dispatch(t.tools_ctx, name, resArgs(call.arguments_json));
+            try t.sink.emit(t.sink.ctx, .{ .tool_end = .{ .name = name, .summary = firstLine(res.text), .failed = res.failed } });
+            const m = model.Message{
+                .role = .tool,
+                .content = res.text,
+                .tool_call_id = call.id,
+                .tool_name = name,
+            };
+            try appendMessage(t.transcript, alloc, m);
+            try turn_messages.append(alloc, m);
+        }
+
+        try persist(&t, turn_messages.items);
+        turn_messages.clearRetainingCapacity();
+    }
+    try t.sink.emit(t.sink.ctx, .{ .failed = "MaxTurns" });
+    return error.MaxTurns;
+}
+
+/// Bridges llm.Handler callbacks to the sink. Lives on the agent's thread.
+const HandlerState = struct {
+    t: *const Turn,
+    partial: std.ArrayList(u8) = .empty,
+
+    fn onText(ctx: *anyopaque, text: []const u8) void {
+        const hs: *HandlerState = @ptrCast(@alignCast(ctx));
+        hs.partial.appendSlice(hs.t.alloc, text) catch {};
+        hs.t.sink.emit(hs.t.sink.ctx, .{ .text = text }) catch {};
+    }
+
+    fn onStatus(ctx: *anyopaque, msg: []const u8) void {
+        const hs: *HandlerState = @ptrCast(@alignCast(ctx));
+        hs.t.sink.emit(hs.t.sink.ctx, .{ .status = msg }) catch {};
+    }
+
+    fn onTick(ctx: *anyopaque) error{Interrupted}!void {
+        const hs: *HandlerState = @ptrCast(@alignCast(ctx));
+        if (isInterrupted(hs.t)) return error.Interrupted;
+    }
+};
+
+fn isInterrupted(t: *const Turn) bool {
+    const flag = t.interrupt orelse return false;
+    return flag.load(.acquire);
+}
+
+fn persist(t: *const Turn, msgs: []const model.Message) !void {
+    const json = try serializeMessages(t.alloc, msgs);
+    defer t.alloc.free(json);
+    const n = try t.store.appendTurn(t.session_serial, json, @intCast(zom.wallClockMillis()));
+    try t.sink.emit(t.sink.ctx, .{ .persisted = .{ .turns = n } });
+}
+
+fn appendMessage(t: *[]model.Message, alloc: std.mem.Allocator, m: model.Message) !void {
+    const old = t.*;
+    const next = try alloc.alloc(model.Message, old.len + 1);
+    @memcpy(next[0..old.len], old);
+    next[old.len] = m;
+    t.* = next;
+}
+
+fn serializeMessages(alloc: std.mem.Allocator, msgs: []const model.Message) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeByte('[');
+    for (msgs, 0..) |m, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"role\":");
+        try std.json.Stringify.value(m.role.name(), .{}, w);
+        try w.writeAll(",\"content\":");
+        try std.json.Stringify.value(m.content, .{}, w);
+        if (m.tool_calls_json) |tc| {
+            try w.writeAll(",\"tool_calls\":");
+            try w.writeAll(tc);
+        }
+        if (m.tool_call_id) |id| {
+            try w.writeAll(",\"tool_call_id\":");
+            try std.json.Stringify.value(id, .{}, w);
+        }
+        if (m.tool_name) |n| {
+            try w.writeAll(",\"name\":");
+            try std.json.Stringify.value(n, .{}, w);
+        }
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+    return aw.toOwnedSlice();
+}
+
+fn resArgs(arguments_json: []const u8) []const u8 {
+    return if (arguments_json.len == 0) "{}" else arguments_json;
+}
+
+/// First line of a tool result, capped: what a busy indicator can show.
+fn firstLine(text: []const u8) []const u8 {
+    const end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+    return text[0..@min(end, 160)];
+}
+
+/// Tool arguments, capped, for a one-line "about to run" display.
+fn brief(arguments_json: []const u8) []const u8 {
+    return arguments_json[0..@min(arguments_json.len, 120)];
+}

@@ -1,0 +1,493 @@
+//! Inline terminal UI. Text streams into the normal terminal, so
+//! scrollback, selection and search keep working; only the live line —
+//! the input prompt when idle, a status/spinner when busy — is redrawn.
+//! The agent runs on a worker thread so the UI never blocks on an LLM
+//! call. When stdin is not a tty the UI degrades to line-driven mode
+//! (`printf 'hi\n/quit\n' | zigharness tui`), which is also the
+//! end-to-end test path.
+const std = @import("std");
+const zom = @import("zom");
+const model = @import("model.zig");
+const llm = @import("llm.zig");
+const tools = @import("tools.zig");
+const store_mod = @import("store.zig");
+const agent = @import("agent.zig");
+const term = @import("term.zig");
+
+const Key = term.Key;
+const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+
+pub const Options = struct {
+    /// Arena the agent thread allocates from (transcript, tool results).
+    session_alloc: std.mem.Allocator,
+    /// Allocator for UI state; never touched by the agent thread.
+    ui_alloc: std.mem.Allocator,
+    io: std.Io,
+    cfg: llm.Config,
+    store: *store_mod.Store,
+    environ: *std.process.Environ.Map,
+    /// Session to continue; null starts a new one. (`resume` is a keyword.)
+    resume_session: ?u64 = null,
+};
+
+/// The agent thread's view of the UI: an event queue plus the interrupt
+/// flag it polls between steps.
+const Shared = struct {
+    alloc: std.mem.Allocator,
+    mutex: zom.Mutex = .{},
+    queue: std.ArrayList(agent.Event) = .empty,
+    interrupt: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.queue.append(self.alloc, ev);
+    }
+};
+
+const Worker = struct {
+    turn: agent.Turn,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn main(w: *Worker) void {
+        agent.runTurn(w.turn) catch {};
+        w.done.store(true, .release);
+    }
+};
+
+const Ui = struct {
+    io: std.Io,
+    session_alloc: std.mem.Allocator,
+    ui_alloc: std.mem.Allocator,
+    cfg: llm.Config,
+    store: *store_mod.Store,
+    environ: *std.process.Environ.Map,
+    /// stdin is a tty: raw keys and a prompt line.
+    raw_in: bool,
+    /// stdout is a tty: spinner and colours.
+    tty_out: bool,
+    colors: bool,
+    shared: Shared,
+    worker: ?std.Thread = null,
+    worker_state: Worker = undefined,
+    session_serial: u64 = 0,
+    transcript: []model.Message = &.{},
+    cwd: []const u8 = "",
+    turns: i64 = 0,
+    busy: bool = false,
+    /// Assistant text is flowing; the live line stays out of its way.
+    streaming: bool = false,
+    /// A status/prompt line is currently on screen.
+    live: bool = false,
+    status: []const u8 = "thinking…",
+    frame: usize = 0,
+    turn_started_ms: i64 = 0,
+    input: term.Input = .{},
+    decoder: term.KeyDecoder = .{},
+    quit: bool = false,
+    dirty: bool = false,
+
+    fn now(self: *Ui) i64 {
+        _ = self;
+        return @intCast(zom.wallClockMillis());
+    }
+
+    fn paint(self: *Ui, code: []const u8) []const u8 {
+        return if (self.colors) code else "";
+    }
+
+    // ---- output
+
+    fn clearLive(self: *Ui) !void {
+        if (!self.live) return;
+        try term.writeOut(self.io, term.ansi.clear_line);
+        self.live = false;
+    }
+
+    /// A fixed line that scrolls into the transcript.
+    fn line(self: *Ui, comptime fmt: []const u8, args: anytype) !void {
+        try self.clearLive();
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        try aw.writer.print(fmt, args);
+        try term.writeOut(self.io, aw.written());
+    }
+
+    fn drawStatus(self: *Ui) !void {
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        try aw.writer.print("{s}{s}{s} {s} ({d}s){s}", .{
+            term.ansi.clear_line,
+            self.paint(term.ansi.dim),
+            spinner[self.frame % spinner.len],
+            self.status,
+            @divTrunc(self.now() - self.turn_started_ms, 1000),
+            self.paint(term.ansi.reset),
+        });
+        try term.writeOut(self.io, aw.written());
+        self.live = true;
+    }
+
+    fn drawPrompt(self: *Ui) !void {
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        try w.print("{s}{s}❯ {s}", .{ term.ansi.clear_line, self.paint(term.ansi.bold ++ term.ansi.magenta), self.paint(term.ansi.reset) });
+        const width = term.terminalWidth() orelse 80;
+        const avail = if (width > 3) width - 3 else 1;
+        const buf = self.input.buf.items;
+        const cur_col = term.columnsBefore(buf, self.input.cursor);
+        const start = if (cur_col >= avail) cur_col - avail + 1 else 0;
+        _ = try term.writeWindowed(w, buf, start, avail);
+        var cbuf: [16]u8 = undefined;
+        try w.writeAll(term.ansi.column(3 + cur_col - start, &cbuf));
+        try term.writeOut(self.io, aw.written());
+        self.live = true;
+    }
+
+    // ---- events from the agent thread
+
+    fn render(self: *Ui, ev: agent.Event) !void {
+        switch (ev) {
+            .prompt => {}, // echoed on submit
+            .text => |t| {
+                try self.clearLive();
+                self.streaming = true;
+                try term.writeOut(self.io, t);
+            },
+            .text_end => {
+                if (self.streaming) try term.writeOut(self.io, "\n");
+                self.streaming = false;
+            },
+            .tool_start => |e| {
+                if (self.streaming) try term.writeOut(self.io, "\n");
+                self.streaming = false;
+                try self.line("{s}[tool {s}] {s}{s}\n", .{ self.paint(term.ansi.dim), e.name, e.summary, self.paint(term.ansi.reset) });
+            },
+            .tool_end => |e| {
+                if (e.failed) try self.line("{s}  ↳ failed: {s}{s}\n", .{ self.paint(term.ansi.red), e.summary, self.paint(term.ansi.reset) });
+            },
+            .status => |s| {
+                self.status = s;
+                if (self.tty_out and !self.streaming) try self.drawStatus();
+            },
+            .persisted => |p| self.turns = p.turns,
+            .interrupted => {
+                try self.clearLive();
+                self.streaming = false;
+                try self.line("{s}⨯ interrupted{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            },
+            .failed => |name| {
+                try self.clearLive();
+                self.streaming = false;
+                try self.line("{s}error: {s} — session {d} is resumable{s}\n", .{ self.paint(term.ansi.red), name, self.session_serial, self.paint(term.ansi.reset) });
+            },
+        }
+    }
+
+    /// Drain the event queue; once the worker is done, join it.
+    fn pump(self: *Ui, scratch: *std.ArrayList(agent.Event)) !void {
+        self.shared.mutex.lock();
+        std.mem.swap(std.ArrayList(agent.Event), scratch, &self.shared.queue);
+        self.shared.mutex.unlock();
+        for (scratch.items) |ev| try self.render(ev);
+        scratch.deinit(self.session_alloc);
+        scratch.* = .empty;
+        if (self.busy and self.worker_state.done.load(.acquire)) {
+            self.worker.?.join();
+            self.worker = null;
+            self.busy = false;
+            self.streaming = false;
+            self.dirty = true;
+        }
+    }
+
+    // ---- input
+
+    fn insertChar(self: *Ui, c: u21) !void {
+        var b: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(c, &b) catch return;
+        try self.input.insert(self.ui_alloc, b[0..n]);
+    }
+
+    fn interrupt(self: *Ui) !void {
+        self.shared.interrupt.store(true, .release);
+        self.status = "interrupting…";
+    }
+
+    fn onKey(self: *Ui, k: Key) !void {
+        const alloc = self.ui_alloc;
+        if (self.busy) {
+            switch (k) {
+                .esc => try self.interrupt(),
+                .ctrl => |c| if (c == 'c') try self.interrupt(),
+                .char => |c| try self.insertChar(c), // type-ahead for the next prompt
+                .paste => |p| {
+                    defer alloc.free(p);
+                    try self.input.insert(alloc, p);
+                },
+                else => {},
+            }
+            return;
+        }
+        switch (k) {
+            .char => |c| try self.insertChar(c),
+            .paste => |p| {
+                defer alloc.free(p);
+                try self.input.insert(alloc, p);
+            },
+            .enter => {
+                const text = try self.input.take(alloc);
+                defer alloc.free(text);
+                try self.clearLive();
+                if (text.len > 0) try self.submit(text);
+            },
+            .alt_enter => try self.input.insert(alloc, "\n"),
+            .backspace => self.input.backspace(),
+            .delete => self.input.delete(),
+            .left => self.input.left(),
+            .right => self.input.right(),
+            .home => self.input.cursor = 0,
+            .end => self.input.cursor = self.input.buf.items.len,
+            .up => try self.input.historyUp(alloc),
+            .down => self.input.historyDown(),
+            .esc => self.input.clear(),
+            .ctrl => |c| switch (c) {
+                'a' => self.input.cursor = 0,
+                'e' => self.input.cursor = self.input.buf.items.len,
+                'u' => self.input.clear(),
+                'k' => self.input.killToEnd(),
+                'w' => self.input.killWordBefore(),
+                'j' => try self.input.insert(alloc, "\n"),
+                'd' => if (self.input.buf.items.len == 0) {
+                    self.quit = true;
+                } else {
+                    self.input.delete();
+                },
+                'c' => {
+                    try self.line("^C\n", .{});
+                    self.quit = true;
+                },
+                'l' => try term.writeOut(self.io, "\x1b[2J\x1b[H"),
+                else => {},
+            },
+            .pgup, .pgdn, .unknown => {},
+        }
+        self.dirty = true;
+    }
+
+    // ---- turns and sessions
+
+    fn submit(self: *Ui, text: []const u8) !void {
+        if (text[0] == '/') return self.slash(text);
+        try self.line("{s}❯ {s}{s}\n", .{ self.paint(term.ansi.bold ++ term.ansi.magenta), text, self.paint(term.ansi.reset) });
+        const prompt = try self.session_alloc.dupe(u8, text);
+        self.shared.interrupt.store(false, .release);
+        self.worker_state = .{ .turn = .{
+            .alloc = self.session_alloc,
+            .io = self.io,
+            .cfg = self.cfg,
+            .store = self.store,
+            .session_serial = self.session_serial,
+            .transcript = &self.transcript,
+            .prompt = prompt,
+            .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
+            .interrupt = &self.shared.interrupt,
+            .sink = .{ .ctx = &self.shared, .emit = Shared.emit },
+        } };
+        self.busy = true;
+        self.streaming = false;
+        self.status = "thinking…";
+        self.frame = 0;
+        self.turn_started_ms = self.now();
+        if (self.tty_out) try self.drawStatus();
+        self.worker = std.Thread.spawn(.{}, Worker.main, .{&self.worker_state}) catch |e| {
+            self.busy = false;
+            try self.line("{s}error: cannot start agent thread: {s}{s}\n", .{ self.paint(term.ansi.red), @errorName(e), self.paint(term.ansi.reset) });
+            return;
+        };
+    }
+
+    fn newSession(self: *Ui) !void {
+        const cwd = try std.process.currentPathAlloc(self.io, self.session_alloc);
+        self.session_serial = try self.store.createSession(cwd, self.cfg.model, self.now());
+        self.transcript = &.{};
+        self.cwd = cwd;
+    }
+
+    fn resumeSession(self: *Ui, serial: u64) !bool {
+        const loaded = (try self.store.loadTranscript(self.session_alloc, serial)) orelse return false;
+        self.session_serial = loaded.serial;
+        self.transcript = loaded.messages;
+        self.cwd = loaded.cwd;
+        return true;
+    }
+
+    fn slash(self: *Ui, text: []const u8) !void {
+        var it = std.mem.tokenizeScalar(u8, text[1..], ' ');
+        const cmd = it.next() orelse "";
+        const eql = std.mem.eql;
+        if (eql(u8, cmd, "quit") or eql(u8, cmd, "exit") or eql(u8, cmd, "q")) {
+            self.quit = true;
+        } else if (eql(u8, cmd, "help")) {
+            try self.help();
+        } else if (eql(u8, cmd, "new")) {
+            if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
+            try self.newSession();
+            try self.line("{s}session {d} created{s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.paint(term.ansi.reset) });
+        } else if (eql(u8, cmd, "list")) {
+            const list = try self.store.listSessions(self.session_alloc);
+            for (list) |s| try self.line("{d:>6}  {d:>3} turns  {s}\n", .{ s.serial, s.turn_count, s.cwd });
+        } else if (eql(u8, cmd, "resume")) {
+            if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
+            const arg = it.next() orelse return self.complain("usage: /resume N  (see /list)");
+            const n = std.fmt.parseInt(u64, arg, 10) catch return self.complain("usage: /resume N  (see /list)");
+            if (!(try self.resumeSession(n))) return self.complain("no such session");
+            try self.line("{s}resumed session {d} ({d} messages){s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.transcript.len, self.paint(term.ansi.reset) });
+        } else if (eql(u8, cmd, "model")) {
+            try self.line("{s}\n", .{self.cfg.model});
+        } else {
+            try self.complain("unknown command; /help lists them");
+        }
+    }
+
+    fn complain(self: *Ui, msg: []const u8) !void {
+        try self.line("{s}{s}{s}\n", .{ self.paint(term.ansi.red), msg, self.paint(term.ansi.reset) });
+    }
+
+    fn help(self: *Ui) !void {
+        try self.line(
+            \\  /new         start a new session
+            \\  /resume N    switch to session N   /list to see them
+            \\  /model       show the model        /quit to leave
+            \\
+            \\  enter submit · alt+enter or ctrl+j newline · ↑/↓ history
+            \\  ctrl+a/e start/end · ctrl+u clear · ctrl+k/w kill line/word
+            \\  esc or ctrl+c interrupts a running turn · ctrl+d quits
+            \\
+        , .{});
+    }
+};
+
+/// Line reader for pipe mode. A single `read` can deliver several
+/// lines at once, so the remainder after the first newline is carried
+/// over to the next call. Null at end of input.
+const LineReader = struct {
+    carry: std.ArrayList(u8) = .empty,
+    eof: bool = false,
+
+    fn next(self: *LineReader, alloc: std.mem.Allocator) !?[]u8 {
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.carry.items, '\n')) |nl| {
+                const line = try alloc.dupe(u8, self.carry.items[0..nl]);
+                const rest = self.carry.items.len - nl - 1;
+                std.mem.copyForwards(u8, self.carry.items[0..rest], self.carry.items[nl + 1 ..]);
+                self.carry.shrinkRetainingCapacity(rest);
+                var end = line.len;
+                while (end > 0 and line[end - 1] == '\r') : (end -= 1) {}
+                return line[0..end];
+            }
+            if (self.eof) {
+                if (self.carry.items.len == 0) return null;
+                return try self.carry.toOwnedSlice(alloc);
+            }
+            const n = try std.posix.read(0, &tmp);
+            if (n == 0) {
+                self.eof = true;
+                continue;
+            }
+            try self.carry.appendSlice(alloc, tmp[0..n]);
+        }
+    }
+};
+
+pub fn run(o: Options) !u8 {
+    var ui = Ui{
+        .io = o.io,
+        .session_alloc = o.session_alloc,
+        .ui_alloc = o.ui_alloc,
+        .cfg = o.cfg,
+        .store = o.store,
+        .environ = o.environ,
+        .raw_in = try std.Io.File.stdin().isTty(o.io),
+        .tty_out = try std.Io.File.stdout().isTty(o.io),
+        .colors = false,
+        .shared = .{ .alloc = o.session_alloc },
+    };
+    ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;
+    defer ui.input.deinit(o.ui_alloc);
+    defer ui.decoder.deinit(o.ui_alloc);
+
+    var raw = term.RawMode{};
+    var nb = term.NonBlocking{};
+    if (ui.raw_in) {
+        try raw.enter();
+        nb.enter() catch {};
+        try term.writeOut(o.io, term.ansi.paste_on);
+    }
+    defer if (ui.raw_in) {
+        term.writeOut(o.io, term.ansi.clear_line ++ term.ansi.paste_off) catch {};
+        nb.exit();
+        raw.exit();
+    };
+
+    if (o.resume_session) |target| {
+        if (!(try ui.resumeSession(target))) {
+            try ui.line("no such session {d}\n", .{target});
+            return 1;
+        }
+    } else {
+        try ui.newSession();
+    }
+    try ui.line("{s}zigharness · session {d} · {s} · /help{s}\n", .{ ui.paint(term.ansi.dim), ui.session_serial, ui.cfg.model, ui.paint(term.ansi.reset) });
+    if (ui.raw_in) try ui.drawPrompt();
+
+    var events: std.ArrayList(agent.Event) = .empty;
+    var keys: std.ArrayList(Key) = .empty;
+    defer keys.deinit(o.ui_alloc);
+    var lines = LineReader{};
+    var last_frame_ms: i64 = 0;
+    while (!ui.quit) {
+        try ui.pump(&events);
+
+        if (ui.raw_in) {
+            var buf: [4096]u8 = undefined;
+            const n = std.posix.read(0, &buf) catch |e| switch (e) {
+                error.WouldBlock => 0,
+                else => return e,
+            };
+            keys.clearRetainingCapacity();
+            if (n > 0) try ui.decoder.feed(o.ui_alloc, buf[0..n], &keys) else try ui.decoder.poll(o.ui_alloc, &keys);
+            for (keys.items) |k| try ui.onKey(k);
+        } else if (!ui.busy) {
+            const text = (try lines.next(o.ui_alloc)) orelse break;
+            defer o.ui_alloc.free(text);
+            if (text.len > 0) try ui.submit(text);
+        }
+
+        if (ui.raw_in and !ui.busy and ui.dirty) {
+            try ui.drawPrompt();
+            ui.dirty = false;
+        }
+        if (ui.busy and !ui.streaming and ui.live and ui.tty_out) {
+            const now_ms = ui.now();
+            if (now_ms - last_frame_ms >= 80) {
+                ui.frame += 1;
+                try ui.drawStatus();
+                last_frame_ms = now_ms;
+            }
+        }
+        if (ui.busy or ui.raw_in) {
+            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(15), .clock = .boot } }).sleep(o.io) catch {};
+        }
+    }
+
+    // Never leave the agent running past the UI.
+    if (ui.busy) {
+        ui.shared.interrupt.store(true, .release);
+        ui.worker.?.join();
+    }
+    return 0;
+}

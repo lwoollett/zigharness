@@ -14,9 +14,10 @@ prompt ──► LLM ──► tool calls? ──no──► answer
              └── yes ───┘  read / bash / edit / write run for real
 ```
 
-Each round-trip is a `Turn` stored in the session's zom sequence the moment
-its tool results are in, so a failed call mid-loop leaves a session you can
-`resume`. The transcript is rebuilt from the stored turns on every start.
+Assistant text streams token-by-token (SSE). Each round-trip is a `Turn`
+stored in the session's zom sequence the moment its tool results are in,
+so a failed call mid-loop leaves a session you can resume. The transcript
+is rebuilt from the stored turns on every start.
 
 - `read` — file → numbered lines (offset/limit)
 - `bash` — `bash -c`, captured stdout+stderr+exit code, timeout
@@ -27,15 +28,45 @@ its tool results are in, so a failed call mid-loop leaves a session you can
 
 ```sh
 zig build
-ZIGHARNESS_BASE_URL=https://integrate.api.nvidia.com/v1 \
-ZIGHARNESS_API_KEY=... ZIGHARNESS_MODEL=moonshotai/kimi-k3.1-pro \
-  ./zig-out/bin/zigharness run "explain what build.zig does"
+export ZIGHARNESS_BASE_URL=https://integrate.api.nvidia.com/v1
+export ZIGHARNESS_API_KEY=... ZIGHARNESS_MODEL=moonshotai/kimi-k3.1-pro
 
-./zig-out/bin/zigharness resume "now make it print the version too"
-./zig-out/bin/zigharness resume 7 "..."   # a specific session
+./zig-out/bin/zigharness tui          # interactive session
+./zig-out/bin/zigharness tui 7        # resume session 7
+./zig-out/bin/zigharness run "..."    # one turn, exit
 ./zig-out/bin/zigharness list
 ./zig-out/bin/zigharness show 7
 ```
+
+### The TUI
+
+Text prints into the normal terminal — scrollback, selection, copy and
+search all work — and only the live line is redrawn: the `❯` prompt when
+idle, a spinner with elapsed time while the model thinks.
+
+```
+❯ Read note.txt and tell me the secret word
+[tool read] {"path":"note.txt"}
+The secret word is **pinecone**.
+
+❯ ⠋ thinking… (12s)
+```
+
+| key | |
+|---|---|
+| `enter` | submit |
+| `alt+enter` / `ctrl+j` | newline inside the prompt |
+| `↑` / `↓` | prompt history |
+| `ctrl+a` `ctrl+e` | start / end of line |
+| `ctrl+u` `ctrl+k` `ctrl+w` | clear line / kill to end / kill word |
+| `esc` / `ctrl+c` | interrupt the running turn (between steps) |
+| `ctrl+d`, `ctrl+c` on an empty line | quit |
+
+`/new` `/resume N` `/list` `/model` `/help` `/quit`.
+
+With stdin not a tty the TUI degrades to line-driven mode, one prompt per
+line until EOF — `printf 'hello\n/quit\n' | zigharness tui` — which is
+also how it is tested end to end.
 
 State lives in `~/.zigharness/harness.db`.
 
@@ -46,22 +77,30 @@ State lives in `~/.zigharness/harness.db`.
 | `ZIGHARNESS_BASE_URL` (or `OPENAI_BASE_URL`) | `https://api.openai.com/v1` |
 | `ZIGHARNESS_API_KEY` (or `OPENAI_API_KEY`) | — |
 | `ZIGHARNESS_MODEL` | `gpt-4o-mini` |
+| `ZIGHARNESS_DEBUG` | off — trace the HTTP/SSE transport to stderr |
+| `NO_COLOR` | — |
 
-Any OpenAI-compatible `/chat/completions` endpoint works. Transient 429/503
-are retried with exponential backoff (2s → 30s cap, 8 attempts).
+Any OpenAI-compatible `/chat/completions` endpoint with streaming works.
+Transient 429/503 are retried with exponential backoff (2s → 30s cap,
+8 attempts); retries only happen before the first chunk, so text already
+shown is never repeated.
 
 ## Layout
 
 ```
-src/main.zig      CLI + agent loop
+src/main.zig      CLI entry: tui / run / resume / list / show
+src/tui.zig       inline UI: worker thread, event rendering, slash commands
+src/term.zig      terminal primitives: raw mode, key decoder, line editor
+src/agent.zig     the loop, UI-agnostic: events in, persistence out
+src/llm.zig       SSE chat-completions client (std.http, TLS), stream assembly
+src/tools.zig     the four tools
 src/model.zig     zom classes: Session owns a Seq of Turn
 src/store.zig     persistence; transcript rebuild
-src/llm.zig       chat-completions client (std.http, TLS)
-src/tools.zig     the four tools
 src/harness_test.zig
 ```
 
-`zig build test` runs the suite. Each test pins something that broke live:
-the `tool_calls` replay must be an array (not the whole message object),
-`tx.get` strings must be copied out of the transaction arena, API error
-bodies must classify as `HttpStatus` not `BadJson`.
+`zig build test` runs the suite. Each test pins something that broke
+live: the `tool_calls` replay must be an array (not the whole message
+object), `tx.get` strings must be copied out of the transaction arena,
+API error bodies must classify as `HttpStatus` not `BadJson`, fragmented
+tool-call deltas must reassemble by index.
