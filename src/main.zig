@@ -166,7 +166,7 @@ pub fn main(init: std.process.Init) !u8 {
         .session_serial = session_serial,
         .transcript = &transcript,
         .prompt = prompt,
-        .system_prompt = try agent.systemPrompt(arena_alloc, session_cwd),
+        .system_prompt = try agent.systemPrompt(arena_alloc, io, session_cwd, init.environ_map.get("HOME")),
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch |e| {

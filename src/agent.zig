@@ -15,9 +15,93 @@ pub const tool_defs: []const llm.Tool = &.{
     .{ .name = "write", .description = "Create or overwrite a file with the given content.", .parameters_json = tools.write_schema },
 };
 
-/// The system prompt, rebuilt per turn from the session's directory.
-pub fn systemPrompt(alloc: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    return std.fmt.allocPrint(alloc,
+/// Context files a project uses to tell the agent its conventions,
+/// tried in order: one file per directory.
+pub const convention_files = [_][]const u8{ "AGENTS.md", "agents.md", "CLAUDE.md", "claude.md" };
+pub const max_conventions_bytes: usize = 48 * 1024;
+
+pub const Conventions = struct {
+    /// Sections headed by path, most general first; empty when none found.
+    text: []const u8 = "",
+    /// Paths that contributed, for a UI notice.
+    names: []const []const u8 = &.{},
+};
+
+/// ~/.zigharness/AGENTS.md, then AGENTS.md (or CLAUDE.md) from each
+/// directory on the way down from the filesystem root to `cwd` — so a
+/// session started in a subdirectory still gets the repo's rules, with
+/// the closest file read last. Read fresh every turn so edits apply
+/// without a restart.
+pub fn loadConventions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8) !Conventions {
+    var names: std.ArrayList([]const u8) = .empty;
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    var budget: usize = max_conventions_bytes;
+
+    if (home) |h| {
+        const user_dir = try std.fmt.allocPrint(alloc, "{s}/.zigharness", .{h});
+        try appendConventions(alloc, io, &aw, &names, user_dir, &budget);
+    }
+    // Collect leaf → root, then present root first.
+    var dirs: std.ArrayList([]const u8) = .empty;
+    var d = cwd;
+    while (true) {
+        try dirs.append(alloc, d);
+        const parent = std.fs.path.dirname(d) orelse break;
+        if (parent.len >= d.len) break; // reached "/"
+        d = parent;
+    }
+    std.mem.reverse([]const u8, dirs.items);
+    for (dirs.items) |dir_path| try appendConventions(alloc, io, &aw, &names, dir_path, &budget);
+
+    if (names.items.len == 0) return .{};
+    return .{ .text = try aw.toOwnedSlice(), .names = try names.toOwnedSlice(alloc) };
+}
+
+fn appendConventions(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    aw: *std.Io.Writer.Allocating,
+    names: *std.ArrayList([]const u8),
+    dir_path: []const u8,
+    budget: *usize,
+) !void {
+    if (budget.* == 0) return;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return;
+    defer dir.close(io);
+    for (convention_files) |name| {
+        const body = (readCapped(dir, io, alloc, name, budget.*) catch return) orelse continue;
+        if (body.text.len == 0) continue;
+        budget.* -= body.text.len;
+        const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_path, name });
+        try aw.writer.print("\n### {s}\n", .{path});
+        try aw.writer.writeAll(body.text);
+        if (body.truncated) try aw.writer.print("\n[truncated at {d} bytes]", .{body.text.len});
+        try aw.writer.writeByte('\n');
+        try names.append(alloc, path);
+        return; // one file per directory
+    }
+}
+
+const Capped = struct { text: []const u8, truncated: bool };
+
+/// Up to `cap` bytes; null when the file is absent (or is a directory).
+fn readCapped(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, name: []const u8, cap: usize) !?Capped {
+    const f = dir.openFile(io, name, .{}) catch return null;
+    defer f.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var fr = f.reader(io, &rbuf);
+    const r = &fr.interface;
+    // Ask for one byte more than the cap: a full buffer means truncated.
+    const data = try r.readAllocShort(alloc, cap + 1);
+    if (data.len > cap) return .{ .text = data[0..cap], .truncated = true };
+    return .{ .text = data, .truncated = false };
+}
+
+/// The system prompt: the harness's own rules, the session's directory,
+/// and whatever AGENTS.md files apply there. Rebuilt per turn, never
+/// persisted.
+pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8) ![]u8 {
+    const base = try std.fmt.allocPrint(alloc,
         \\You are zigharness, a coding agent working in the user's terminal.
         \\Working directory: {s}
         \\
@@ -32,6 +116,12 @@ pub fn systemPrompt(alloc: std.mem.Allocator, cwd: []const u8) ![]u8 {
         \\plain text: concisely and exactly.
         \\
     , .{cwd});
+    const conv = try loadConventions(alloc, io, cwd, home);
+    if (conv.text.len == 0) return base;
+    return std.fmt.allocPrint(alloc, "{s}\n## Project conventions\n" ++
+        "These are the project's own rules, read from AGENTS.md files in the working" ++
+        " directory and its parents (most specific last) and from" ++
+        " ~/.zigharness/AGENTS.md. Follow them where they apply.{s}\n", .{ base, conv.text });
 }
 
 pub const Event = union(enum) {

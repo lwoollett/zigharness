@@ -70,6 +70,21 @@ also how it is tested end to end.
 
 State lives in `~/.zigharness/harness.db`.
 
+## Project conventions
+
+An `AGENTS.md` (or `CLAUDE.md`) tells the agent how a project works:
+build and test commands, style, things not to touch. The harness reads
+them into the system prompt, re-reading every turn so edits apply at
+once:
+
+- `~/.zigharness/AGENTS.md` — your rules, applied everywhere;
+- `AGENTS.md` in the session's directory **and every parent up to `/`**,
+root first, so a session started in a subdirectory still gets the repo's
+rules and the closest file reads last.
+
+Each file appears under a `### path` heading; 48 KB in total, larger files
+are cut with a marker. `/conventions` lists what applies.
+
 ## Config
 
 | Variable | Default |

@@ -8,6 +8,7 @@ const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const term = @import("term.zig");
 const env_mod = @import("env.zig");
+const agent = @import("agent.zig");
 
 // ---- llm.zig
 
@@ -457,4 +458,81 @@ test "env overlay: the process environment wins over any file" {
     try ov.applyFile(a, "ZIGHARNESS_MODEL=from-file\nZIGHARNESS_API_KEY=k\n");
     try testing.expectEqualStrings("from-process", ov.get("ZIGHARNESS_MODEL").?);
     try testing.expectEqualStrings("k", ov.get("ZIGHARNESS_API_KEY").?);
+}
+
+// ---- agent.zig: project conventions (AGENTS.md)
+
+// Assertions only ever concern files this test created, so an AGENTS.md
+// sitting somewhere above the tmp dir on the machine cannot break them.
+test "conventions: user file, then parents root-first, closest last; CLAUDE.md only as fallback" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "treeA/pkg");
+    try tmp.dir.createDirPath(io, "treeB");
+    try tmp.dir.writeFile(io, .{ .sub_path = "treeA/AGENTS.md", .data = "root rules" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "treeA/pkg/AGENTS.md", .data = "leaf rules" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "treeB/CLAUDE.md", .data = "claude rules" });
+    try tmp.dir.createDirPath(io, "treeC");
+    try tmp.dir.createDirPath(io, "home/.zigharness");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.zigharness/AGENTS.md", .data = "user rules" });
+
+    const root = try std.process.currentPathAlloc(io, a);
+    const base = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}", .{ root, tmp.sub_path });
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{base});
+    const pkg = try std.fmt.allocPrint(a, "{s}/treeA/pkg", .{base});
+
+    const conv = try agent.loadConventions(a, io, pkg, home);
+    try testing.expect(conv.names.len >= 3);
+    try testing.expect(std.mem.endsWith(u8, conv.names[0], "home/.zigharness/AGENTS.md"));
+    try testing.expect(std.mem.endsWith(u8, conv.names[1], "treeA/AGENTS.md"));
+    try testing.expect(std.mem.endsWith(u8, conv.names[2], "treeA/pkg/AGENTS.md"));
+    // Root rules read first, the closest file last.
+    try testing.expect(std.mem.indexOf(u8, conv.text, "root rules").? < std.mem.indexOf(u8, conv.text, "leaf rules").?);
+    try testing.expect(std.mem.indexOf(u8, conv.text, "treeA/pkg/AGENTS.md\nleaf rules") != null);
+
+    const sp = try agent.systemPrompt(a, io, pkg, home);
+    try testing.expect(std.mem.indexOf(u8, sp, pkg) != null);
+    try testing.expect(std.mem.indexOf(u8, sp, "## Project conventions") != null);
+    try testing.expect(std.mem.indexOf(u8, sp, "user rules") != null);
+    try testing.expect(std.mem.indexOf(u8, sp, "root rules") != null);
+
+    // treeB has no AGENTS.md, so its CLAUDE.md is used.
+    const conv_b = try agent.loadConventions(a, io, try std.fmt.allocPrint(a, "{s}/treeB", .{base}), null);
+    var claude = false;
+    for (conv_b.names) |n| {
+        if (std.mem.endsWith(u8, n, "treeB/CLAUDE.md")) claude = true;
+        try testing.expect(!std.mem.endsWith(u8, n, "treeB/AGENTS.md"));
+    }
+    try testing.expect(claude);
+
+    // treeC has nothing of its own.
+    const conv_c = try agent.loadConventions(a, io, try std.fmt.allocPrint(a, "{s}/treeC", .{base}), null);
+    for (conv_c.names) |n| try testing.expect(std.mem.indexOf(u8, n, "treeC") == null);
+}
+
+test "conventions: a file over the cap is cut with a marker" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try a.alloc(u8, 100 * 1024);
+    @memset(big, 'x');
+    try tmp.dir.createDirPath(io, "treeD");
+    try tmp.dir.writeFile(io, .{ .sub_path = "treeD/AGENTS.md", .data = big });
+
+    const root = try std.process.currentPathAlloc(io, a);
+    const d = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}/treeD", .{ root, tmp.sub_path });
+    const conv = try agent.loadConventions(a, io, d, null);
+    const marker = try std.fmt.allocPrint(a, "[truncated at {d} bytes]", .{agent.max_conventions_bytes});
+    try testing.expect(std.mem.indexOf(u8, conv.text, marker) != null);
+    // Exactly the cap's worth of the file made it in (plus the newline
+    // printed before the marker).
+    const start = std.mem.indexOf(u8, conv.text, big[0..64]).?;
+    try testing.expectEqual(@as(usize, agent.max_conventions_bytes + 1), std.mem.indexOfPos(u8, conv.text, start, marker).? - start);
 }

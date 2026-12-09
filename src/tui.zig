@@ -296,7 +296,7 @@ const Ui = struct {
             .session_serial = self.session_serial,
             .transcript = &self.transcript,
             .prompt = prompt,
-            .system_prompt = try agent.systemPrompt(self.session_alloc, self.cwd),
+            .system_prompt = try agent.systemPrompt(self.session_alloc, self.io, self.cwd, self.environ.get("HOME")),
             .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
             .interrupt = &self.shared.interrupt,
             .sink = .{ .ctx = &self.shared, .emit = Shared.emit },
@@ -342,6 +342,7 @@ const Ui = struct {
             if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
             try self.newSession();
             try self.line("{s}session {d} created{s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.paint(term.ansi.reset) });
+            try self.noticeConventions();
         } else if (eql(u8, cmd, "list")) {
             const list = try self.store.listSessions(self.session_alloc);
             for (list) |s| try self.line("{d:>6}  {d:>3} turns  {s}\n", .{ s.serial, s.turn_count, s.cwd });
@@ -351,6 +352,9 @@ const Ui = struct {
             const n = std.fmt.parseInt(u64, arg, 10) catch return self.complain("usage: /resume N  (see /list)");
             if (!(try self.resumeSession(n))) return self.complain("no such session");
             try self.line("{s}resumed session {d} ({d} messages){s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.transcript.len, self.paint(term.ansi.reset) });
+            try self.noticeConventions();
+        } else if (eql(u8, cmd, "conventions") or eql(u8, cmd, "agents")) {
+            try self.noticeConventions();
         } else if (eql(u8, cmd, "model")) {
             try self.line("{s}\n", .{self.cfg.model});
         } else {
@@ -362,11 +366,28 @@ const Ui = struct {
         try self.line("{s}{s}{s}\n", .{ self.paint(term.ansi.red), msg, self.paint(term.ansi.reset) });
     }
 
+    /// Which AGENTS.md files apply to this session (re-read on demand).
+    fn noticeConventions(self: *Ui) !void {
+        const conv = try agent.loadConventions(self.session_alloc, self.io, self.cwd, self.environ.get("HOME"));
+        if (conv.names.len == 0) {
+            try self.line("{s}no AGENTS.md found above {s}{s}\n", .{ self.paint(term.ansi.dim), self.cwd, self.paint(term.ansi.reset) });
+            return;
+        }
+        try self.clearLive();
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        try aw.writer.print("{s}conventions:", .{self.paint(term.ansi.dim)});
+        for (conv.names) |n| try aw.writer.print(" {s}", .{n});
+        try aw.writer.print("{s}\n", .{self.paint(term.ansi.reset)});
+        try term.writeOut(self.io, aw.written());
+    }
+
     fn help(self: *Ui) !void {
         try self.line(
             \\  /new         start a new session
             \\  /resume N    switch to session N   /list to see them
             \\  /model       show the model        /quit to leave
+            \\  /conventions  the AGENTS.md files that apply here
             \\
             \\  enter submit · alt+enter or ctrl+j newline · ↑/↓ history
             \\  ctrl+a/e start/end · ctrl+u clear · ctrl+k/w kill line/word
@@ -449,6 +470,7 @@ pub fn run(o: Options) !u8 {
         try ui.newSession();
     }
     try ui.line("{s}zigharness · session {d} · {s} · /help{s}\n", .{ ui.paint(term.ansi.dim), ui.session_serial, ui.cfg.model, ui.paint(term.ansi.reset) });
+    try ui.noticeConventions();
     if (ui.raw_in) try ui.drawPrompt();
 
     var events: std.ArrayList(agent.Event) = .empty;
