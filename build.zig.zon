@@ -1,0 +1,15 @@
+.{
+    .name = .zigharness,
+    .version = "0.0.1",
+    .fingerprint = 0x88170de0bbf8fb77,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zom = .{ .path = "../zom" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "README.md",
+        "src",
+    },
+}

@@ -1,0 +1,8 @@
+//! Test root. Pulls in every module so its `test` blocks are compiled.
+test {
+    _ = @import("model.zig");
+    _ = @import("llm.zig");
+    _ = @import("tools.zig");
+    _ = @import("store.zig");
+    _ = @import("harness_test.zig");
+}
