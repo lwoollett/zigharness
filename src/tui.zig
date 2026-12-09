@@ -89,6 +89,8 @@ const Ui = struct {
     turn_started_ms: i64 = 0,
     input: term.Input = .{},
     decoder: term.KeyDecoder = .{},
+    /// Nested AGENTS.md files activated by tool calls (see Turn).
+    active: std.ArrayList([]const u8) = .empty,
     quit: bool = false,
     dirty: bool = false,
 
@@ -186,6 +188,15 @@ const Ui = struct {
                 try self.clearLive();
                 self.streaming = false;
                 try self.line("{s}error: {s} — session {d} is resumable{s}\n", .{ self.paint(term.ansi.red), name, self.session_serial, self.paint(term.ansi.reset) });
+            },
+            .conventions => |paths| {
+                try self.clearLive();
+                var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+                defer aw.deinit();
+                try aw.writer.print("{s}conventions: +", .{self.paint(term.ansi.dim)});
+                for (paths, 0..) |p, i| try aw.writer.print("{s}{s}", .{ if (i > 0) ", " else "", p });
+                try aw.writer.print("{s}\n", .{self.paint(term.ansi.reset)});
+                try term.writeOut(self.io, aw.written());
             },
         }
     }
@@ -296,7 +307,8 @@ const Ui = struct {
             .session_serial = self.session_serial,
             .transcript = &self.transcript,
             .prompt = prompt,
-            .system_prompt = try agent.systemPrompt(self.session_alloc, self.io, self.cwd, self.environ.get("HOME")),
+            .home = self.environ.get("HOME"),
+            .active_conventions = &self.active,
             .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
             .interrupt = &self.shared.interrupt,
             .sink = .{ .ctx = &self.shared, .emit = Shared.emit },
@@ -341,6 +353,7 @@ const Ui = struct {
         } else if (eql(u8, cmd, "new")) {
             if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
             try self.newSession();
+            self.active.clearRetainingCapacity();
             try self.line("{s}session {d} created{s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "list")) {
@@ -351,6 +364,7 @@ const Ui = struct {
             const arg = it.next() orelse return self.complain("usage: /resume N  (see /list)");
             const n = std.fmt.parseInt(u64, arg, 10) catch return self.complain("usage: /resume N  (see /list)");
             if (!(try self.resumeSession(n))) return self.complain("no such session");
+            self.active.clearRetainingCapacity();
             try self.line("{s}resumed session {d} ({d} messages){s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.transcript.len, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "conventions") or eql(u8, cmd, "agents")) {
@@ -369,7 +383,7 @@ const Ui = struct {
     /// Which AGENTS.md files apply to this session (re-read on demand).
     fn noticeConventions(self: *Ui) !void {
         const conv = try agent.loadConventions(self.session_alloc, self.io, self.cwd, self.environ.get("HOME"));
-        if (conv.names.len == 0) {
+        if (conv.names.len == 0 and self.active.items.len == 0) {
             try self.line("{s}no AGENTS.md found above {s}{s}\n", .{ self.paint(term.ansi.dim), self.cwd, self.paint(term.ansi.reset) });
             return;
         }
@@ -378,6 +392,7 @@ const Ui = struct {
         defer aw.deinit();
         try aw.writer.print("{s}conventions:", .{self.paint(term.ansi.dim)});
         for (conv.names) |n| try aw.writer.print(" {s}", .{n});
+        for (self.active.items) |n| try aw.writer.print(" {s}", .{n});
         try aw.writer.print("{s}\n", .{self.paint(term.ansi.reset)});
         try term.writeOut(self.io, aw.written());
     }

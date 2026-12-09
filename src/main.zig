@@ -152,6 +152,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     // The session's model wins on resume unless the env overrides it.
+    var active: std.ArrayList([]const u8) = .empty;
     var sink = CliSink{ .io = io, .session = session_serial };
     agent.runTurn(.{
         .alloc = arena_alloc,
@@ -166,7 +167,8 @@ pub fn main(init: std.process.Init) !u8 {
         .session_serial = session_serial,
         .transcript = &transcript,
         .prompt = prompt,
-        .system_prompt = try agent.systemPrompt(arena_alloc, io, session_cwd, init.environ_map.get("HOME")),
+        .home = init.environ_map.get("HOME"),
+        .active_conventions = &active,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch |e| {
@@ -201,6 +203,9 @@ const CliSink = struct {
             .status => |s| std.debug.print("llm: {s}\n", .{s}),
             .persisted => {},
             .interrupted => try writeOut(self.io, "[interrupted]\n"),
+            .conventions => |paths| {
+                for (paths) |p| try writeOut(self.io, fmtLine(&buf, "[conventions] {s}\n", .{p}));
+            },
             .failed => |name| try writeOut(self.io, fmtLine(&buf, "[harness] turn failed: {s} — session {d} is resumable\n", .{ name, self.session })),
         }
     }

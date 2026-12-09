@@ -473,8 +473,14 @@ test "conventions: user file, then parents root-first, closest last; CLAUDE.md o
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "treeA/pkg");
     try tmp.dir.createDirPath(io, "treeB");
+    // treeA is a repository; an AGENTS.md above it must not leak in.
+    try tmp.dir.createDirPath(io, "treeA/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "above the repo" });
     try tmp.dir.writeFile(io, .{ .sub_path = "treeA/AGENTS.md", .data = "root rules" });
     try tmp.dir.writeFile(io, .{ .sub_path = "treeA/pkg/AGENTS.md", .data = "leaf rules" });
+    // A worktree's .git is a file.
+    try tmp.dir.createDirPath(io, "treeF/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "treeF/.git", .data = "gitdir: ../elsewhere" });
     try tmp.dir.writeFile(io, .{ .sub_path = "treeB/CLAUDE.md", .data = "claude rules" });
     try tmp.dir.createDirPath(io, "treeC");
     try tmp.dir.createDirPath(io, "home/.zigharness");
@@ -486,15 +492,27 @@ test "conventions: user file, then parents root-first, closest last; CLAUDE.md o
     const pkg = try std.fmt.allocPrint(a, "{s}/treeA/pkg", .{base});
 
     const conv = try agent.loadConventions(a, io, pkg, home);
-    try testing.expect(conv.names.len >= 3);
+    // Exactly: the user file, then the chain from the git root down.
+    try testing.expectEqual(@as(usize, 3), conv.names.len);
     try testing.expect(std.mem.endsWith(u8, conv.names[0], "home/.zigharness/AGENTS.md"));
     try testing.expect(std.mem.endsWith(u8, conv.names[1], "treeA/AGENTS.md"));
     try testing.expect(std.mem.endsWith(u8, conv.names[2], "treeA/pkg/AGENTS.md"));
+    try testing.expect(std.mem.indexOf(u8, conv.text, "above the repo") == null);
     // Root rules read first, the closest file last.
     try testing.expect(std.mem.indexOf(u8, conv.text, "root rules").? < std.mem.indexOf(u8, conv.text, "leaf rules").?);
     try testing.expect(std.mem.indexOf(u8, conv.text, "treeA/pkg/AGENTS.md\nleaf rules") != null);
 
-    const sp = try agent.systemPrompt(a, io, pkg, home);
+    // The walk stops at the nearest .git, file or directory.
+    const tree_a = try std.fmt.allocPrint(a, "{s}/treeA", .{base});
+    try testing.expectEqualStrings(tree_a, agent.findGitRoot(io, pkg).?);
+    const tree_f = try std.fmt.allocPrint(a, "{s}/treeF", .{base});
+    try testing.expectEqualStrings(tree_f, agent.findGitRoot(io, try std.fmt.allocPrint(a, "{s}/treeF/sub", .{base})).?);
+    // treeB holds no .git of its own: the walk continues to an ancestor
+    // (here the repository the test's tmp dir happens to live in).
+    const tree_b = try std.fmt.allocPrint(a, "{s}/treeB", .{base});
+    if (agent.findGitRoot(io, tree_b)) |r| try testing.expect(r.len < tree_b.len);
+
+    const sp = try agent.systemPrompt(a, io, pkg, home, &.{});
     try testing.expect(std.mem.indexOf(u8, sp, pkg) != null);
     try testing.expect(std.mem.indexOf(u8, sp, "## Project conventions") != null);
     try testing.expect(std.mem.indexOf(u8, sp, "user rules") != null);
@@ -512,6 +530,75 @@ test "conventions: user file, then parents root-first, closest last; CLAUDE.md o
     // treeC has nothing of its own.
     const conv_c = try agent.loadConventions(a, io, try std.fmt.allocPrint(a, "{s}/treeC", .{base}), null);
     for (conv_c.names) |n| try testing.expect(std.mem.indexOf(u8, n, "treeC") == null);
+
+    // Outside ANY repository the chain tops out at $HOME. The test's own
+    // tmp dir lives inside a git repo, so this one goes to the system
+    // temp dir, which has no .git above it.
+    const outside = try std.fmt.allocPrint(a, "/tmp/zigharness-test-{s}", .{tmp.sub_path});
+    defer std.Io.Dir.cwd().deleteTree(io, outside) catch {};
+    const out_home = try std.fmt.allocPrint(a, "{s}/home", .{outside});
+    const out_proj = try std.fmt.allocPrint(a, "{s}/home/proj", .{outside});
+    try std.Io.Dir.cwd().createDirPath(io, out_proj);
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.zigharness", .{out_home}));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/AGENTS.md", .{out_home}), .data = "home rules" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/.zigharness/AGENTS.md", .{out_home}), .data = "user rules" });
+    const outside_chain = try agent.conventionChain(a, io, out_proj, out_home);
+    try testing.expectEqual(@as(usize, 2), outside_chain.len);
+    try testing.expectEqualStrings(out_home, outside_chain[0]);
+    try testing.expectEqualStrings(out_proj, outside_chain[1]);
+    const outside_conv = try agent.loadConventions(a, io, out_proj, out_home);
+    try testing.expectEqual(@as(usize, 2), outside_conv.names.len);
+}
+
+test "conventions: touching a file below the session activates nested files, root first, once" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/pkg/src/deep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "repo rules" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/pkg/AGENTS.md", .data = "pkg rules" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/pkg/src/AGENTS.md", .data = "src rules" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/pkg/src/deep/AGENTS.md", .data = "deep rules" });
+
+    const root = try std.process.currentPathAlloc(io, a);
+    const base = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}/repo", .{ root, tmp.sub_path });
+    const pkg = try std.fmt.allocPrint(a, "{s}/pkg", .{base});
+    const src = try std.fmt.allocPrint(a, "{s}/pkg/src", .{base});
+    const deep = try std.fmt.allocPrint(a, "{s}/pkg/src/deep", .{base});
+
+    const chain = try agent.conventionChain(a, io, pkg, null);
+    try testing.expectEqual(@as(usize, 2), chain.len);
+
+    // Down to a file two levels below the session: both new directories,
+    // root first, and nothing the chain already covers.
+    const down = try agent.dirsToward(a, io, pkg, null, "src/deep/x.zig", chain);
+    try testing.expectEqual(@as(usize, 2), down.len);
+    try testing.expectEqualStrings(src, down[0]);
+    try testing.expectEqualStrings(deep, down[1]);
+    // Already-covered directories are skipped, as is everything outside
+    // the repository.
+    var known_buf: [3][]const u8 = undefined;
+    @memcpy(known_buf[0..chain.len], chain);
+    known_buf[chain.len] = src;
+    const one = try agent.dirsToward(a, io, pkg, null, "src/deep/x.zig", known_buf[0 .. chain.len + 1]);
+    try testing.expectEqual(@as(usize, 1), one.len);
+    try testing.expectEqualStrings(deep, one[0]);
+    try testing.expectEqual(@as(usize, 0), (try agent.dirsToward(a, io, pkg, null, "../AGENTS.md", chain)).len);
+    try testing.expectEqual(@as(usize, 0), (try agent.dirsToward(a, io, pkg, null, "/etc/hosts", chain)).len);
+
+    // The activated files join the prompt below the chain, in order.
+    const sp = try agent.systemPrompt(a, io, pkg, null, &.{
+        try std.fmt.allocPrint(a, "{s}/AGENTS.md", .{src}),
+        try std.fmt.allocPrint(a, "{s}/AGENTS.md", .{deep}),
+    });
+    const pkg_i = std.mem.indexOf(u8, sp, "pkg rules").?;
+    const src_i = std.mem.indexOf(u8, sp, "src rules").?;
+    const deep_i = std.mem.indexOf(u8, sp, "deep rules").?;
+    try testing.expect(pkg_i < src_i and src_i < deep_i);
 }
 
 test "conventions: a file over the cap is cut with a marker" {

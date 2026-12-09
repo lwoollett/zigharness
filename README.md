@@ -78,12 +78,18 @@ them into the system prompt, re-reading every turn so edits apply at
 once:
 
 - `~/.zigharness/AGENTS.md` — your rules, applied everywhere;
-- `AGENTS.md` in the session's directory **and every parent up to `/`**,
-root first, so a session started in a subdirectory still gets the repo's
-rules and the closest file reads last.
+- `AGENTS.md` in the session's directory **and every parent up to the git
+  root** (or `$HOME` outside a repository), root first, so a session
+  started in a subdirectory still gets the repo's rules and the closest
+  file reads last. Files above the repository do not apply;
+- **on touch**: the first time `read`, `edit` or `write` hits a file in a
+  subdirectory with its own `AGENTS.md`, that file is activated — shown
+  as `conventions: +…` — and applies from the very next model call on, for
+  the rest of the session. A monorepo's per-package rules load only when
+  the agent actually works there.
 
 Each file appears under a `### path` heading; 48 KB in total, larger files
-are cut with a marker. `/conventions` lists what applies.
+are cut with a marker. `/conventions` lists what applies right now.
 
 ## Config
 

@@ -27,11 +27,88 @@ pub const Conventions = struct {
     names: []const []const u8 = &.{},
 };
 
-/// ~/.zigharness/AGENTS.md, then AGENTS.md (or CLAUDE.md) from each
-/// directory on the way down from the filesystem root to `cwd` — so a
-/// session started in a subdirectory still gets the repo's rules, with
-/// the closest file read last. Read fresh every turn so edits apply
-/// without a restart.
+/// Nearest directory at or above `dir` holding a `.git` (a worktree's is
+/// a file). Null when `dir` is not inside a repository.
+pub fn findGitRoot(io: std.Io, dir: []const u8) ?[]const u8 {
+    var d = dir;
+    while (true) {
+        var h = std.Io.Dir.cwd().openDir(io, d, .{}) catch return null;
+        defer h.close(io);
+        if (h.statFile(io, ".git", .{})) |_| return d else |_| {}
+        const parent = std.fs.path.dirname(d) orelse return null;
+        if (parent.len >= d.len) return null;
+        d = parent;
+    }
+}
+
+/// `child` is `parent` or below it, by path component.
+fn isUnder(child: []const u8, parent: []const u8) bool {
+    if (!std.mem.startsWith(u8, child, parent)) return false;
+    if (parent.len == 1 and parent[0] == '/') return true;
+    return child.len == parent.len or child[parent.len] == '/';
+}
+
+/// The top of the convention chain: the git root, else $HOME when `cwd`
+/// is under it, else `cwd` itself.
+fn chainTop(io: std.Io, cwd: []const u8, home: ?[]const u8) []const u8 {
+    if (findGitRoot(io, cwd)) |root| return root;
+    if (home) |h| if (isUnder(cwd, h)) return h;
+    return cwd;
+}
+
+/// `from` (inclusive) down to `to` (inclusive), root first; empty when
+/// `to` is not under `from`.
+fn dirsBetween(alloc: std.mem.Allocator, from: []const u8, to: []const u8) ![]const []const u8 {
+    var dirs: std.ArrayList([]const u8) = .empty;
+    if (!isUnder(to, from)) return dirs.toOwnedSlice(alloc);
+    var d = to;
+    while (true) {
+        try dirs.append(alloc, d);
+        if (std.mem.eql(u8, d, from)) break;
+        const parent = std.fs.path.dirname(d) orelse break;
+        if (parent.len >= d.len) break;
+        d = parent;
+    }
+    std.mem.reverse([]const u8, dirs.items);
+    return dirs.toOwnedSlice(alloc);
+}
+
+/// Directories whose AGENTS.md applies to `cwd`, root first.
+pub fn conventionChain(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8) ![]const []const u8 {
+    return dirsBetween(alloc, chainTop(io, cwd, home), cwd);
+}
+
+/// Directories on the way down to `target` (a file path, relative to
+/// `cwd` or absolute) that `known` does not already cover, root first.
+/// Empty when `target` lies outside the chain's top.
+pub fn dirsToward(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, target_file: []const u8, known: []const []const u8) ![]const []const u8 {
+    const target = std.fs.path.resolve(alloc, &.{ cwd, target_file }) catch return &.{};
+    const target_dir = std.fs.path.dirname(target) orelse return &.{};
+    const all = try dirsBetween(alloc, chainTop(io, cwd, home), target_dir);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (all) |d| {
+        var covered = false;
+        for (known) |k| {
+            if (std.mem.eql(u8, k, d)) covered = true;
+        }
+        if (!covered) try out.append(alloc, d);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// The one convention file `dir_path` holds, if any.
+pub fn findConventionFile(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?[]const u8 {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return null;
+    defer dir.close(io);
+    for (convention_files) |name| {
+        dir.access(io, name, .{}) catch continue;
+        return try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_path, name });
+    }
+    return null;
+}
+
+/// ~/.zigharness/AGENTS.md, then the chain from the git root down to
+/// `cwd`, closest last. Read fresh every turn so edits apply at once.
 pub fn loadConventions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8) !Conventions {
     var names: std.ArrayList([]const u8) = .empty;
     var aw: std.Io.Writer.Allocating = .init(alloc);
@@ -39,19 +116,11 @@ pub fn loadConventions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, ho
 
     if (home) |h| {
         const user_dir = try std.fmt.allocPrint(alloc, "{s}/.zigharness", .{h});
-        try appendConventions(alloc, io, &aw, &names, user_dir, &budget);
+        if (try findConventionFile(alloc, io, user_dir)) |path| try appendConventions(alloc, io, &aw, &names, path, &budget);
     }
-    // Collect leaf → root, then present root first.
-    var dirs: std.ArrayList([]const u8) = .empty;
-    var d = cwd;
-    while (true) {
-        try dirs.append(alloc, d);
-        const parent = std.fs.path.dirname(d) orelse break;
-        if (parent.len >= d.len) break; // reached "/"
-        d = parent;
+    for (try conventionChain(alloc, io, cwd, home)) |dir_path| {
+        if (try findConventionFile(alloc, io, dir_path)) |path| try appendConventions(alloc, io, &aw, &names, path, &budget);
     }
-    std.mem.reverse([]const u8, dirs.items);
-    for (dirs.items) |dir_path| try appendConventions(alloc, io, &aw, &names, dir_path, &budget);
 
     if (names.items.len == 0) return .{};
     return .{ .text = try aw.toOwnedSlice(), .names = try names.toOwnedSlice(alloc) };
@@ -62,27 +131,28 @@ fn appendConventions(
     io: std.Io,
     aw: *std.Io.Writer.Allocating,
     names: *std.ArrayList([]const u8),
-    dir_path: []const u8,
+    path: []const u8,
     budget: *usize,
 ) !void {
     if (budget.* == 0) return;
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return;
-    defer dir.close(io);
-    for (convention_files) |name| {
-        const body = (readCapped(dir, io, alloc, name, budget.*) catch return) orelse continue;
-        if (body.text.len == 0) continue;
-        budget.* -= body.text.len;
-        const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_path, name });
-        try aw.writer.print("\n### {s}\n", .{path});
-        try aw.writer.writeAll(body.text);
-        if (body.truncated) try aw.writer.print("\n[truncated at {d} bytes]", .{body.text.len});
-        try aw.writer.writeByte('\n');
-        try names.append(alloc, path);
-        return; // one file per directory
-    }
+    const body = (readConventionFile(alloc, io, path) catch return) orelse return;
+    if (body.text.len == 0) return;
+    budget.* -= @min(body.text.len, budget.*);
+    try aw.writer.print("\n### {s}\n", .{path});
+    try aw.writer.writeAll(body.text);
+    if (body.truncated) try aw.writer.print("\n[truncated at {d} bytes]", .{body.text.len});
+    try aw.writer.writeByte('\n');
+    try names.append(alloc, path);
 }
 
 const Capped = struct { text: []const u8, truncated: bool };
+
+fn readConventionFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !?Capped {
+    const dir_path = std.fs.path.dirname(path) orelse return null;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return null;
+    defer dir.close(io);
+    return readCapped(dir, io, alloc, std.fs.path.basename(path), max_conventions_bytes);
+}
 
 /// Up to `cap` bytes; null when the file is absent (or is a directory).
 fn readCapped(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, name: []const u8, cap: usize) !?Capped {
@@ -98,9 +168,9 @@ fn readCapped(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, name: []con
 }
 
 /// The system prompt: the harness's own rules, the session's directory,
-/// and whatever AGENTS.md files apply there. Rebuilt per turn, never
-/// persisted.
-pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8) ![]u8 {
+/// the AGENTS.md chain that applies there, and any nested files a tool
+/// call has activated (re-read each call). Never persisted.
+pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, active: []const []const u8) ![]u8 {
     const base = try std.fmt.allocPrint(alloc,
         \\You are zigharness, a coding agent working in the user's terminal.
         \\Working directory: {s}
@@ -117,11 +187,21 @@ pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home:
         \\
     , .{cwd});
     const conv = try loadConventions(alloc, io, cwd, home);
-    if (conv.text.len == 0) return base;
-    return std.fmt.allocPrint(alloc, "{s}\n## Project conventions\n" ++
+    if (conv.text.len == 0 and active.len == 0) return base;
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    try aw.writer.print("{s}\n## Project conventions\n" ++
         "These are the project's own rules, read from AGENTS.md files in the working" ++
-        " directory and its parents (most specific last) and from" ++
-        " ~/.zigharness/AGENTS.md. Follow them where they apply.{s}\n", .{ base, conv.text });
+        " directory and its parents up to the git root (most specific last), from" ++
+        " ~/.zigharness/AGENTS.md, and from subdirectories you have worked in." ++
+        " Follow them where they apply; a nested file's rules govern its own" ++
+        " subtree.{s}\n", .{ base, conv.text });
+    for (active) |path| {
+        const body = (readConventionFile(alloc, io, path) catch continue) orelse continue;
+        try aw.writer.print("\n### {s}\n", .{path});
+        try aw.writer.writeAll(body.text);
+        try aw.writer.writeByte('\n');
+    }
+    return aw.toOwnedSlice();
 }
 
 pub const Event = union(enum) {
@@ -141,6 +221,9 @@ pub const Event = union(enum) {
     interrupted: void,
     /// The turn ended in an error; the session is resumable.
     failed: []const u8,
+    /// Nested AGENTS.md files a file tool just activated; they apply from
+    /// the next LLM call on.
+    conventions: []const []const u8,
 };
 
 pub const Sink = struct {
@@ -156,9 +239,11 @@ pub const Turn = struct {
     session_serial: u64,
     transcript: *[]model.Message,
     prompt: []const u8,
-    /// Sent as the first message each call; never persisted, so it can
-    /// change without touching stored transcripts.
-    system_prompt: []const u8 = "",
+    /// $HOME, for ~/.zigharness/AGENTS.md and as the chain's fallback top.
+    home: ?[]const u8 = null,
+    /// Nested AGENTS.md files activated by tool calls; owned by the UI,
+    /// appended only by the agent thread while a turn runs.
+    active_conventions: ?*std.ArrayList([]const u8) = null,
     tools_ctx: tools.Context,
     max_turns: usize = 25,
     /// Set by a UI between steps to cut the turn short.
@@ -188,9 +273,12 @@ pub fn runTurn(t: Turn) !void {
             return;
         }
         try t.sink.emit(t.sink.ctx, .{ .status = "thinking…" });
+        // Built per call: a tool call last round may have activated a
+        // nested AGENTS.md that applies from here on.
+        const system = try systemPrompt(alloc, t.io, t.tools_ctx.cwd, t.home, if (t.active_conventions) |a| a.items else &.{});
         var hs = HandlerState{ .t = &t };
         defer hs.partial.deinit(alloc);
-        const reply = llm.stream(alloc, t.io, t.cfg, t.system_prompt, t.transcript.*, tool_defs, .{
+        const reply = llm.stream(alloc, t.io, t.cfg, system, t.transcript.*, tool_defs, .{
             .ctx = @ptrCast(&hs),
             .on_text = HandlerState.onText,
             .on_status = HandlerState.onStatus,
@@ -243,6 +331,7 @@ pub fn runTurn(t: Turn) !void {
                 return;
             }
             const name = try alloc.dupe(u8, call.name);
+            try activateConventions(&t, call);
             try t.sink.emit(t.sink.ctx, .{ .tool_start = .{ .name = name, .summary = brief(call.arguments_json) } });
             const res = tools.dispatch(t.tools_ctx, name, resArgs(call.arguments_json));
             try t.sink.emit(t.sink.ctx, .{ .tool_end = .{ .name = name, .summary = firstLine(res.text), .failed = res.failed } });
@@ -288,6 +377,31 @@ const HandlerState = struct {
 fn isInterrupted(t: *const Turn) bool {
     const flag = t.interrupt orelse return false;
     return flag.load(.acquire);
+}
+
+/// A file tool is about to touch a path: walk from the chain's top down
+/// to its directory and activate every nested AGENTS.md not yet active.
+fn activateConventions(t: *const Turn, call: llm.ToolCall) !void {
+    const active = t.active_conventions orelse return;
+    const is_file_tool = std.mem.eql(u8, call.name, "read") or std.mem.eql(u8, call.name, "edit") or std.mem.eql(u8, call.name, "write");
+    if (!is_file_tool) return;
+    const PathArgs = struct { path: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(PathArgs, t.alloc, resArgs(call.arguments_json), .{ .ignore_unknown_fields = true }) catch return;
+    if (args.path.len == 0) return;
+
+    const known = try conventionChain(t.alloc, t.io, t.tools_ctx.cwd, t.home);
+    var added: std.ArrayList([]const u8) = .empty;
+    for (try dirsToward(t.alloc, t.io, t.tools_ctx.cwd, t.home, args.path, known)) |dir_path| {
+        const path = (try findConventionFile(t.alloc, t.io, dir_path)) orelse continue;
+        var dup = false;
+        for (active.items) |a| {
+            if (std.mem.eql(u8, a, path)) dup = true;
+        }
+        if (dup) continue;
+        try active.append(t.alloc, path);
+        try added.append(t.alloc, path);
+    }
+    if (added.items.len > 0) try t.sink.emit(t.sink.ctx, .{ .conventions = try added.toOwnedSlice(t.alloc) });
 }
 
 fn persist(t: *const Turn, msgs: []const model.Message) !void {
