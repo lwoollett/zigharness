@@ -111,11 +111,14 @@ const WireChunk = struct {
 // ---- Request building.
 
 /// Serialize the transcript plus tools as a streaming chat-completions
-/// request body. Messages are replayed verbatim from stored JSON where the
-/// caller supplies it (assistant-with-tool-calls and tool results).
+/// request body. `system` (when non-empty) is the first message and is
+/// never persisted: it is rebuilt per turn from the session's directory.
+/// Messages are replayed verbatim from stored JSON where the caller
+/// supplies it (assistant-with-tool-calls and tool results).
 pub fn buildRequestBody(
     alloc: std.mem.Allocator,
     cfg: Config,
+    system: []const u8,
     transcript: []const model.Message,
     tools: []const Tool,
 ) Error![]u8 {
@@ -126,8 +129,16 @@ pub fn buildRequestBody(
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(cfg.model, .{}, w);
     try w.print(",\"temperature\":{d},\"stream\":true,\"messages\":[", .{cfg.temperature});
-    for (transcript, 0..) |m, i| {
-        if (i > 0) try w.writeByte(',');
+    var first = true;
+    if (system.len > 0) {
+        try w.writeAll("{\"role\":\"system\",\"content\":");
+        try std.json.Stringify.value(system, .{}, w);
+        try w.writeByte('}');
+        first = false;
+    }
+    for (transcript) |m| {
+        if (!first) try w.writeByte(',');
+        first = false;
         try writeMessage(w, m);
     }
     try w.writeAll("]");
@@ -284,11 +295,12 @@ pub fn stream(
     alloc: std.mem.Allocator,
     io: std.Io,
     cfg: Config,
+    system: []const u8,
     transcript: []const model.Message,
     tools: []const Tool,
     handler: Handler,
 ) Error!Reply {
-    const body = try buildRequestBody(alloc, cfg, transcript, tools);
+    const body = try buildRequestBody(alloc, cfg, system, transcript, tools);
     defer alloc.free(body);
 
     const url = try std.fmt.allocPrint(alloc, "{s}/chat/completions", .{cfg.base_url});
@@ -357,9 +369,9 @@ fn streamOnce(
     if (cfg.debug) std.debug.print("llm: request sent ({d} bytes), awaiting head\n", .{body.len});
 
     var response = try req.receiveHead(&.{});
-    last_status = @intFromEnum(response.head.status);
+    last_status = @backingInt(response.head.status);
     if (cfg.debug) std.debug.print("llm: head status={d} type={s} encoding={s} transfer={s}\n", .{
-        @intFromEnum(response.head.status),
+        @backingInt(response.head.status),
         response.head.content_type orelse "-",
         @tagName(response.head.content_encoding),
         @tagName(response.head.transfer_encoding),
@@ -375,7 +387,7 @@ fn streamOnce(
         }
         const snippet = text.items[0..@min(text.items.len, 512)];
         var buf: [600]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "HTTP {d}: {s}", .{ @intFromEnum(response.head.status), snippet }) catch "HTTP error";
+        const msg = std.fmt.bufPrint(&buf, "HTTP {d}: {s}", .{ @backingInt(response.head.status), snippet }) catch "HTTP error";
         handler.on_status(handler.ctx, msg);
         return error.HttpStatus;
     }

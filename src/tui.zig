@@ -26,6 +26,9 @@ pub const Options = struct {
     cfg: llm.Config,
     store: *store_mod.Store,
     environ: *std.process.Environ.Map,
+    /// ZIGHARNESS_MODEL was set explicitly; otherwise a resumed session
+    /// keeps the model it was created with.
+    model_explicit: bool = false,
     /// Session to continue; null starts a new one. (`resume` is a keyword.)
     resume_session: ?u64 = null,
 };
@@ -68,6 +71,7 @@ const Ui = struct {
     /// stdout is a tty: spinner and colours.
     tty_out: bool,
     colors: bool,
+    model_explicit: bool = false,
     shared: Shared,
     worker: ?std.Thread = null,
     worker_state: Worker = undefined,
@@ -292,6 +296,7 @@ const Ui = struct {
             .session_serial = self.session_serial,
             .transcript = &self.transcript,
             .prompt = prompt,
+            .system_prompt = try agent.systemPrompt(self.session_alloc, self.cwd),
             .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
             .interrupt = &self.shared.interrupt,
             .sink = .{ .ctx = &self.shared, .emit = Shared.emit },
@@ -321,6 +326,7 @@ const Ui = struct {
         self.session_serial = loaded.serial;
         self.transcript = loaded.messages;
         self.cwd = loaded.cwd;
+        if (!self.model_explicit) self.cfg.model = loaded.model;
         return true;
     }
 
@@ -414,6 +420,7 @@ pub fn run(o: Options) !u8 {
         .raw_in = try std.Io.File.stdin().isTty(o.io),
         .tty_out = try std.Io.File.stdout().isTty(o.io),
         .colors = false,
+        .model_explicit = o.model_explicit,
         .shared = .{ .alloc = o.session_alloc },
     };
     ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;

@@ -7,6 +7,7 @@ const llm = @import("llm.zig");
 const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const term = @import("term.zig");
+const env_mod = @import("env.zig");
 
 // ---- llm.zig
 
@@ -25,7 +26,7 @@ test "buildRequestBody: replays tool_calls verbatim and tool results carry their
         .{ .role = .tool, .content = "1  line", .tool_call_id = "c1", .tool_name = "read" },
     };
     const defs = [_]llm.Tool{.{ .name = "read", .description = "d", .parameters_json = "{\"type\":\"object\"}" }};
-    const body = try llm.buildRequestBody(a, .{ .model = "m" }, &transcript, &defs);
+    const body = try llm.buildRequestBody(a, .{ .model = "m" }, "", &transcript, &defs);
 
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
     try testing.expectEqualStrings("m", v.object.get("model").?.string);
@@ -41,9 +42,24 @@ test "buildRequestBody: replays tool_calls verbatim and tool results carry their
 test "buildRequestBody: no tools means no tools key" {
     var arena = testArena();
     defer arena.deinit();
-    const body = try llm.buildRequestBody(arena.allocator(), .{}, &.{.{ .role = .user, .content = "x" }}, &.{});
+    const body = try llm.buildRequestBody(arena.allocator(), .{}, "", &.{.{ .role = .user, .content = "x" }}, &.{});
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{});
     try testing.expect(v.object.get("tools") == null);
+    // No system prompt, no system message.
+    try testing.expectEqualStrings("user", v.object.get("messages").?.array.items[0].object.get("role").?.string);
+}
+
+test "buildRequestBody: a system prompt is the first message and never persisted" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try llm.buildRequestBody(a, .{}, "be terse", &.{ .{ .role = .user, .content = "x" }, .{ .role = .assistant, .content = "y" } }, &.{});
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    const msgs = v.object.get("messages").?.array.items;
+    try testing.expectEqual(@as(usize, 3), msgs.len);
+    try testing.expectEqualStrings("system", msgs[0].object.get("role").?.string);
+    try testing.expectEqualStrings("be terse", msgs[0].object.get("content").?.string);
+    try testing.expectEqualStrings("user", msgs[1].object.get("role").?.string);
 }
 
 // ---- llm.zig: stream assembly (chunk shapes recorded from NIM).
@@ -83,9 +99,9 @@ test "Accumulator: fragmented tool-call names and arguments reassemble by index"
 
     // The first fragment carries the id and a name prefix; later ones
     // carry only arguments, and a second call arrives in the same chunk.
-    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ed\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}" );
-    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"it\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\"}}]},\"finish_reason\":null}]}" );
-    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"oldText\\\":\\\"x\\\"}\"}},{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}" );
+    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ed\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}");
+    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"it\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\"}}]},\"finish_reason\":null}]}");
+    _ = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"oldText\\\":\\\"x\\\"}\"}},{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}");
 
     const r = try acc.finish(a);
     try testing.expectEqual(@as(usize, 2), r.tool_calls.len);
@@ -242,7 +258,7 @@ test "KeyDecoder: text, enter, ctrl-j, backspace and control keys" {
     var dec = term.KeyDecoder{};
     defer dec.deinit(a);
     var keys: std.ArrayList(term.Key) = .empty;
-    try decode(a, &dec, &keys, &.{ "hi\r\n\x7f\x01\x1a" });
+    try decode(a, &dec, &keys, &.{"hi\r\n\x7f\x01\x1a"});
     defer freeKeys(a, &keys);
     const k = keys.items;
     try testing.expectEqual(@as(usize, 7), k.len);
@@ -362,4 +378,83 @@ test "windowing counts code points and follows the cursor" {
     var aw2: std.Io.Writer.Allocating = .init(a);
     _ = try term.writeWindowed(&aw2.writer, "a\nb", 0, 10);
     try testing.expectEqualStrings("a⏎b", aw2.written());
+}
+
+// ---- tools.zig: the session directory
+
+test "file tools resolve relative paths against the session directory, not the process cwd" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "from the session dir\n" });
+    const session_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    // The file is NOT reachable from the process cwd.
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().readFileAlloc(io, "note.txt", a, .limited(64)));
+
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = session_dir };
+    const r = tools.read(ctx, "{\"path\":\"note.txt\"}");
+    try testing.expect(!r.failed);
+    try testing.expectEqualStrings("1  from the session dir\n", r.text);
+
+    // write makes parent directories inside the session directory too.
+    const w = tools.write(ctx, "{\"path\":\"sub/out.txt\",\"content\":\"hi\"}");
+    try testing.expect(!w.failed);
+    const back = try tmp.dir.readFileAlloc(io, "sub/out.txt", a, .limited(64));
+    try testing.expectEqualStrings("hi", back);
+
+    // An absolute path still resolves absolutely (the tmp dir is itself a
+    // relative path, so prefix the process cwd to build a real one).
+    const root = try std.process.currentPathAlloc(io, a);
+    const abs = try std.fmt.allocPrint(a, "{s}/{s}/note.txt", .{ root, session_dir });
+    const r2 = tools.read(ctx, try std.fmt.allocPrint(a, "{{\"path\":\"{s}\"}}", .{abs}));
+    try testing.expect(!r2.failed);
+}
+
+// ---- env.zig
+
+fn procMap(a: std.mem.Allocator) std.process.Environ.Map {
+    return .{ .array_hash_map = .empty, .allocator = a };
+}
+
+test "env overlay: quotes, export, comments; foreign keys ignored; later lines win" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var proc = procMap(a);
+    var ov = env_mod.Overlay{ .process = &proc };
+    try ov.applyFile(a,
+        \\# comment
+        \\export ZIGHARNESS_MODEL="quoted model"
+        \\ZIGHARNESS_API_KEY='sing le'
+        \\PATH=/pwned
+        \\HOME=/pwned
+        \\LD_PRELOAD=/pwned
+        \\OPENAI_BASE_URL=bare value
+        \\ZIGHARNESS_MODEL=second
+        \\no equals sign here
+        \\
+    );
+    try testing.expectEqualStrings("second", ov.get("ZIGHARNESS_MODEL").?);
+    try testing.expectEqualStrings("sing le", ov.get("ZIGHARNESS_API_KEY").?);
+    try testing.expectEqualStrings("bare value", ov.get("OPENAI_BASE_URL").?);
+    // A repo's .env must not be able to repoint the agent's own process.
+    try testing.expect(ov.get("PATH") == null);
+    try testing.expect(ov.get("HOME") == null);
+    try testing.expect(ov.get("LD_PRELOAD") == null);
+}
+
+test "env overlay: the process environment wins over any file" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var proc = procMap(a);
+    try proc.put("ZIGHARNESS_MODEL", "from-process");
+    var ov = env_mod.Overlay{ .process = &proc };
+    try ov.applyFile(a, "ZIGHARNESS_MODEL=from-file\nZIGHARNESS_API_KEY=k\n");
+    try testing.expectEqualStrings("from-process", ov.get("ZIGHARNESS_MODEL").?);
+    try testing.expectEqualStrings("k", ov.get("ZIGHARNESS_API_KEY").?);
 }

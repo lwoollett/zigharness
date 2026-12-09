@@ -50,6 +50,14 @@ pub fn dispatch(ctx: Context, name: []const u8, args_json: []const u8) Result {
     return .{ .text = "Unknown tool.", .failed = true };
 }
 
+/// Relative paths resolve against the SESSION directory, not wherever
+/// the process happened to be started from (bash already ran there). If
+/// that directory is gone, fall back to the process cwd so the tool
+/// reports the missing file rather than a confusing directory error.
+fn workDir(ctx: Context) std.Io.Dir {
+    return std.Io.Dir.cwd().openDir(ctx.io, ctx.cwd, .{}) catch std.Io.Dir.cwd();
+}
+
 fn fail(ctx: Context, comptime fmt: []const u8, args: anytype) Result {
     const text = std.fmt.allocPrint(ctx.alloc, fmt, args) catch return .{ .text = "Out of memory.", .failed = true };
     return .{ .text = text, .failed = true };
@@ -78,7 +86,9 @@ pub fn read(ctx: Context, args_json: []const u8) Result {
         return .{ .text = "Invalid arguments for read.", .failed = true };
     if (a.offset < 1) return .{ .text = "offset must be >= 1.", .failed = true };
 
-    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, a.path, ctx.alloc, .limited(max_read_bytes)) catch |e| {
+    var dir = workDir(ctx);
+    defer dir.close(ctx.io);
+    const data = dir.readFileAlloc(ctx.io, a.path, ctx.alloc, .limited(max_read_bytes)) catch |e| {
         if (e == error.FileTooBig) return .{ .text = "File exceeds read limit.", .failed = true };
         return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) });
     };
@@ -187,7 +197,9 @@ pub fn edit(ctx: Context, args_json: []const u8) Result {
         return .{ .text = "Invalid arguments for edit.", .failed = true };
     if (a.oldText.len == 0) return .{ .text = "oldText must not be empty.", .failed = true };
 
-    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, a.path, ctx.alloc, .unlimited) catch |e|
+    var dir = workDir(ctx);
+    defer dir.close(ctx.io);
+    const data = dir.readFileAlloc(ctx.io, a.path, ctx.alloc, .unlimited) catch |e|
         return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) });
     defer ctx.alloc.free(data);
 
@@ -198,7 +210,7 @@ pub fn edit(ctx: Context, args_json: []const u8) Result {
     };
     defer ctx.alloc.free(out);
 
-    std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = a.path, .data = out }) catch |e|
+    dir.writeFile(ctx.io, .{ .sub_path = a.path, .data = out }) catch |e|
         return fail(ctx, "Cannot write {s}: {s}", .{ a.path, @errorName(e) });
     return .{ .text = std.fmt.allocPrint(ctx.alloc, "Edited {s}.", .{a.path}) catch "Edited." };
 }
@@ -214,15 +226,18 @@ pub fn write(ctx: Context, args_json: []const u8) Result {
     const a = Args(WriteArgs).parse(ctx, args_json) orelse
         return .{ .text = "Invalid arguments for write.", .failed = true };
 
+    var dir = workDir(ctx);
+    defer dir.close(ctx.io);
+
     // Create parent directories like the pi tool does.
-    if (std.fs.path.dirname(a.path)) |dir| {
-        std.Io.Dir.cwd().createDirPath(ctx.io, dir) catch |e| switch (e) {
+    if (std.fs.path.dirname(a.path)) |parent| {
+        dir.createDirPath(ctx.io, parent) catch |e| switch (e) {
             error.PathAlreadyExists => {},
-            else => return fail(ctx, "Cannot create directory {s}: {s}", .{ dir, @errorName(e) }),
+            else => return fail(ctx, "Cannot create directory {s}: {s}", .{ parent, @errorName(e) }),
         };
     }
 
-    std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = a.path, .data = a.content }) catch |e|
+    dir.writeFile(ctx.io, .{ .sub_path = a.path, .data = a.content }) catch |e|
         return fail(ctx, "Cannot write {s}: {s}", .{ a.path, @errorName(e) });
     return .{ .text = std.fmt.allocPrint(ctx.alloc, "Wrote {d} bytes to {s}.", .{ a.content.len, a.path }) catch "Wrote." };
 }

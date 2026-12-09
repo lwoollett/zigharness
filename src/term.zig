@@ -369,8 +369,8 @@ pub const RawMode = struct {
         t.iflag.IXON = false;
         t.iflag.ICRNL = false; // Enter is \r; Ctrl-J (\n) stays distinct
         t.iflag.BRKINT = false;
-        t.cc[@intFromEnum(std.posix.V.MIN)] = 1;
-        t.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+        t.cc[@backingInt(std.posix.V.MIN)] = 1;
+        t.cc[@backingInt(std.posix.V.TIME)] = 0;
         try std.posix.tcsetattr(0, .FLUSH, t);
         self.active = true;
     }

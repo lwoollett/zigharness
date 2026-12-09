@@ -15,6 +15,25 @@ pub const tool_defs: []const llm.Tool = &.{
     .{ .name = "write", .description = "Create or overwrite a file with the given content.", .parameters_json = tools.write_schema },
 };
 
+/// The system prompt, rebuilt per turn from the session's directory.
+pub fn systemPrompt(alloc: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc,
+        \\You are zigharness, a coding agent working in the user's terminal.
+        \\Working directory: {s}
+        \\
+        \\Tools: read (a file as numbered lines, with offset/limit), bash (runs via
+        \\`bash -c` in the working directory and returns stdout, stderr and the
+        \\exit code), edit (replaces one exact, unique occurrence of oldText with
+        \\newText), write (creates or overwrites a file, making parent directories).
+        \\
+        \\Read a file before changing it. Make the smallest change that does the job
+        \\and prefer edit over rewriting a file. Verify with bash when that is cheap.
+        \\Relative paths are relative to the working directory. When done, answer in
+        \\plain text: concisely and exactly.
+        \\
+    , .{cwd});
+}
+
 pub const Event = union(enum) {
     /// The user's prompt, as accepted.
     prompt: []const u8,
@@ -47,6 +66,9 @@ pub const Turn = struct {
     session_serial: u64,
     transcript: *[]model.Message,
     prompt: []const u8,
+    /// Sent as the first message each call; never persisted, so it can
+    /// change without touching stored transcripts.
+    system_prompt: []const u8 = "",
     tools_ctx: tools.Context,
     max_turns: usize = 25,
     /// Set by a UI between steps to cut the turn short.
@@ -78,7 +100,7 @@ pub fn runTurn(t: Turn) !void {
         try t.sink.emit(t.sink.ctx, .{ .status = "thinking…" });
         var hs = HandlerState{ .t = &t };
         defer hs.partial.deinit(alloc);
-        const reply = llm.stream(alloc, t.io, t.cfg, t.transcript.*, tool_defs, .{
+        const reply = llm.stream(alloc, t.io, t.cfg, t.system_prompt, t.transcript.*, tool_defs, .{
             .ctx = @ptrCast(&hs),
             .on_text = HandlerState.onText,
             .on_status = HandlerState.onStatus,

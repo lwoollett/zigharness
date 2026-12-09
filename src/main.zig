@@ -16,6 +16,7 @@ const llm = @import("llm.zig");
 const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const agent = @import("agent.zig");
+const env_mod = @import("env.zig");
 const term = @import("term.zig");
 const tui = @import("tui.zig");
 
@@ -36,6 +37,8 @@ const usage =
 pub fn main(init: std.process.Init) !u8 {
     const arena_alloc = init.arena.allocator();
     const io = init.io;
+    // Process env wins, then ./.env, then ~/.zigharness/.env.
+    var env = env_mod.load(arena_alloc, io, init.environ_map);
 
     const argv = (try init.minimal.args.toSlice(arena_alloc))[1..];
     if (argv.len == 0 or std.mem.eql(u8, argv[0], "-h") or std.mem.eql(u8, argv[0], "--help")) {
@@ -51,7 +54,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (argv.len == 3 and std.mem.eql(u8, argv[1], "resume")) {
             resume_target = std.fmt.parseInt(u64, argv[2], 10) catch null;
         }
-        const cfg = loadConfig(init.environ_map);
+        const cfg = loadConfig(&env);
         var st = try openStore(init);
         defer st.close();
         var ui_arena = std.heap.ArenaAllocator.init(init.gpa);
@@ -63,6 +66,10 @@ pub fn main(init: std.process.Init) !u8 {
             .cfg = .{ .base_url = cfg.base_url, .api_key = cfg.api_key, .model = cfg.model },
             .store = &st,
             .environ = init.environ_map,
+            // Only the process environment counts as deliberate: a model
+            // that merely sits in a .env is a default, so a resumed session
+            // keeps the model it was created with.
+            .model_explicit = init.environ_map.get("ZIGHARNESS_MODEL") != null,
             .resume_session = resume_target,
         });
     }
@@ -117,7 +124,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
 
-    const cfg = loadConfig(init.environ_map);
+    const cfg = loadConfig(&env);
     var st = try openStore(init);
     defer st.close();
     const now: i64 = @intCast(zom.wallClockMillis());
@@ -152,13 +159,14 @@ pub fn main(init: std.process.Init) !u8 {
         .cfg = .{
             .base_url = cfg.base_url,
             .api_key = cfg.api_key,
-            .model = if (envSet(init.environ_map, "ZIGHARNESS_MODEL")) cfg.model else session_model,
-            .debug = envSet(init.environ_map, "ZIGHARNESS_DEBUG"),
+            .model = if (init.environ_map.get("ZIGHARNESS_MODEL") != null) cfg.model else session_model,
+            .debug = envSet(&env, "ZIGHARNESS_DEBUG"),
         },
         .store = &st,
         .session_serial = session_serial,
         .transcript = &transcript,
         .prompt = prompt,
+        .system_prompt = try agent.systemPrompt(arena_alloc, session_cwd),
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch |e| {
@@ -216,23 +224,20 @@ const Config = struct {
     model: []const u8,
 };
 
-fn getEnv(map: *std.process.Environ.Map, names: []const []const u8) ?[]const u8 {
-    for (names) |n| {
-        if (map.get(n)) |v| if (v.len > 0) return v;
-    }
-    return null;
+fn getEnv(ov: *const env_mod.Overlay, names: []const []const u8) ?[]const u8 {
+    return ov.getAny(names);
 }
 
-fn envSet(map: *std.process.Environ.Map, name: []const u8) bool {
-    return getEnv(map, &.{name}) != null;
+fn envSet(ov: *const env_mod.Overlay, name: []const u8) bool {
+    return ov.get(name) != null;
 }
 
-fn loadConfig(map: *std.process.Environ.Map) Config {
+fn loadConfig(ov: *const env_mod.Overlay) Config {
     const defaults = llm.Config{};
     return .{
-        .base_url = getEnv(map, &.{ "ZIGHARNESS_BASE_URL", "OPENAI_BASE_URL" }) orelse defaults.base_url,
-        .api_key = getEnv(map, &.{ "ZIGHARNESS_API_KEY", "OPENAI_API_KEY" }) orelse "",
-        .model = getEnv(map, &.{"ZIGHARNESS_MODEL"}) orelse defaults.model,
+        .base_url = getEnv(ov, &.{ "ZIGHARNESS_BASE_URL", "OPENAI_BASE_URL" }) orelse defaults.base_url,
+        .api_key = getEnv(ov, &.{ "ZIGHARNESS_API_KEY", "OPENAI_API_KEY" }) orelse "",
+        .model = getEnv(ov, &.{"ZIGHARNESS_MODEL"}) orelse defaults.model,
     };
 }
 

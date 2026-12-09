@@ -80,6 +80,17 @@ State lives in `~/.zigharness/harness.db`.
 | `ZIGHARNESS_DEBUG` | off — trace the HTTP/SSE transport to stderr |
 | `NO_COLOR` | — |
 
+The same keys may live in `~/.zigharness/.env` (global) and `./.env`
+(project overrides global). The process environment beats both. Only
+`ZIGHARNESS_*` and `OPENAI_*` keys are read from those files — a coding
+agent runs inside other people's repos, whose `.env` must not be able to
+repoint `PATH` or `HOME`.
+
+A session remembers the model it was created with and keeps it on resume
+unless `ZIGHARNESS_MODEL` is set in the process environment for that run.
+Relative paths in `read`/`edit`/`write`/`bash` resolve against the
+session's directory, wherever you resume it from.
+
 Any OpenAI-compatible `/chat/completions` endpoint with streaming works.
 Transient 429/503 are retried with exponential backoff (2s → 30s cap,
 8 attempts); retries only happen before the first chunk, so text already
