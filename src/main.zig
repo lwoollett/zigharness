@@ -66,6 +66,7 @@ pub fn main(init: std.process.Init) !u8 {
             .cfg = .{ .base_url = cfg.base_url, .api_key = cfg.api_key, .model = cfg.model },
             .store = &st,
             .environ = init.environ_map,
+            .context_tokens = cfg.context_tokens,
             // Only the process environment counts as deliberate: a model
             // that merely sits in a .env is a default, so a resumed session
             // keeps the model it was created with.
@@ -153,7 +154,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     // The session's model wins on resume unless the env overrides it.
     var active: std.ArrayList([]const u8) = .empty;
-    var sink = CliSink{ .io = io, .session = session_serial };
+    var budget = agent.ContextBudget{ .context_tokens = cfg.context_tokens };
+    var sink = CliSink{ .io = io, .session = session_serial, .show_reasoning = envSet(&env, "ZIGHARNESS_REASONING") };
     agent.runTurn(.{
         .alloc = arena_alloc,
         .io = io,
@@ -169,6 +171,7 @@ pub fn main(init: std.process.Init) !u8 {
         .prompt = prompt,
         .home = init.environ_map.get("HOME"),
         .active_conventions = &active,
+        .budget = &budget,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch |e| {
@@ -184,6 +187,7 @@ pub fn main(init: std.process.Init) !u8 {
 const CliSink = struct {
     io: std.Io,
     session: u64,
+    show_reasoning: bool = false,
 
     fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
         const self: *CliSink = @ptrCast(@alignCast(ctx));
@@ -206,6 +210,9 @@ const CliSink = struct {
             .conventions => |paths| {
                 for (paths) |p| try writeOut(self.io, fmtLine(&buf, "[conventions] {s}\n", .{p}));
             },
+            .reasoning => |t| if (self.show_reasoning) try writeOut(self.io, t),
+            .usage => {},
+            .trimmed => |x| try writeOut(self.io, fmtLine(&buf, "[context] omitted {d} earlier turn(s) (~{d} tokens)\n", .{ x.omitted, x.est_tokens })),
             .failed => |name| try writeOut(self.io, fmtLine(&buf, "[harness] turn failed: {s} — session {d} is resumable\n", .{ name, self.session })),
         }
     }
@@ -227,6 +234,7 @@ const Config = struct {
     base_url: []const u8,
     api_key: []const u8,
     model: []const u8,
+    context_tokens: usize = agent.default_context_tokens,
 };
 
 fn getEnv(ov: *const env_mod.Overlay, names: []const []const u8) ?[]const u8 {
@@ -243,6 +251,7 @@ fn loadConfig(ov: *const env_mod.Overlay) Config {
         .base_url = getEnv(ov, &.{ "ZIGHARNESS_BASE_URL", "OPENAI_BASE_URL" }) orelse defaults.base_url,
         .api_key = getEnv(ov, &.{ "ZIGHARNESS_API_KEY", "OPENAI_API_KEY" }) orelse "",
         .model = getEnv(ov, &.{"ZIGHARNESS_MODEL"}) orelse defaults.model,
+        .context_tokens = if (getEnv(ov, &.{"ZIGHARNESS_CONTEXT_TOKENS"})) |v| std.fmt.parseInt(usize, v, 10) catch agent.default_context_tokens else agent.default_context_tokens,
     };
 }
 

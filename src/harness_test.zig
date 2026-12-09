@@ -32,6 +32,7 @@ test "buildRequestBody: replays tool_calls verbatim and tool results carry their
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
     try testing.expectEqualStrings("m", v.object.get("model").?.string);
     try testing.expect(v.object.get("stream").?.bool);
+    try testing.expect(v.object.get("stream_options").?.object.get("include_usage").?.bool);
     const msgs = v.object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 3), msgs.len);
     try testing.expectEqualStrings("hi \"quoted\" \\ end", msgs[0].object.get("content").?.string);
@@ -72,13 +73,15 @@ test "Accumulator: reasoning, text, tool_calls and the usage trailer" {
     var acc = llm.Accumulator{};
     defer acc.deinit(a);
 
-    try testing.expect((try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"I\"},\"finish_reason\":null}]}")) == null);
-    try testing.expectEqualStrings("Hi there, friend.", (try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi there, friend.\"},\"finish_reason\":null}]}")).?);
-    try testing.expect((try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-c940\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"/etc/hosts\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}")) == null);
-    try testing.expect((try acc.feed(a, "{\"choices\":[],\"usage\":{\"prompt_tokens\":179}}")) == null);
+    try testing.expect((try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"I\"},\"finish_reason\":null}]}")).text == null);
+    try testing.expectEqualStrings("Hi there, friend.", (try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi there, friend.\"},\"finish_reason\":null}]}")).text.?);
+    try testing.expect((try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-c940\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"/etc/hosts\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}")).text == null);
+    try testing.expect((try acc.feed(a, "{\"choices\":[],\"usage\":{\"prompt_tokens\":179}}")).text == null);
 
+    try testing.expectEqual(@as(i64, 179), acc.usage.?.prompt_tokens);
     const r = try acc.finish(a);
     try testing.expectEqualStrings("Hi there, friend.", r.content);
+    try testing.expectEqual(@as(i64, 179), r.usage.?.prompt_tokens);
     try testing.expectEqualStrings("tool_calls", r.finish_reason);
     try testing.expectEqual(@as(usize, 1), r.tool_calls.len);
     try testing.expectEqualStrings("call-c940", r.tool_calls[0].id);
@@ -622,4 +625,78 @@ test "conventions: a file over the cap is cut with a marker" {
     // printed before the marker).
     const start = std.mem.indexOf(u8, conv.text, big[0..64]).?;
     try testing.expectEqual(@as(usize, agent.max_conventions_bytes + 1), std.mem.indexOfPos(u8, conv.text, start, marker).? - start);
+}
+
+// ---- llm.zig / agent.zig: reasoning, context length, trimming
+
+test "Accumulator: reasoning deltas are surfaced apart from content" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var acc = llm.Accumulator{};
+    defer acc.deinit(a);
+    const d = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking...\"},\"finish_reason\":null}]}");
+    try testing.expect(d.text == null);
+    try testing.expectEqualStrings("thinking...", d.reasoning.?);
+    const e = try acc.feed(a, "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}");
+    try testing.expect(e.text == null and e.reasoning == null);
+}
+
+test "context-length refusals are recognised whatever the wording" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expect(llm.isContextLengthError("This model's maximum context length is 128000 tokens"));
+    try testing.expect(llm.isContextLengthError("{\"code\":\"context_length_exceeded\"}"));
+    try testing.expect(!llm.isContextLengthError("router queue overloaded"));
+    var acc = llm.Accumulator{};
+    defer acc.deinit(a);
+    try testing.expectError(error.ContextLengthExceeded, acc.feed(a, "{\"error\":{\"message\":\"prompt is too long: 250000 tokens\",\"type\":\"BadRequest\"}}"));
+}
+
+fn group(alloc: std.mem.Allocator, n: usize, bytes: usize) ![]model.Message {
+    const filler = try alloc.alloc(u8, bytes);
+    @memset(filler, 'x');
+    const u = try std.fmt.allocPrint(alloc, "u{d} {s}", .{ n, filler });
+    const as = try std.fmt.allocPrint(alloc, "a{d} {s}", .{ n, filler });
+    return alloc.dupe(model.Message, &.{ .{ .role = .user, .content = u }, .{ .role = .assistant, .content = as } });
+}
+
+test "evictOldest drops turn groups, keeps the current turn, and counts" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = agent.ContextBudget{};
+    var transcript: []model.Message = &.{};
+    for (0..3) |n| transcript = try std.mem.concat(a, model.Message, &.{ transcript, try group(a, n, 10) });
+
+    try testing.expect(try agent.evictOldest(a, &transcript, &budget));
+    try testing.expectEqual(@as(usize, 5), transcript.len);
+    try testing.expect(std.mem.startsWith(u8, transcript[0].content, agent.omitted_prefix));
+    try testing.expect(std.mem.startsWith(u8, transcript[1].content, "u1 "));
+    try testing.expectEqual(@as(usize, 1), budget.omitted);
+    try testing.expect(try agent.evictOldest(a, &transcript, &budget));
+    try testing.expectEqual(@as(usize, 3), transcript.len);
+    try testing.expect(std.mem.startsWith(u8, transcript[1].content, "u2 "));
+    try testing.expectEqual(@as(usize, 2), budget.omitted);
+    try testing.expect(!try agent.evictOldest(a, &transcript, &budget));
+}
+
+test "trimToFit evicts only above 75% of the window and stops at 50%" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = agent.ContextBudget{ .context_tokens = 1000 };
+    var small: []model.Message = try group(a, 0, 10);
+    try testing.expectEqual(@as(usize, 0), try agent.trimToFit(a, &small, &budget, 0));
+
+    var big: []model.Message = &.{};
+    for (0..4) |n| big = try std.mem.concat(a, model.Message, &.{ big, try group(a, n, 1000) });
+    // Four groups of ~516 tokens; evict until the estimate is under 500,
+    // which leaves only the current turn (the note plus group 3).
+    const dropped = try agent.trimToFit(a, &big, &budget, 0);
+    try testing.expectEqual(@as(usize, 3), dropped);
+    try testing.expectEqual(@as(usize, 3), big.len);
+    try testing.expect(std.mem.startsWith(u8, big[0].content, agent.omitted_prefix));
+    try testing.expect(std.mem.startsWith(u8, big[1].content, "u3 "));
 }

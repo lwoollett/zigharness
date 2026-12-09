@@ -31,6 +31,8 @@ pub const Options = struct {
     model_explicit: bool = false,
     /// Session to continue; null starts a new one. (`resume` is a keyword.)
     resume_session: ?u64 = null,
+    /// The model's context window, for trimming.
+    context_tokens: usize = agent.default_context_tokens,
 };
 
 /// The agent thread's view of the UI: an event queue plus the interrupt
@@ -91,6 +93,11 @@ const Ui = struct {
     decoder: term.KeyDecoder = .{},
     /// Nested AGENTS.md files activated by tool calls (see Turn).
     active: std.ArrayList([]const u8) = .empty,
+    /// Token accounting for /cost and the context window.
+    budget: agent.ContextBudget = .{},
+    show_reasoning: bool = false,
+    /// Reasoning text was printed on the current line; the answer needs a newline first.
+    reasoning_shown: bool = false,
     quit: bool = false,
     dirty: bool = false,
 
@@ -159,12 +166,32 @@ const Ui = struct {
             .prompt => {}, // echoed on submit
             .text => |t| {
                 try self.clearLive();
+                if (self.reasoning_shown) {
+                    try term.writeOut(self.io, "\n");
+                    self.reasoning_shown = false;
+                }
                 self.streaming = true;
                 try term.writeOut(self.io, t);
             },
             .text_end => {
                 if (self.streaming) try term.writeOut(self.io, "\n");
                 self.streaming = false;
+                self.reasoning_shown = false;
+            },
+            .reasoning => |t| {
+                if (!self.show_reasoning) return;
+                try self.clearLive();
+                self.streaming = true;
+                self.reasoning_shown = true;
+                try term.writeOut(self.io, self.paint(term.ansi.dim));
+                try term.writeOut(self.io, t);
+                try term.writeOut(self.io, self.paint(term.ansi.reset));
+            },
+            .usage => {}, // /cost reports
+            .trimmed => |x| {
+                try self.clearLive();
+                self.streaming = false;
+                try self.line("{s}[context] omitted {d} earlier turn(s) to fit (~{d} tokens){s}\n", .{ self.paint(term.ansi.dim), x.omitted, x.est_tokens, self.paint(term.ansi.reset) });
             },
             .tool_start => |e| {
                 if (self.streaming) try term.writeOut(self.io, "\n");
@@ -231,12 +258,27 @@ const Ui = struct {
         self.status = "interrupting…";
     }
 
+    fn toggleReasoning(self: *Ui) !void {
+        self.show_reasoning = !self.show_reasoning;
+        try self.line("{s}reasoning {s}{s}\n", .{ self.paint(term.ansi.dim), if (self.show_reasoning) "shown" else "hidden", self.paint(term.ansi.reset) });
+    }
+
+    fn cost(self: *Ui) !void {
+        const b = &self.budget;
+        const est = b.estimate(self.transcript);
+        try self.line("{s}calls {d} · prompt {d} · completion {d} · total {d} tokens{s}\n", .{ self.paint(term.ansi.dim), b.calls, b.totals.prompt_tokens, b.totals.completion_tokens, b.totals.total_tokens, self.paint(term.ansi.reset) });
+        try self.line("{s}context ≈ {d} of {d} tokens · {d} turns omitted{s}\n", .{ self.paint(term.ansi.dim), est, b.context_tokens, b.omitted, self.paint(term.ansi.reset) });
+    }
+
     fn onKey(self: *Ui, k: Key) !void {
         const alloc = self.ui_alloc;
         if (self.busy) {
             switch (k) {
                 .esc => try self.interrupt(),
-                .ctrl => |c| if (c == 'c') try self.interrupt(),
+                .ctrl => |c| {
+                    if (c == 'c') try self.interrupt();
+                    if (c == 'r') try self.toggleReasoning();
+                },
                 .char => |c| try self.insertChar(c), // type-ahead for the next prompt
                 .paste => |p| {
                     defer alloc.free(p);
@@ -285,6 +327,7 @@ const Ui = struct {
                     self.quit = true;
                 },
                 'l' => try term.writeOut(self.io, "\x1b[2J\x1b[H"),
+                'r' => try self.toggleReasoning(),
                 else => {},
             },
             .pgup, .pgdn, .unknown => {},
@@ -309,6 +352,7 @@ const Ui = struct {
             .prompt = prompt,
             .home = self.environ.get("HOME"),
             .active_conventions = &self.active,
+            .budget = &self.budget,
             .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
             .interrupt = &self.shared.interrupt,
             .sink = .{ .ctx = &self.shared, .emit = Shared.emit },
@@ -354,6 +398,7 @@ const Ui = struct {
             if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
             try self.newSession();
             self.active.clearRetainingCapacity();
+            self.budget = .{ .context_tokens = self.budget.context_tokens };
             try self.line("{s}session {d} created{s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "list")) {
@@ -365,10 +410,13 @@ const Ui = struct {
             const n = std.fmt.parseInt(u64, arg, 10) catch return self.complain("usage: /resume N  (see /list)");
             if (!(try self.resumeSession(n))) return self.complain("no such session");
             self.active.clearRetainingCapacity();
+            self.budget = .{ .context_tokens = self.budget.context_tokens };
             try self.line("{s}resumed session {d} ({d} messages){s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.transcript.len, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "conventions") or eql(u8, cmd, "agents")) {
             try self.noticeConventions();
+        } else if (eql(u8, cmd, "cost")) {
+            try self.cost();
         } else if (eql(u8, cmd, "model")) {
             try self.line("{s}\n", .{self.cfg.model});
         } else {
@@ -403,6 +451,7 @@ const Ui = struct {
             \\  /resume N    switch to session N   /list to see them
             \\  /model       show the model        /quit to leave
             \\  /conventions  the AGENTS.md files that apply here
+            \\  /cost         tokens used; ctrl+r shows or hides reasoning
             \\
             \\  enter submit · alt+enter or ctrl+j newline · ↑/↓ history
             \\  ctrl+a/e start/end · ctrl+u clear · ctrl+k/w kill line/word
@@ -457,6 +506,7 @@ pub fn run(o: Options) !u8 {
         .tty_out = try std.Io.File.stdout().isTty(o.io),
         .colors = false,
         .model_explicit = o.model_explicit,
+        .budget = .{ .context_tokens = o.context_tokens },
         .shared = .{ .alloc = o.session_alloc },
     };
     ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;

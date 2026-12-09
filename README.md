@@ -62,7 +62,8 @@ The secret word is **pinecone**.
 | `esc` / `ctrl+c` | interrupt the running turn (between steps) |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
 
-`/new` `/resume N` `/list` `/model` `/help` `/quit`.
+`/new` `/resume N` `/list` `/model` `/cost` `/conventions` `/help` `/quit`.
+`ctrl+r` shows or hides the model's reasoning as it streams.
 
 With stdin not a tty the TUI degrades to line-driven mode, one prompt per
 line until EOF — `printf 'hello\n/quit\n' | zigharness tui` — which is
@@ -91,6 +92,19 @@ once:
 Each file appears under a `### path` heading; 48 KB in total, larger files
 are cut with a marker. `/conventions` lists what applies right now.
 
+## Context window
+
+Every turn resends the transcript, so a long session would eventually
+exceed the model's window and every later turn would fail. The harness
+instead keeps the model's view inside a budget (`ZIGHARNESS_CONTEXT_TOKENS`,
+default 128k): it estimates the next request from the transcript plus the
+fixed overhead learned from the last measured `prompt_tokens`, and above
+75% of the budget drops the oldest turn groups — never the current turn —
+leaving one `[N earlier turns omitted]` note, until back under 50%. An API
+refusal it recognises as too long drops one more group and retries. The
+store keeps everything; only the model's view is windowed, so resuming
+restores the full history. `/cost` shows the numbers.
+
 ## Config
 
 | Variable | Default |
@@ -99,6 +113,8 @@ are cut with a marker. `/conventions` lists what applies right now.
 | `ZIGHARNESS_API_KEY` (or `OPENAI_API_KEY`) | — |
 | `ZIGHARNESS_MODEL` | `gpt-4o-mini` |
 | `ZIGHARNESS_DEBUG` | off — trace the HTTP/SSE transport to stderr |
+| `ZIGHARNESS_CONTEXT_TOKENS` | `128000` — the model's window, for trimming |
+| `ZIGHARNESS_REASONING` | off — print reasoning in the one-shot commands |
 | `NO_COLOR` | — |
 
 The same keys may live in `~/.zigharness/.env` (global) and `./.env`

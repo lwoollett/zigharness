@@ -204,6 +204,78 @@ pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home:
     return aw.toOwnedSlice();
 }
 
+pub const default_context_tokens: usize = 128_000;
+
+/// Session-wide context accounting; owned by the UI, mutated only by the
+/// agent thread while a turn runs. The estimate is bytes/4, corrected by
+/// the last measured prompt_tokens.
+pub const ContextBudget = struct {
+    context_tokens: usize = default_context_tokens,
+    /// Turn groups dropped from the model's view (the store keeps them).
+    omitted: usize = 0,
+    /// prompt_tokens not explained by the transcript: tool schemas, the
+    /// system prompt, framing. Learned from the first measured call.
+    overhead: usize = 0,
+    last: ?llm.Usage = null,
+    calls: usize = 0,
+    totals: llm.Usage = .{},
+
+    /// Rough token count of a transcript: bytes/4.
+    pub fn transcriptTokens(msgs: []const model.Message) usize {
+        var bytes: usize = 0;
+        for (msgs) |m| {
+            bytes += m.content.len + 32;
+            if (m.tool_calls_json) |tc| bytes += tc.len;
+        }
+        return bytes / 4;
+    }
+
+    /// What the next request will cost, as far as we can tell.
+    pub fn estimate(self: *const ContextBudget, msgs: []const model.Message) usize {
+        return self.overhead + transcriptTokens(msgs);
+    }
+};
+
+pub const omitted_prefix = "[Earlier turns omitted:";
+
+/// Drop the oldest turn group (up to the next user message) from the
+/// model's view and refresh the note. False when only the current turn is
+/// left.
+pub fn evictOldest(alloc: std.mem.Allocator, transcript: *[]model.Message, b: *ContextBudget) !bool {
+    const msgs = transcript.*;
+    const start: usize = if (msgs.len > 0 and std.mem.startsWith(u8, msgs[0].content, omitted_prefix)) 1 else 0;
+    var i = start + 1;
+    while (i < msgs.len and msgs[i].role != .user) : (i += 1) {}
+    if (i >= msgs.len or start >= msgs.len) return false;
+    b.omitted += 1;
+    var out: std.ArrayList(model.Message) = .empty;
+    try out.append(alloc, .{ .role = .user, .content = try std.fmt.allocPrint(
+        alloc,
+        "{s} {d} turns of conversation before this point were dropped to fit the context window. The full history is still stored; ask the user if you need what was said.]",
+        .{ omitted_prefix, b.omitted },
+    ) });
+    try out.appendSlice(alloc, msgs[i..]);
+    transcript.* = try out.toOwnedSlice(alloc);
+    return true;
+}
+
+/// Evict oldest turns until the transcript fits the budget's target.
+/// Returns the number of groups dropped.
+pub fn trimToFit(alloc: std.mem.Allocator, transcript: *[]model.Message, b: *ContextBudget, extra_tokens: usize) !usize {
+    const cap: f64 = @floatFromInt(b.context_tokens);
+    if (@as(f64, @floatFromInt(b.estimate(transcript.*) + extra_tokens)) <= cap * 0.75) return 0;
+    var dropped: usize = 0;
+    var prev: usize = b.estimate(transcript.*) + extra_tokens;
+    while (@as(f64, @floatFromInt(prev)) > cap * 0.5) {
+        if (!try evictOldest(alloc, transcript, b)) break;
+        dropped += 1;
+        const now = b.estimate(transcript.*) + extra_tokens;
+        if (now >= prev) break; // the note outweighs what it replaced
+        prev = now;
+    }
+    return dropped;
+}
+
 pub const Event = union(enum) {
     /// The user's prompt, as accepted.
     prompt: []const u8,
@@ -224,6 +296,12 @@ pub const Event = union(enum) {
     /// Nested AGENTS.md files a file tool just activated; they apply from
     /// the next LLM call on.
     conventions: []const []const u8,
+    /// Reasoning/thinking delta, where the model exposes it.
+    reasoning: []const u8,
+    /// Usage of one model call; `est_tokens` is the pre-call estimate.
+    usage: struct { call: llm.Usage, est_tokens: usize },
+    /// Older turns were dropped from the model's view to fit the window.
+    trimmed: struct { omitted: usize, est_tokens: usize },
 };
 
 pub const Sink = struct {
@@ -244,6 +322,8 @@ pub const Turn = struct {
     /// Nested AGENTS.md files activated by tool calls; owned by the UI,
     /// appended only by the agent thread while a turn runs.
     active_conventions: ?*std.ArrayList([]const u8) = null,
+    /// Context accounting; owned by the UI, mutated only while a turn runs.
+    budget: ?*ContextBudget = null,
     tools_ctx: tools.Context,
     max_turns: usize = 25,
     /// Set by a UI between steps to cut the turn short.
@@ -275,30 +355,27 @@ pub fn runTurn(t: Turn) !void {
         try t.sink.emit(t.sink.ctx, .{ .status = "thinking…" });
         // Built per call: a tool call last round may have activated a
         // nested AGENTS.md that applies from here on.
-        const system = try systemPrompt(alloc, t.io, t.tools_ctx.cwd, t.home, if (t.active_conventions) |a| a.items else &.{});
-        var hs = HandlerState{ .t = &t };
-        defer hs.partial.deinit(alloc);
-        const reply = llm.stream(alloc, t.io, t.cfg, system, t.transcript.*, tool_defs, .{
-            .ctx = @ptrCast(&hs),
-            .on_text = HandlerState.onText,
-            .on_status = HandlerState.onStatus,
-            .tick = HandlerState.onTick,
-        }) catch |e| {
-            if (e != error.Interrupted) {
-                try t.sink.emit(t.sink.ctx, .{ .failed = @errorName(e) });
-                return e;
+        const active: []const []const u8 = if (t.active_conventions) |a| a.items else &.{};
+        const system = try systemPrompt(alloc, t.io, t.tools_ctx.cwd, t.home, active);
+        if (t.budget) |b| {
+            const dropped = try trimToFit(alloc, t.transcript, b, system.len / 4);
+            if (dropped > 0) try t.sink.emit(t.sink.ctx, .{ .trimmed = .{ .omitted = dropped, .est_tokens = b.estimate(t.transcript.*) } });
+        }
+        const reply = try callModel(&t, system, &turn_messages);
+        if (t.budget) |b| {
+            b.calls += 1;
+            if (reply.usage) |u| {
+                b.totals.prompt_tokens += u.prompt_tokens;
+                b.totals.completion_tokens += u.completion_tokens;
+                b.totals.total_tokens += u.total_tokens;
+                b.last = u;
+                const base = ContextBudget.transcriptTokens(t.transcript.*);
+                const measured: usize = @intCast(@max(u.prompt_tokens, 0));
+                b.overhead = if (measured > base) measured - base else 0;
+                const est = b.estimate(t.transcript.*) + system.len / 4;
+                try t.sink.emit(t.sink.ctx, .{ .usage = .{ .call = u, .est_tokens = est } });
             }
-            // Aborted mid-stream: keep whatever text arrived, so the
-            // stored transcript matches what the user saw.
-            if (hs.partial.items.len > 0) {
-                const m = model.Message{ .role = .assistant, .content = try alloc.dupe(u8, hs.partial.items) };
-                try appendMessage(t.transcript, alloc, m);
-                try turn_messages.append(alloc, m);
-            }
-            try persist(&t, turn_messages.items);
-            try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
-            return;
-        };
+        }
         try t.sink.emit(t.sink.ctx, .{ .text_end = {} });
         try appendMessage(t.transcript, alloc, .{
             .role = .assistant,
@@ -352,6 +429,48 @@ pub fn runTurn(t: Turn) !void {
     return error.MaxTurns;
 }
 
+/// One model call with the interrupt and context-length handling. On
+/// interrupt the partial text is kept and the turn persisted.
+fn callModel(t: *const Turn, system: []const u8, turn_messages: *std.ArrayList(model.Message)) !llm.Reply {
+    const alloc = t.alloc;
+    while (true) {
+        var hs = HandlerState{ .t = t };
+        defer hs.partial.deinit(alloc);
+        const reply = llm.stream(alloc, t.io, t.cfg, system, t.transcript.*, tool_defs, .{
+            .ctx = @ptrCast(&hs),
+            .on_text = HandlerState.onText,
+            .on_reason = HandlerState.onReason,
+            .on_status = HandlerState.onStatus,
+            .tick = HandlerState.onTick,
+        }) catch |e| {
+            // The estimate was off: drop a group and try again.
+            if (e == error.ContextLengthExceeded) {
+                if (t.budget) |b| {
+                    if (try evictOldest(alloc, t.transcript, b)) {
+                        try t.sink.emit(t.sink.ctx, .{ .trimmed = .{ .omitted = 1, .est_tokens = b.estimate(t.transcript.*) } });
+                        continue;
+                    }
+                }
+            }
+            if (e != error.Interrupted) {
+                try t.sink.emit(t.sink.ctx, .{ .failed = @errorName(e) });
+                return e;
+            }
+            // Aborted mid-stream: keep whatever text arrived, so the
+            // stored transcript matches what the user saw.
+            if (hs.partial.items.len > 0) {
+                const m = model.Message{ .role = .assistant, .content = try alloc.dupe(u8, hs.partial.items) };
+                try appendMessage(t.transcript, alloc, m);
+                try turn_messages.append(alloc, m);
+            }
+            try persist(t, turn_messages.items);
+            try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
+            return e;
+        };
+        return reply;
+    }
+}
+
 /// Bridges llm.Handler callbacks to the sink. Lives on the agent's thread.
 const HandlerState = struct {
     t: *const Turn,
@@ -366,6 +485,11 @@ const HandlerState = struct {
     fn onStatus(ctx: *anyopaque, msg: []const u8) void {
         const hs: *HandlerState = @ptrCast(@alignCast(ctx));
         hs.t.sink.emit(hs.t.sink.ctx, .{ .status = msg }) catch {};
+    }
+
+    fn onReason(ctx: *anyopaque, text: []const u8) void {
+        const hs: *HandlerState = @ptrCast(@alignCast(ctx));
+        hs.t.sink.emit(hs.t.sink.ctx, .{ .reasoning = text }) catch {};
     }
 
     fn onTick(ctx: *anyopaque) error{Interrupted}!void {

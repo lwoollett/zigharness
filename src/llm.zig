@@ -43,6 +43,14 @@ pub const Reply = struct {
     finish_reason: []const u8,
     /// The tool_calls array as JSON, for verbatim transcript replay.
     tool_calls_json: []const u8,
+    /// From the stream's usage trailer, when the endpoint sends one.
+    usage: ?Usage = null,
+};
+
+pub const Usage = struct {
+    prompt_tokens: i64 = 0,
+    completion_tokens: i64 = 0,
+    total_tokens: i64 = 0,
 };
 
 pub const Error = error{
@@ -52,6 +60,8 @@ pub const Error = error{
     ReadFailed,
     StreamTooLong,
     UnsupportedCompressionMethod,
+    /// The API refused the request as too long for the model's window.
+    ContextLengthExceeded,
 } || std.http.Client.RequestError || std.http.Client.Request.ReceiveHeadError || std.Io.Writer.Error;
 
 /// Callbacks for one streaming call. All run synchronously on the caller's
@@ -60,6 +70,8 @@ pub const Handler = struct {
     ctx: *anyopaque = undefined,
     /// Each text delta, in order. Never called when the model only calls tools.
     on_text: *const fn (ctx: *anyopaque, text: []const u8) void = ignoreText,
+    /// Reasoning/thinking deltas, where the model exposes them.
+    on_reason: *const fn (ctx: *anyopaque, text: []const u8) void = ignoreReason,
     /// Progress for a busy indicator: "retry 2/8", "HTTP 503".
     on_status: *const fn (ctx: *anyopaque, msg: []const u8) void = ignoreStatus,
     /// Polled between chunks and throughout retry sleeps so a UI can
@@ -67,6 +79,7 @@ pub const Handler = struct {
     tick: *const fn (ctx: *anyopaque) error{Interrupted}!void = ignoreTick,
 
     fn ignoreText(_: *anyopaque, _: []const u8) void {}
+    fn ignoreReason(_: *anyopaque, _: []const u8) void {}
     fn ignoreStatus(_: *anyopaque, _: []const u8) void {}
     fn ignoreTick(_: *anyopaque) error{Interrupted}!void {}
 };
@@ -86,6 +99,7 @@ const WireToolCall = struct {
 const WireDelta = struct {
     role: ?[]const u8 = null,
     content: ?[]const u8 = null,
+    reasoning_content: ?[]const u8 = null,
     tool_calls: ?[]WireToolCall = null,
 };
 
@@ -106,6 +120,7 @@ const WireChunk = struct {
     choices: []WireChoice = &.{},
     // `error` is a keyword; @"..." keeps the wire name intact.
     @"error": ?WireError = null,
+    usage: ?Usage = null,
 };
 
 // ---- Request building.
@@ -128,7 +143,7 @@ pub fn buildRequestBody(
 
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(cfg.model, .{}, w);
-    try w.print(",\"temperature\":{d},\"stream\":true,\"messages\":[", .{cfg.temperature});
+    try w.print(",\"temperature\":{d},\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"messages\":[", .{cfg.temperature});
     var first = true;
     if (system.len > 0) {
         try w.writeAll("{\"role\":\"system\",\"content\":");
@@ -185,6 +200,12 @@ fn writeMessage(w: *std.Io.Writer, m: model.Message) std.Io.Writer.Error!void {
 
 // ---- Stream assembly.
 
+/// What one stream chunk contributed; slices are copied out of `alloc`.
+pub const Deltas = struct {
+    text: ?[]const u8 = null,
+    reasoning: ?[]const u8 = null,
+};
+
 /// Assembles streamed chunks into one Reply. Pure: feed it the `data:`
 /// payload of each SSE event (everything except `[DONE]`).
 pub const Accumulator = struct {
@@ -193,6 +214,7 @@ pub const Accumulator = struct {
     /// fragments and are concatenated.
     calls: std.ArrayList(Call) = .empty,
     finish_reason: ?[]const u8 = null,
+    usage: ?Usage = null,
 
     const Call = struct {
         id: []const u8 = "",
@@ -214,15 +236,16 @@ pub const Accumulator = struct {
 
     /// Feed one chunk. Returns the first choice's content delta (allocated
     /// from `alloc`) so the caller can forward it, or null.
-    pub fn feed(self: *Accumulator, alloc: std.mem.Allocator, chunk_json: []const u8) Error!?[]const u8 {
+    pub fn feed(self: *Accumulator, alloc: std.mem.Allocator, chunk_json: []const u8) Error!Deltas {
         const chunk = std.json.parseFromSliceLeaky(WireChunk, alloc, chunk_json, .{
             .ignore_unknown_fields = true,
         }) catch return error.BadJson;
+        if (chunk.usage) |u| self.usage = u;
         if (chunk.@"error") |e| {
             std.debug.print("llm: api error {s}: {s}\n", .{ e.type, e.message });
-            return error.HttpStatus;
+            return if (isContextLengthError(e.message)) error.ContextLengthExceeded else error.HttpStatus;
         }
-        if (chunk.choices.len == 0) return null; // usage-only trailer
+        if (chunk.choices.len == 0) return .{}; // usage-only trailer
         const choice = chunk.choices[0];
         if (choice.finish_reason) |f| {
             if (self.finish_reason) |old| alloc.free(old);
@@ -231,9 +254,14 @@ pub const Accumulator = struct {
         if (choice.delta.tool_calls) |tcs| {
             for (tcs) |tc| try self.feedCall(alloc, tc);
         }
-        const text = choice.delta.content orelse return null;
+        var d = Deltas{};
+        if (choice.delta.reasoning_content) |rc| {
+            if (rc.len > 0) d.reasoning = try alloc.dupe(u8, rc);
+        }
+        const text = choice.delta.content orelse return d;
         try self.content.appendSlice(alloc, text);
-        return try alloc.dupe(u8, text);
+        d.text = try alloc.dupe(u8, text);
+        return d;
     }
 
     fn feedCall(self: *Accumulator, alloc: std.mem.Allocator, tc: WireToolCall) Error!void {
@@ -276,9 +304,11 @@ pub const Accumulator = struct {
             .tool_calls = try calls.toOwnedSlice(alloc),
             .finish_reason = self.finish_reason orelse "",
             .tool_calls_json = try json_aw.toOwnedSlice(),
+            .usage = self.usage,
         };
         self.calls.clearRetainingCapacity();
         self.finish_reason = null;
+        self.usage = null;
         return reply;
     }
 };
@@ -389,7 +419,7 @@ fn streamOnce(
         var buf: [600]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "HTTP {d}: {s}", .{ @backingInt(response.head.status), snippet }) catch "HTTP error";
         handler.on_status(handler.ctx, msg);
-        return error.HttpStatus;
+        return if (isContextLengthError(text.items)) error.ContextLengthExceeded else error.HttpStatus;
     }
 
     // A single SSE line (one JSON chunk, possibly carrying a large
@@ -427,13 +457,35 @@ fn streamOnce(
         if (!std.mem.startsWith(u8, trimmed, "data:")) continue;
         const data = std.mem.trim(u8, trimmed[5..], " ");
         if (std.mem.eql(u8, data, "[DONE]")) break;
-        if (try acc.feed(alloc, data)) |delta| handler.on_text(handler.ctx, delta);
+        const d = try acc.feed(alloc, data);
+        if (d.text) |t| handler.on_text(handler.ctx, t);
+        if (d.reasoning) |r| handler.on_reason(handler.ctx, r);
     }
     return acc.finish(alloc);
 }
 
 fn mapBodyError(_: std.http.Reader.BodyError) Error {
     return error.ReadFailed;
+}
+
+/// Error-body sniff for "too long" refusals; gateways word it many ways.
+pub fn isContextLengthError(message: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    const n = @min(buf.len, message.len);
+    const lower = std.ascii.lowerString(buf[0..n], message[0..n]);
+    const needles = [_][]const u8{
+        "context_length",
+        "context length",
+        "context window",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "exceeds the model",
+    };
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, lower, needle) != null) return true;
+    }
+    return false;
 }
 
 fn zomDebugClock(io: std.Io) i64 {
