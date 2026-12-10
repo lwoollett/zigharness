@@ -34,6 +34,9 @@ pub const Options = struct {
     resume_session: ?u64 = null,
     /// The model's context window, for trimming.
     context_tokens: usize = agent.default_context_tokens,
+    /// Threshold compaction on = true (ZIGHARNESS_COMPACT); default is
+    /// last-resort-only trimming.
+    trim_mode: agent.TrimMode = .last_resort,
     /// Parsed ZIGHARNESS_MCP server configs; connected inside `run`.
     mcp_cfgs: []mcp.ServerConfig = &.{},
 };
@@ -404,7 +407,7 @@ const Ui = struct {
             if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
             try self.newSession();
             self.active.clearRetainingCapacity();
-            self.budget = .{ .context_tokens = self.budget.context_tokens };
+            self.budget = .{ .context_tokens = self.budget.context_tokens, .trim_mode = self.budget.trim_mode };
             try self.line("{s}session {d} created{s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "list")) {
@@ -416,7 +419,7 @@ const Ui = struct {
             const n = std.fmt.parseInt(u64, arg, 10) catch return self.complain("usage: /resume N  (see /list)");
             if (!(try self.resumeSession(n))) return self.complain("no such session");
             self.active.clearRetainingCapacity();
-            self.budget = .{ .context_tokens = self.budget.context_tokens };
+            self.budget = .{ .context_tokens = self.budget.context_tokens, .trim_mode = self.budget.trim_mode };
             try self.line("{s}resumed session {d} ({d} messages){s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.transcript.len, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "conventions") or eql(u8, cmd, "agents")) {
@@ -572,7 +575,7 @@ pub fn run(o: Options) !u8 {
         .tty_out = try std.Io.File.stdout().isTty(o.io),
         .colors = false,
         .model_explicit = o.model_explicit,
-        .budget = .{ .context_tokens = o.context_tokens },
+        .budget = .{ .context_tokens = o.context_tokens, .trim_mode = o.trim_mode },
         .servers = servers,
         .shared = .{ .alloc = o.session_alloc },
     };

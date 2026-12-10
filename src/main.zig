@@ -73,6 +73,7 @@ pub fn main(init: std.process.Init) !u8 {
             .store = &st,
             .environ = init.environ_map,
             .context_tokens = cfg.context_tokens,
+            .trim_mode = if (cfg.compact) .threshold else .last_resort,
             .mcp_cfgs = mcp_cfgs,
             // Only the process environment counts as deliberate: a model
             // that merely sits in a .env is a default, so a resumed session
@@ -161,7 +162,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     // The session's model wins on resume unless the env overrides it.
     var active: std.ArrayList([]const u8) = .empty;
-    var budget = agent.ContextBudget{ .context_tokens = cfg.context_tokens };
+    var budget = agent.ContextBudget{ .context_tokens = cfg.context_tokens, .trim_mode = if (cfg.compact) .threshold else .last_resort };
     var sink = CliSink{ .io = io, .session = session_serial, .show_reasoning = envSet(&env, "ZIGHARNESS_REASONING") };
 
     // MCP: connect for this turn, report notes through the sink, close at exit.
@@ -260,6 +261,7 @@ const Config = struct {
     api_key: []const u8,
     model: []const u8,
     context_tokens: usize = agent.default_context_tokens,
+    compact: bool = false,
     stall_timeout_ms: i64 = 120_000,
 };
 
@@ -278,6 +280,7 @@ fn loadConfig(ov: *const env_mod.Overlay) Config {
         .api_key = getEnv(ov, &.{ "ZIGHARNESS_API_KEY", "OPENAI_API_KEY" }) orelse "",
         .model = getEnv(ov, &.{"ZIGHARNESS_MODEL"}) orelse defaults.model,
         .context_tokens = if (getEnv(ov, &.{"ZIGHARNESS_CONTEXT_TOKENS"})) |v| std.fmt.parseInt(usize, v, 10) catch agent.default_context_tokens else agent.default_context_tokens,
+        .compact = if (getEnv(ov, &.{"ZIGHARNESS_COMPACT"})) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
         .stall_timeout_ms = if (getEnv(ov, &.{"ZIGHARNESS_STALL_TIMEOUT_MS"})) |v| std.fmt.parseInt(i64, v, 10) catch 120_000 else 120_000,
     };
 }

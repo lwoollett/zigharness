@@ -72,6 +72,12 @@ also how it is tested end to end.
 
 State lives in `~/.zigharness/harness.db`.
 
+The system prompt carries a session meter (context ≈ N of M tokens ·
+model calls · turns omitted) so the model can pace itself; fixed-
+threshold compaction is opt-in with `ZIGHARNESS_COMPACT=1` — by default
+older turns are trimmed only as a last resort, when the next request
+would not fit the window at all.
+
 ### Stalls
 
 Zig's HTTP client has no read timeout, so the harness arms a watchdog per
@@ -137,6 +143,7 @@ restores the full history. `/cost` shows the numbers.
 | `ZIGHARNESS_MODEL` | `gpt-4o-mini` |
 | `ZIGHARNESS_DEBUG` | off — trace the HTTP/SSE transport to stderr |
 | `ZIGHARNESS_CONTEXT_TOKENS` | `128000` — the model's window, for trimming |
+| `ZIGHARNESS_COMPACT` | off — `1` turns on fixed-threshold compaction (trim at 75% down to 50%); the default trims only as a last resort, when the next request would not fit the window at all |
 | `ZIGHARNESS_STALL_TIMEOUT_MS` | `120000` — no data for this long ends a model call |
 | `ZIGHARNESS_REASONING` | off — print reasoning in the one-shot commands |
 | `NO_COLOR` | — |
