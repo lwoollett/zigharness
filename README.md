@@ -23,6 +23,9 @@ is rebuilt from the stored turns on every start.
 - `bash` — `bash -c`, captured stdout+stderr+exit code, timeout
 - `edit` — exact `oldText` → `newText`; ambiguous matches are an error, never a guess
 - `write` — create/overwrite, makes parent directories
+- `trim` — the model trims its own context: drops older turns from view
+  (the store keeps everything; resume restores full history), leaving a
+  short note so the facts survive the cut
 
 ## Usage
 
