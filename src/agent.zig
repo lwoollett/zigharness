@@ -337,6 +337,9 @@ pub const Turn = struct {
 /// call, so a failure mid-loop leaves a session that resumes.
 pub fn runTurn(t: Turn) !void {
     const alloc = t.alloc;
+    // Tools poll the interrupt flag while they run.
+    var tctx = t.tools_ctx;
+    tctx.interrupt = t.interrupt;
     try appendMessage(t.transcript, alloc, .{ .role = .user, .content = t.prompt });
     try t.sink.emit(t.sink.ctx, .{ .prompt = t.prompt });
 
@@ -410,7 +413,7 @@ pub fn runTurn(t: Turn) !void {
             const name = try alloc.dupe(u8, call.name);
             try activateConventions(&t, call);
             try t.sink.emit(t.sink.ctx, .{ .tool_start = .{ .name = name, .summary = brief(call.arguments_json) } });
-            const res = tools.dispatch(t.tools_ctx, name, resArgs(call.arguments_json));
+            const res = tools.dispatch(tctx, name, resArgs(call.arguments_json));
             try t.sink.emit(t.sink.ctx, .{ .tool_end = .{ .name = name, .summary = firstLine(res.text), .failed = res.failed } });
             const m = model.Message{
                 .role = .tool,
@@ -453,7 +456,7 @@ fn callModel(t: *const Turn, system: []const u8, turn_messages: *std.ArrayList(m
                 }
             }
             if (e != error.Interrupted) {
-                try t.sink.emit(t.sink.ctx, .{ .failed = @errorName(e) });
+                try t.sink.emit(t.sink.ctx, .{ .failed = if (e == error.Stall) "Stall: no data from the model before the timeout" else @errorName(e) });
                 return e;
             }
             // Aborted mid-stream: keep whatever text arrived, so the

@@ -20,6 +20,8 @@ pub const Context = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     cwd: []const u8,
+    /// Polled while a command runs; set to cut it short.
+    interrupt: ?*std.atomic.Value(bool) = null,
 };
 
 // ---- Tool schemas (JSON Schema for the arguments object).
@@ -135,37 +137,90 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
         return .{ .text = "Invalid arguments for bash.", .failed = true };
     const ms = std.math.clamp(a.timeout orelse default_bash_timeout_ms, 100, 600_000);
 
-    const res = std.process.run(ctx.alloc, ctx.io, .{
+    var child = std.process.spawn(ctx.io, .{
         .argv = &.{ "bash", "-c", a.command },
         .cwd = .{ .path = ctx.cwd },
-        .stdout_limit = .limited(max_output_bytes),
-        .stderr_limit = .limited(max_output_bytes),
-        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .boot } },
-    }) catch |e| {
-        return fail(ctx, "bash failed to run: {s}", .{@errorName(e)});
-    };
-    defer ctx.alloc.free(res.stdout);
-    defer ctx.alloc.free(res.stderr);
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        // Own process group: an interrupt must take the whole tree, or
+        // bash's children keep the pipes open and the read never ends.
+        .pgid = 0,
+    }) catch |e| return fail(ctx, "bash failed to start: {s}", .{@errorName(e)});
+    defer child.kill(ctx.io);
+
+    var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: std.Io.File.MultiReader = undefined;
+    mr.init(ctx.alloc, ctx.io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer mr.deinit();
+
+    // Poll in short slices so the interrupt flag is seen within ~100ms.
+    // `ms` is an inactivity timeout, as std.process.run's was.
+    var idle_ms: i64 = 0;
+    var stopped: ?[]const u8 = null;
+    while (true) {
+        mr.fill(64, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .boot } }) catch |e| switch (e) {
+            error.EndOfStream => break,
+            error.Timeout => {
+                if (ctx.interrupt) |flag| {
+                    if (flag.load(.acquire)) {
+                        stopped = "interrupted by user";
+                        break;
+                    }
+                }
+                idle_ms += 100;
+                if (idle_ms >= ms) {
+                    stopped = "timed out";
+                    break;
+                }
+                continue;
+            },
+            else => break,
+        };
+        idle_ms = 0;
+        if (mr.reader(0).buffered().len > max_output_bytes or mr.reader(1).buffered().len > max_output_bytes) {
+            stopped = "output limit exceeded";
+            break;
+        }
+    }
+    if (stopped != null) killGroup(child.id.?);
+
+    const term = child.wait(ctx.io) catch std.process.Child.Term{ .unknown = 0 };
+    const stdout = mr.toOwnedSlice(0) catch "";
+    const stderr = mr.toOwnedSlice(1) catch "";
+    defer ctx.alloc.free(stdout);
+    defer ctx.alloc.free(stderr);
 
     var aw: std.Io.Writer.Allocating = .init(ctx.alloc);
     errdefer aw.deinit();
     const w = &aw.writer;
     w.writeAll("exit: ") catch {};
-    // Term.format, not "{t}": the tag name alone drops the exit code the
-    // model needs to tell success from failure.
-    res.term.format(w) catch {};
+    if (stopped) |why| {
+        w.print("{s}", .{why}) catch {};
+    } else {
+        // Term.format, not "{t}": the tag name alone drops the exit code the
+        // model needs to tell success from failure.
+        term.format(w) catch {};
+    }
     w.writeByte('\n') catch {};
-    if (res.stdout.len > 0) {
+    if (stdout.len > 0) {
         w.writeAll("--- stdout ---\n") catch {};
-        w.writeAll(res.stdout) catch {};
-        if (res.stdout[res.stdout.len - 1] != '\n') w.writeByte('\n') catch {};
+        w.writeAll(stdout) catch {};
+        if (stdout[stdout.len - 1] != '\n') w.writeByte('\n') catch {};
     }
-    if (res.stderr.len > 0) {
+    if (stderr.len > 0) {
         w.writeAll("--- stderr ---\n") catch {};
-        w.writeAll(res.stderr) catch {};
-        if (res.stderr[res.stderr.len - 1] != '\n') w.writeByte('\n') catch {};
+        w.writeAll(stderr) catch {};
+        if (stderr[stderr.len - 1] != '\n') w.writeByte('\n') catch {};
     }
-    return .{ .text = aw.toOwnedSlice() catch "Out of memory.", .failed = !res.term.success() };
+    return .{ .text = aw.toOwnedSlice() catch "Out of memory.", .failed = stopped != null or !term.success() };
+}
+
+/// SIGKILL the child's whole process group: it was spawned with pgid 0,
+/// so the group id is its pid.
+fn killGroup(id: std.process.Child.Id) void {
+    const pid: std.posix.pid_t = @intCast(id);
+    std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
 }
 
 // ---- edit.

@@ -1,6 +1,7 @@
 //! Tests for the harness modules. Each case pins a bug that happened
 //! live at least once.
 const std = @import("std");
+const zom = @import("zom");
 const testing = std.testing;
 const model = @import("model.zig");
 const llm = @import("llm.zig");
@@ -699,4 +700,36 @@ test "trimToFit evicts only above 75% of the window and stops at 50%" {
     try testing.expectEqual(@as(usize, 3), big.len);
     try testing.expect(std.mem.startsWith(u8, big[0].content, agent.omitted_prefix));
     try testing.expect(std.mem.startsWith(u8, big[1].content, "u3 "));
+}
+
+// ---- tools.zig: bash under interrupt and timeout
+
+test "bash: exit code, stdout and stderr; interrupt kills the whole process group; inactivity timeout" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = "." };
+
+    const ok = tools.bash(ctx, "{\"command\":\"echo out; echo err >&2; exit 3\"}");
+    try testing.expect(ok.failed);
+    try testing.expect(std.mem.indexOf(u8, ok.text, "exit: exited with code 3") != null);
+    try testing.expect(std.mem.indexOf(u8, ok.text, "--- stdout ---\nout") != null);
+    try testing.expect(std.mem.indexOf(u8, ok.text, "--- stderr ---\nerr") != null);
+
+    // Interrupt set before the call: the command dies within a poll tick
+    // and nothing it spawned survives.
+    var flag = std.atomic.Value(bool).init(true);
+    const started = zom.wallClockMillis();
+    const cut = tools.bash(.{ .alloc = a, .io = io, .cwd = ".", .interrupt = &flag }, "{\"command\":\"sleep 30 # zh-interrupt-marker\"}");
+    try testing.expect(zom.wallClockMillis() - started < 10_000);
+    try testing.expect(cut.failed);
+    try testing.expect(std.mem.indexOf(u8, cut.text, "interrupted by user") != null);
+    const pgrep = try std.process.run(a, io, .{ .argv = &.{ "pgrep", "-f", "zh-interrupt-marker" } });
+    try testing.expect(!pgrep.term.success());
+
+    // Inactivity: no output for the timeout ends the command.
+    const slow = tools.bash(ctx, "{\"command\":\"sleep 5\",\"timeout\":300}");
+    try testing.expect(slow.failed);
+    try testing.expect(std.mem.indexOf(u8, slow.text, "timed out") != null);
 }

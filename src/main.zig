@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !u8 {
             .session_alloc = arena_alloc,
             .ui_alloc = ui_arena.allocator(),
             .io = io,
-            .cfg = .{ .base_url = cfg.base_url, .api_key = cfg.api_key, .model = cfg.model },
+            .cfg = .{ .base_url = cfg.base_url, .api_key = cfg.api_key, .model = cfg.model, .stall_timeout_ms = cfg.stall_timeout_ms },
             .store = &st,
             .environ = init.environ_map,
             .context_tokens = cfg.context_tokens,
@@ -164,6 +164,7 @@ pub fn main(init: std.process.Init) !u8 {
             .api_key = cfg.api_key,
             .model = if (init.environ_map.get("ZIGHARNESS_MODEL") != null) cfg.model else session_model,
             .debug = envSet(&env, "ZIGHARNESS_DEBUG"),
+            .stall_timeout_ms = cfg.stall_timeout_ms,
         },
         .store = &st,
         .session_serial = session_serial,
@@ -174,10 +175,8 @@ pub fn main(init: std.process.Init) !u8 {
         .budget = &budget,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
-    }) catch |e| {
-        var buf: [160]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "\n[harness] turn failed: {s} — session {d} is resumable\n", .{ @errorName(e), session_serial }) catch "\n[harness] turn failed\n";
-        try writeOut(io, msg);
+    }) catch {
+        // The sink already reported the failure; just fail the exit.
         return 1;
     };
     return 0;
@@ -235,6 +234,7 @@ const Config = struct {
     api_key: []const u8,
     model: []const u8,
     context_tokens: usize = agent.default_context_tokens,
+    stall_timeout_ms: i64 = 120_000,
 };
 
 fn getEnv(ov: *const env_mod.Overlay, names: []const []const u8) ?[]const u8 {
@@ -252,6 +252,7 @@ fn loadConfig(ov: *const env_mod.Overlay) Config {
         .api_key = getEnv(ov, &.{ "ZIGHARNESS_API_KEY", "OPENAI_API_KEY" }) orelse "",
         .model = getEnv(ov, &.{"ZIGHARNESS_MODEL"}) orelse defaults.model,
         .context_tokens = if (getEnv(ov, &.{"ZIGHARNESS_CONTEXT_TOKENS"})) |v| std.fmt.parseInt(usize, v, 10) catch agent.default_context_tokens else agent.default_context_tokens,
+        .stall_timeout_ms = if (getEnv(ov, &.{"ZIGHARNESS_STALL_TIMEOUT_MS"})) |v| std.fmt.parseInt(i64, v, 10) catch 120_000 else 120_000,
     };
 }
 

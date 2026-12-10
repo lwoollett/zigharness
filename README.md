@@ -59,7 +59,7 @@ The secret word is **pinecone**.
 | `↑` / `↓` | prompt history |
 | `ctrl+a` `ctrl+e` | start / end of line |
 | `ctrl+u` `ctrl+k` `ctrl+w` | clear line / kill to end / kill word |
-| `esc` / `ctrl+c` | interrupt the running turn (between steps) |
+| `esc` / `ctrl+c` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
 
 `/new` `/resume N` `/list` `/model` `/cost` `/conventions` `/help` `/quit`.
@@ -70,6 +70,15 @@ line until EOF — `printf 'hello\n/quit\n' | zigharness tui` — which is
 also how it is tested end to end.
 
 State lives in `~/.zigharness/harness.db`.
+
+### Stalls
+
+Zig's HTTP client has no read timeout, so the harness arms a watchdog per
+model call: no data for `ZIGHARNESS_STALL_TIMEOUT_MS` (120s) and the socket
+is shut down, which wakes the blocked read. A stall before any text arrived
+is retried like a 503; after text has streamed the turn fails as `Stall`
+rather than repeat itself. A server that hangs up mid-stream is the same
+error instead of a silently truncated answer.
 
 ## Project conventions
 
@@ -114,6 +123,7 @@ restores the full history. `/cost` shows the numbers.
 | `ZIGHARNESS_MODEL` | `gpt-4o-mini` |
 | `ZIGHARNESS_DEBUG` | off — trace the HTTP/SSE transport to stderr |
 | `ZIGHARNESS_CONTEXT_TOKENS` | `128000` — the model's window, for trimming |
+| `ZIGHARNESS_STALL_TIMEOUT_MS` | `120000` — no data for this long ends a model call |
 | `ZIGHARNESS_REASONING` | off — print reasoning in the one-shot commands |
 | `NO_COLOR` | — |
 

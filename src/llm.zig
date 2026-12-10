@@ -19,6 +19,9 @@ pub const Config = struct {
     retry_max_ms: i64 = 30_000,
     /// Trace the transport to stderr (ZIGHARNESS_DEBUG).
     debug: bool = false,
+    /// A receive with no data for this long is a stall. Must be generous:
+    /// the TLS layer cannot resume mid-record, so a timeout ends the read.
+    stall_timeout_ms: i64 = 120_000,
 };
 
 pub const Tool = struct {
@@ -62,6 +65,8 @@ pub const Error = error{
     UnsupportedCompressionMethod,
     /// The API refused the request as too long for the model's window.
     ContextLengthExceeded,
+    /// No data arrived before the receive timeout.
+    Stall,
 } || std.http.Client.RequestError || std.http.Client.Request.ReceiveHeadError || std.Io.Writer.Error;
 
 /// Callbacks for one streaming call. All run synchronously on the caller's
@@ -317,6 +322,9 @@ pub const Accumulator = struct {
 
 /// Status of the most recent request (for retry classification).
 threadlocal var last_status: u16 = 0;
+/// Any delta was forwarded during the current attempt: a stall after this
+/// must not be retried, or text would be repeated.
+threadlocal var delivered_any: bool = false;
 
 /// One streaming round-trip, retrying on transient 429/503 with
 /// exponential backoff. Retries only ever happen before the first chunk
@@ -346,12 +354,13 @@ pub fn stream(
     while (true) {
         attempt += 1;
         return streamOnce(alloc, io, uri, auth, body, handler, cfg) catch |e| {
-            const transient = e == error.HttpStatus and (last_status == 429 or last_status == 503);
+            const transient = (e == error.HttpStatus and (last_status == 429 or last_status == 503)) or
+                (e == error.Stall and !delivered_any);
             if (!transient or attempt >= cfg.max_retries) return e;
             const scale: u6 = @intCast(@min(attempt - 1, 16));
             const delay_ms: i64 = @min(cfg.retry_base_ms << scale, cfg.retry_max_ms);
             var buf: [96]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "retry {d}/{d} after HTTP {d}", .{ attempt, cfg.max_retries, last_status }) catch "retrying";
+            const msg = std.fmt.bufPrint(&buf, "retry {d}/{d} after {s}", .{ attempt, cfg.max_retries, @errorName(e) }) catch "retrying";
             handler.on_status(handler.ctx, msg);
             try sleepSlices(io, delay_ms, handler);
             continue;
@@ -393,12 +402,24 @@ fn streamOnce(
         .keep_alive = false,
     });
     defer req.deinit();
+    delivered_any = false;
+    var watchdog = Watchdog{
+        .io = io,
+        .fd = req.connection.?.stream_reader.stream.socket.handle,
+        .timeout_ms = cfg.stall_timeout_ms,
+        .last_data_ms = std.atomic.Value(i64).init(clockMs(io)),
+    };
+    const watcher = std.Thread.spawn(.{}, Watchdog.main, .{&watchdog}) catch null;
+    defer if (watcher) |t| {
+        watchdog.done.store(true, .release);
+        t.join();
+    };
 
     req.transfer_encoding = .{ .content_length = body.len };
     try req.sendBodyComplete(body);
     if (cfg.debug) std.debug.print("llm: request sent ({d} bytes), awaiting head\n", .{body.len});
 
-    var response = try req.receiveHead(&.{});
+    var response = req.receiveHead(&.{}) catch |e| return if (watchdog.fired.load(.acquire)) error.Stall else e;
     last_status = @backingInt(response.head.status);
     if (cfg.debug) std.debug.print("llm: head status={d} type={s} encoding={s} transfer={s}\n", .{
         @backingInt(response.head.status),
@@ -439,33 +460,76 @@ fn streamOnce(
     var acc: Accumulator = .{};
     defer acc.deinit(alloc);
     var lines: usize = 0;
-    const started_ms = zomDebugClock(io);
+    var saw_done = false;
+    const started_ms = clockMs(io);
     while (true) {
         try handler.tick(handler.ctx);
+        watchdog.last_data_ms.store(clockMs(io), .release);
         // NOT takeDelimiterExclusive: it tosses only the line, never the
         // delimiter, so the next call finds a zero-length line at the seek
         // position and spins forever. `takeDelimiter` consumes both.
         const line = reader.takeDelimiter('\n') catch |e| switch (e) {
-            error.ReadFailed => return if (response.bodyErr()) |be| mapBodyError(be) else error.ReadFailed,
+            error.ReadFailed => return error.Stall, // cut before [DONE]
             else => |other| return other,
         } orelse break;
         const trimmed = std.mem.trimEnd(u8, line, "\r");
         if (cfg.debug and lines < 400) {
             lines += 1;
-            std.debug.print("llm: +{d}ms line {d} ({d} bytes): {s}\n", .{ zomDebugClock(io) - started_ms, lines, line.len, trimmed[0..@min(trimmed.len, 90)] });
+            std.debug.print("llm: +{d}ms line {d} ({d} bytes): {s}\n", .{ clockMs(io) - started_ms, lines, line.len, trimmed[0..@min(trimmed.len, 90)] });
         }
         if (!std.mem.startsWith(u8, trimmed, "data:")) continue;
         const data = std.mem.trim(u8, trimmed[5..], " ");
-        if (std.mem.eql(u8, data, "[DONE]")) break;
+        if (std.mem.eql(u8, data, "[DONE]")) {
+            saw_done = true;
+            break;
+        }
         const d = try acc.feed(alloc, data);
-        if (d.text) |t| handler.on_text(handler.ctx, t);
-        if (d.reasoning) |r| handler.on_reason(handler.ctx, r);
+        if (d.text) |t| {
+            delivered_any = true;
+            handler.on_text(handler.ctx, t);
+        }
+        if (d.reasoning) |r| {
+            delivered_any = true;
+            handler.on_reason(handler.ctx, r);
+        }
     }
+    // EOF before [DONE]: the server hung up, or the watchdog cut a silent
+    // stream. Either way the reply would be silently truncated.
+    if (!saw_done) return error.Stall;
     return acc.finish(alloc);
 }
 
 fn mapBodyError(_: std.http.Reader.BodyError) Error {
     return error.ReadFailed;
+}
+
+/// Ends a stream that has gone silent. The client has no read timeout
+/// and the kernel's SO_RCVTIMEO makes Io.Threaded panic on EAGAIN, so
+/// the watchdog shuts the socket down, which wakes the blocked read with
+/// a normal EOF.
+const Watchdog = struct {
+    io: std.Io,
+    fd: std.posix.socket_t,
+    timeout_ms: i64,
+    last_data_ms: std.atomic.Value(i64),
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn main(w: *Watchdog) void {
+        while (!w.done.load(.acquire)) {
+            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .boot } }).sleep(w.io) catch {};
+            const idle = clockMs(w.io) - w.last_data_ms.load(.acquire);
+            if (idle >= w.timeout_ms) {
+                w.fired.store(true, .release);
+                _ = std.c.shutdown(w.fd, std.posix.SHUT.RDWR);
+                return;
+            }
+        }
+    }
+};
+
+fn clockMs(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .real).toMilliseconds();
 }
 
 /// Error-body sniff for "too long" refusals; gateways word it many ways.
