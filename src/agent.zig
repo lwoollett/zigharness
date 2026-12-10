@@ -293,6 +293,14 @@ pub fn findSkill(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[
 }
 
 pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, active: []const []const u8) ![]u8 {
+    return systemPromptMetered(alloc, io, cwd, home, active, null);
+}
+
+/// Same, with the session meter shown to the model: context size and
+/// call count after every turn — it can pace itself (the Freehand
+/// finding: a visible meter is cheaper than a compaction policy).
+/// `meter` is null before the first measured call.
+pub fn systemPromptMetered(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, active: []const []const u8, meter: ?[]const u8) ![]u8 {
     const base = try std.fmt.allocPrint(alloc,
         \\You are zigharness, a coding agent working in the user's terminal.
         \\Working directory: {s}
@@ -308,15 +316,21 @@ pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home:
         \\plain text: concisely and exactly.
         \\
     , .{cwd});
-    const conv = try loadConventions(alloc, io, cwd, home);
-    if (conv.text.len == 0 and active.len == 0) return base;
     var aw: std.Io.Writer.Allocating = .init(alloc);
-    try aw.writer.print("{s}\n## Project conventions\n" ++
-        "These are the project's own rules, read from AGENTS.md files in the working" ++
-        " directory and its parents up to the git root (most specific last), from" ++
-        " ~/.zigharness/AGENTS.md, and from subdirectories you have worked in." ++
-        " Follow them where they apply; a nested file's rules govern its own" ++
-        " subtree.{s}\n", .{ base, conv.text });
+    if (meter) |m| {
+        try aw.writer.print("{s}\n## Session meter\n{s}\n", .{ base, m });
+    } else {
+        try aw.writer.print("{s}\n", .{base});
+    }
+    const conv = try loadConventions(alloc, io, cwd, home);
+    if (conv.text.len != 0 or active.len != 0) {
+        try aw.writer.print("\n## Project conventions\n" ++
+            "These are the project's own rules, read from AGENTS.md files in the working" ++
+            " directory and its parents up to the git root (most specific last), from" ++
+            " ~/.zigharness/AGENTS.md and ~/.agents/AGENTS.md, and from subdirectories you" ++
+            " have worked in. Follow them where they apply; a nested file's rules govern" ++
+            " its own subtree.{s}\n", .{conv.text});
+    }
     for (active) |path| {
         const body = (readConventionFile(alloc, io, path) catch continue) orelse continue;
         try aw.writer.print("\n### {s}\n", .{path});
@@ -331,8 +345,21 @@ pub const default_context_tokens: usize = 128_000;
 /// Session-wide context accounting; owned by the UI, mutated only by the
 /// agent thread while a turn runs. The estimate is bytes/4, corrected by
 /// the last measured prompt_tokens.
+/// Automatic compaction policy. Freehand's finding: fixed-threshold
+/// trimming helps weaker models and cages frontier ones, so the
+/// threshold mode is opt-in (ZIGHARNESS_COMPACT=1). The default trims
+/// ONLY as a last resort — when the next request would not fit the
+/// window at all — so a small model never ends its turn there.
+pub const TrimMode = enum {
+    /// Only trim when the next request would exceed the window.
+    last_resort,
+    /// Threshold trim at 75%/50% (the old behaviour).
+    threshold,
+};
+
 pub const ContextBudget = struct {
     context_tokens: usize = default_context_tokens,
+    trim_mode: TrimMode = .last_resort,
     /// Turn groups dropped from the model's view (the store keeps them).
     omitted: usize = 0,
     /// prompt_tokens not explained by the transcript: tool schemas, the
@@ -385,7 +412,11 @@ pub fn evictOldest(alloc: std.mem.Allocator, transcript: *[]model.Message, b: *C
 /// Returns the number of groups dropped.
 pub fn trimToFit(alloc: std.mem.Allocator, transcript: *[]model.Message, b: *ContextBudget, extra_tokens: usize) !usize {
     const cap: f64 = @floatFromInt(b.context_tokens);
-    if (@as(f64, @floatFromInt(b.estimate(transcript.*) + extra_tokens)) <= cap * 0.75) return 0;
+    const next = b.estimate(transcript.*) + extra_tokens;
+    switch (b.trim_mode) {
+        .last_resort => if (@as(f64, @floatFromInt(next)) <= cap) return 0,
+        .threshold => if (@as(f64, @floatFromInt(next)) <= cap * 0.75) return 0,
+    }
     var dropped: usize = 0;
     var prev: usize = b.estimate(transcript.*) + extra_tokens;
     while (@as(f64, @floatFromInt(prev)) > cap * 0.5) {
@@ -483,7 +514,14 @@ pub fn runTurn(t: Turn) !void {
         // Built per call: a tool call last round may have activated a
         // nested AGENTS.md that applies from here on.
         const active: []const []const u8 = if (t.active_conventions) |a| a.items else &.{};
-        const system = try systemPrompt(alloc, t.io, t.tools_ctx.cwd, t.home, active);
+        // The session meter, shown to the model after the first
+        // measured call (context pace, tokens, calls).
+        const meter: ?[]const u8 = if (t.budget) |b| try std.fmt.allocPrint(
+            alloc,
+            "context ≈ {d} of {d} tokens · {d} model calls · {d} turns omitted from view",
+            .{ b.estimate(t.transcript.*), b.context_tokens, b.calls, b.omitted },
+        ) else null;
+        const system = try systemPromptMetered(alloc, t.io, t.tools_ctx.cwd, t.home, active, meter);
         const defs = try t.mcp_servers.defs(alloc);
         if (t.budget) |b| {
             const dropped = try trimToFit(alloc, t.transcript, b, system.len / 4);

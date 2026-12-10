@@ -692,7 +692,7 @@ test "trimToFit evicts only above 75% of the window and stops at 50%" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
-    var budget = agent.ContextBudget{ .context_tokens = 1000 };
+    var budget = agent.ContextBudget{ .context_tokens = 1000, .trim_mode = .threshold };
     var small: []model.Message = try group(a, 0, 10);
     try testing.expectEqual(@as(usize, 0), try agent.trimToFit(a, &small, &budget, 0));
 
@@ -705,6 +705,32 @@ test "trimToFit evicts only above 75% of the window and stops at 50%" {
     try testing.expectEqual(@as(usize, 3), big.len);
     try testing.expect(std.mem.startsWith(u8, big[0].content, agent.omitted_prefix));
     try testing.expect(std.mem.startsWith(u8, big[1].content, "u3 "));
+}
+
+test "trimToFit last_resort trims only when the request would not fit" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = agent.ContextBudget{ .context_tokens = 1000, .trim_mode = .last_resort };
+    var big: []model.Message = &.{};
+    for (0..8) |n| big = try std.mem.concat(a, model.Message, &.{ big, try group(a, n, 300) });
+    // ~8 groups ≈ 3k tokens, well over the 1000 window: last_resort
+    // trims down until it fits (the same 50% stop rule keeps a margin).
+    const dropped = try agent.trimToFit(a, &big, &budget, 0);
+    try testing.expect(dropped > 0);
+    try testing.expect(budget.estimate(big) + budget.overhead <= 1600); // margin from the 50% stop
+}
+
+test "systemPromptMetered carries the meter; bare systemPrompt does not" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const plain = try agent.systemPrompt(a, io, "/tmp", null, &.{});
+    try testing.expect(std.mem.indexOf(u8, plain, "Session meter") == null);
+    const metered = try agent.systemPromptMetered(a, io, "/tmp", null, &.{}, "context ≈ 900 of 1000 tokens · 7 model calls · 2 turns omitted from view");
+    try testing.expect(std.mem.indexOf(u8, metered, "## Session meter") != null);
+    try testing.expect(std.mem.indexOf(u8, metered, "900 of 1000") != null);
 }
 
 // ---- tools.zig: bash under interrupt and timeout
