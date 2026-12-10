@@ -490,6 +490,8 @@ test "conventions: user file, then parents root-first, closest last; CLAUDE.md o
     try tmp.dir.createDirPath(io, "treeC");
     try tmp.dir.createDirPath(io, "home/.zigharness");
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.zigharness/AGENTS.md", .data = "user rules" });
+    try tmp.dir.createDirPath(io, "home/.agents");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.agents/AGENTS.md", .data = "wide agent rules" });
 
     const root = try std.process.currentPathAlloc(io, a);
     const base = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}", .{ root, tmp.sub_path });
@@ -497,11 +499,13 @@ test "conventions: user file, then parents root-first, closest last; CLAUDE.md o
     const pkg = try std.fmt.allocPrint(a, "{s}/treeA/pkg", .{base});
 
     const conv = try agent.loadConventions(a, io, pkg, home);
-    // Exactly: the user file, then the chain from the git root down.
-    try testing.expectEqual(@as(usize, 3), conv.names.len);
+    // Exactly: the two user files (harness-specific, then ~/.agents),
+    // then the chain from the git root down.
+    try testing.expectEqual(@as(usize, 4), conv.names.len);
     try testing.expect(std.mem.endsWith(u8, conv.names[0], "home/.zigharness/AGENTS.md"));
-    try testing.expect(std.mem.endsWith(u8, conv.names[1], "treeA/AGENTS.md"));
-    try testing.expect(std.mem.endsWith(u8, conv.names[2], "treeA/pkg/AGENTS.md"));
+    try testing.expect(std.mem.endsWith(u8, conv.names[1], "home/.agents/AGENTS.md"));
+    try testing.expect(std.mem.endsWith(u8, conv.names[2], "treeA/AGENTS.md"));
+    try testing.expect(std.mem.endsWith(u8, conv.names[3], "treeA/pkg/AGENTS.md"));
     try testing.expect(std.mem.indexOf(u8, conv.text, "above the repo") == null);
     // Root rules read first, the closest file last.
     try testing.expect(std.mem.indexOf(u8, conv.text, "root rules").? < std.mem.indexOf(u8, conv.text, "leaf rules").?);

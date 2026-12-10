@@ -159,8 +159,13 @@ pub fn loadConventions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, ho
     var budget: usize = max_conventions_bytes;
 
     if (home) |h| {
-        const user_dir = try std.fmt.allocPrint(alloc, "{s}/.zigharness", .{h});
-        if (try findConventionFile(alloc, io, user_dir)) |path| try appendConventions(alloc, io, &aw, &names, path, &budget);
+        // Global rules: harness-specific first, then the user-wide
+        // agent-files location (~/.agents — where skill/agent
+        // conventions commonly live across tools).
+        for ([_][]const u8{ ".zigharness", ".agents" }) |leaf| {
+            const user_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ h, leaf });
+            if (try findConventionFile(alloc, io, user_dir)) |path| try appendConventions(alloc, io, &aw, &names, path, &budget);
+        }
     }
     for (try conventionChain(alloc, io, cwd, home)) |dir_path| {
         if (try findConventionFile(alloc, io, dir_path)) |path| try appendConventions(alloc, io, &aw, &names, path, &budget);
