@@ -88,6 +88,8 @@ them into the system prompt, re-reading every turn so edits apply at
 once:
 
 - `~/.zigharness/AGENTS.md` — your rules, applied everywhere;
+- `~/.agents/AGENTS.md` — the user-wide agent-files location, also
+  applied everywhere (checked after the harness-specific file);
 - `AGENTS.md` in the session's directory **and every parent up to the git
   root** (or `$HOME` outside a repository), root first, so a session
   started in a subdirectory still gets the repo's rules and the closest
