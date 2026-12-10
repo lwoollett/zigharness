@@ -7,12 +7,56 @@ const model = @import("model.zig");
 const llm = @import("llm.zig");
 const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
+const mcp = @import("mcp.zig");
 
 pub const tool_defs: []const llm.Tool = &.{
     .{ .name = "read", .description = "Read a file from disk. Returns numbered lines.", .parameters_json = tools.read_schema },
     .{ .name = "bash", .description = "Run a shell command via bash -c and return stdout, stderr and the exit code.", .parameters_json = tools.bash_schema },
     .{ .name = "edit", .description = "Replace one exact occurrence of oldText with newText in a file.", .parameters_json = tools.edit_schema },
     .{ .name = "write", .description = "Create or overwrite a file with the given content.", .parameters_json = tools.write_schema },
+};
+
+/// Live MCP connections for a turn. Tool schemas are appended to the
+/// built-in `tool_defs` (built once by `allToolDefs`); a model tool
+/// call whose name carries a connected server's prefix dispatches to
+/// that server's `tools/call`.
+pub const McpServers = struct {
+    conns: []*mcp.Connection = &.{},
+
+    pub fn defs(self: *const McpServers, alloc: std.mem.Allocator) ![]const llm.Tool {
+        var total = tool_defs.len;
+        for (self.conns) |c| total += c.tools.len;
+        const out = try alloc.alloc(llm.Tool, total);
+        @memcpy(out[0..tool_defs.len], tool_defs);
+        var i = tool_defs.len;
+        for (self.conns) |c| {
+            @memcpy(out[i .. i + c.tools.len], c.tools);
+            i += c.tools.len;
+        }
+        return out;
+    }
+
+    /// Find the server owning a harness-facing tool name.
+    fn owner(self: *const McpServers, name: []const u8) ?*mcp.Connection {
+        for (self.conns) |c| {
+            if (!std.mem.startsWith(u8, name, c.server_name)) continue;
+            const rest = name[c.server_name.len..];
+            if (std.mem.startsWith(u8, rest, "__")) return c;
+        }
+        return null;
+    }
+
+    /// Dispatch one MCP tool call. Null when `name` is not prefixed by
+    /// any connected server (caller falls back to the built-ins).
+    pub fn dispatch(self: *const McpServers, alloc: std.mem.Allocator, name: []const u8, args_json: []const u8) ?tools.Result {
+        const conn = self.owner(name) orelse return null;
+        const mcp_name = name[conn.server_name.len + 2 ..];
+        const res = mcp.callTool(conn, mcp_name, args_json) catch |e| {
+            const text = std.fmt.allocPrint(alloc, "mcp {s} failed: {s}", .{ conn.server_name, @errorName(e) }) catch "mcp call failed.";
+            return .{ .text = text, .failed = true };
+        };
+        return .{ .text = res.text, .failed = res.failed };
+    }
 };
 
 /// Context files a project uses to tell the agent its conventions,
@@ -324,6 +368,8 @@ pub const Turn = struct {
     active_conventions: ?*std.ArrayList([]const u8) = null,
     /// Context accounting; owned by the UI, mutated only while a turn runs.
     budget: ?*ContextBudget = null,
+    /// Live MCP server connections; empty when none are configured.
+    mcp_servers: *const McpServers = &.{},
     tools_ctx: tools.Context,
     max_turns: usize = 25,
     /// Set by a UI between steps to cut the turn short.
@@ -360,11 +406,12 @@ pub fn runTurn(t: Turn) !void {
         // nested AGENTS.md that applies from here on.
         const active: []const []const u8 = if (t.active_conventions) |a| a.items else &.{};
         const system = try systemPrompt(alloc, t.io, t.tools_ctx.cwd, t.home, active);
+        const defs = try t.mcp_servers.defs(alloc);
         if (t.budget) |b| {
             const dropped = try trimToFit(alloc, t.transcript, b, system.len / 4);
             if (dropped > 0) try t.sink.emit(t.sink.ctx, .{ .trimmed = .{ .omitted = dropped, .est_tokens = b.estimate(t.transcript.*) } });
         }
-        const reply = try callModel(&t, system, &turn_messages);
+        const reply = try callModel(&t, system, defs, &turn_messages);
         if (t.budget) |b| {
             b.calls += 1;
             if (reply.usage) |u| {
@@ -413,7 +460,8 @@ pub fn runTurn(t: Turn) !void {
             const name = try alloc.dupe(u8, call.name);
             try activateConventions(&t, call);
             try t.sink.emit(t.sink.ctx, .{ .tool_start = .{ .name = name, .summary = brief(call.arguments_json) } });
-            const res = tools.dispatch(tctx, name, resArgs(call.arguments_json));
+            const res = t.mcp_servers.dispatch(alloc, name, resArgs(call.arguments_json)) orelse
+                tools.dispatch(tctx, name, resArgs(call.arguments_json));
             try t.sink.emit(t.sink.ctx, .{ .tool_end = .{ .name = name, .summary = firstLine(res.text), .failed = res.failed } });
             const m = model.Message{
                 .role = .tool,
@@ -434,12 +482,12 @@ pub fn runTurn(t: Turn) !void {
 
 /// One model call with the interrupt and context-length handling. On
 /// interrupt the partial text is kept and the turn persisted.
-fn callModel(t: *const Turn, system: []const u8, turn_messages: *std.ArrayList(model.Message)) !llm.Reply {
+fn callModel(t: *const Turn, system: []const u8, defs: []const llm.Tool, turn_messages: *std.ArrayList(model.Message)) !llm.Reply {
     const alloc = t.alloc;
     while (true) {
         var hs = HandlerState{ .t = t };
         defer hs.partial.deinit(alloc);
-        const reply = llm.stream(alloc, t.io, t.cfg, system, t.transcript.*, tool_defs, .{
+        const reply = llm.stream(alloc, t.io, t.cfg, system, t.transcript.*, defs, .{
             .ctx = @ptrCast(&hs),
             .on_text = HandlerState.onText,
             .on_reason = HandlerState.onReason,

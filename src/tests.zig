@@ -8,5 +8,6 @@ test {
     _ = @import("term.zig");
     _ = @import("tui.zig");
     _ = @import("env.zig");
+    _ = @import("mcp.zig");
     _ = @import("harness_test.zig");
 }

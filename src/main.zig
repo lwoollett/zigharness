@@ -19,6 +19,7 @@ const agent = @import("agent.zig");
 const env_mod = @import("env.zig");
 const term = @import("term.zig");
 const tui = @import("tui.zig");
+const mcp = @import("mcp.zig");
 
 const writeOut = term.writeOut;
 
@@ -59,6 +60,11 @@ pub fn main(init: std.process.Init) !u8 {
         defer st.close();
         var ui_arena = std.heap.ArenaAllocator.init(init.gpa);
         defer ui_arena.deinit();
+        // MCP servers: parsed once, connected inside tui.run.
+        const mcp_cfgs: []mcp.ServerConfig = if (env.get("ZIGHARNESS_MCP")) |spec|
+            env_mod.parseMcpServers(arena_alloc, spec) catch &.{}
+        else
+            &.{};
         return tui.run(.{
             .session_alloc = arena_alloc,
             .ui_alloc = ui_arena.allocator(),
@@ -67,6 +73,7 @@ pub fn main(init: std.process.Init) !u8 {
             .store = &st,
             .environ = init.environ_map,
             .context_tokens = cfg.context_tokens,
+            .mcp_cfgs = mcp_cfgs,
             // Only the process environment counts as deliberate: a model
             // that merely sits in a .env is a default, so a resumed session
             // keeps the model it was created with.
@@ -156,6 +163,24 @@ pub fn main(init: std.process.Init) !u8 {
     var active: std.ArrayList([]const u8) = .empty;
     var budget = agent.ContextBudget{ .context_tokens = cfg.context_tokens };
     var sink = CliSink{ .io = io, .session = session_serial, .show_reasoning = envSet(&env, "ZIGHARNESS_REASONING") };
+
+    // MCP: connect for this turn, report notes through the sink, close at exit.
+    var mcp_notes: std.ArrayList([]const u8) = .empty;
+    var mcp_conns: []*mcp.Connection = &.{};
+    var mcp_servers = agent.McpServers{};
+    if (env.get("ZIGHARNESS_MCP")) |spec| {
+        const cfgs = env_mod.parseMcpServers(arena_alloc, spec) catch &.{};
+        if (cfgs.len > 0) {
+            if (mcp.connectAll(arena_alloc, io, cfgs, &mcp_notes)) |conns| {
+                mcp_conns = conns;
+                mcp_servers = .{ .conns = conns };
+            } else |_| {}
+        }
+    }
+    defer mcp.closeAll(mcp_conns);
+    for (mcp_notes.items) |note| try writeOut(io, note);
+    if (mcp_notes.items.len > 0) try writeOut(io, "\n");
+
     agent.runTurn(.{
         .alloc = arena_alloc,
         .io = io,
@@ -173,6 +198,7 @@ pub fn main(init: std.process.Init) !u8 {
         .home = init.environ_map.get("HOME"),
         .active_conventions = &active,
         .budget = &budget,
+        .mcp_servers = &mcp_servers,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch {
