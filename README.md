@@ -62,8 +62,9 @@ The secret word is **pinecone**.
 | `esc` / `ctrl+c` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
 
-`/new` `/resume N` `/list` `/model` `/cost` `/conventions` `/help` `/quit`.
-`ctrl+r` shows or hides the model's reasoning as it streams.
+`/new` `/resume N` `/list` `/model` `/cost` `/conventions` `/skills`
+`/skill <name>` `/help` `/quit`. `ctrl+r` shows or hides the model's
+reasoning as it streams.
 
 With stdin not a tty the TUI degrades to line-driven mode, one prompt per
 line until EOF — `printf 'hello\n/quit\n' | zigharness tui` — which is
@@ -102,6 +103,17 @@ once:
 
 Each file appears under a `### path` heading; 48 KB in total, larger files
 are cut with a marker. `/conventions` lists what applies right now.
+
+## Skills
+
+A skill is a directory containing a `SKILL.md` — no frontmatter, no
+metadata, the file is the whole skill. Directories live in `./skills`
+(the session's directory), `~/.zigharness/skills`, or `~/.agents/skills`;
+a name present in several roots resolves to the project one. `/skills`
+lists them (active ones highlighted); `/skill <name>` toggles one on or
+off. An active skill's SKILL.md is appended to the system prompt every
+turn — the same channel as conventions, so edits apply from the very
+next model call. Skill state is per-session and in-memory.
 
 ## Context window
 

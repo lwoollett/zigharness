@@ -219,6 +219,79 @@ fn readCapped(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, name: []con
 /// The system prompt: the harness's own rules, the session's directory,
 /// the AGENTS.md chain that applies there, and any nested files a tool
 /// call has activated (re-read each call). Never persisted.
+/// A skill is a directory under one of the skill roots containing a
+/// SKILL.md. Roots, in lookup order: the session directory's `skills/`,
+/// then `~/.zigharness/skills`, then `~/.agents/skills` (the user-wide
+/// agent-files location). First hit wins — a project skill shadows a
+/// user skill of the same name. The SKILL.md is the whole skill: no
+/// frontmatter parsing, no metadata — minimalism.
+pub const Skill = struct {
+    name: []const u8,
+    path: []const u8, // absolute path of the SKILL.md
+};
+
+pub fn skillRoots(alloc: std.mem.Allocator, cwd: []const u8, home: ?[]const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, try std.fmt.allocPrint(alloc, "{s}/skills", .{cwd}));
+    if (home) |h| {
+        try out.append(alloc, try std.fmt.allocPrint(alloc, "{s}/.zigharness/skills", .{h}));
+        try out.append(alloc, try std.fmt.allocPrint(alloc, "{s}/.agents/skills", .{h}));
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Every skill visible from `cwd`, name-sorted. A name present in
+/// several roots appears once (the highest-priority root's path).
+pub fn listSkills(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8) ![]Skill {
+    var out: std.ArrayList(Skill) = .empty;
+    errdefer out.deinit(alloc);
+    for (try skillRoots(alloc, cwd, home)) |root| {
+        // Collect names with the dir open, close it, then probe each
+        // SKILL.md — the Threaded Io backend reuses fd numbers, and a
+        // file open/close nested inside an active readdir handed the
+        // dir's fd back to getdents (BADF). No nesting, no problem.
+        var names: std.ArrayList([]const u8) = .empty;
+        {
+            var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch continue;
+            defer dir.close(io);
+            var it = dir.iterateAssumeFirstIteration();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind != .directory) continue;
+                try names.append(alloc, try alloc.dupe(u8, entry.name));
+            }
+        }
+        for (names.items) |name| {
+            var dupe = false;
+            for (out.items) |known| if (std.mem.eql(u8, known.name, name)) {
+                dupe = true;
+                break;
+            };
+            if (dupe) continue; // the higher-priority root already won
+            const skill_md = try std.fmt.allocPrint(alloc, "{s}/{s}/SKILL.md", .{ root, name });
+            var f = std.Io.Dir.cwd().openFile(io, skill_md, .{}) catch continue;
+            defer f.close(io);
+            const st = f.stat(io) catch continue;
+            if (st.kind == .file and st.size > 0) {
+                try out.append(alloc, .{ .name = name, .path = skill_md });
+            }
+        }
+    }
+    std.mem.sort(Skill, out.items, {}, struct {
+        fn lt(_: void, a: Skill, b: Skill) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lt);
+    return out.toOwnedSlice(alloc);
+}
+
+/// Resolve a skill name to its SKILL.md path (highest-priority root).
+pub fn findSkill(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, name: []const u8) !?Skill {
+    const all = try listSkills(alloc, io, cwd, home);
+    for (all) |sk| if (std.mem.eql(u8, sk.name, name)) return sk;
+    return null;
+}
+
 pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, active: []const []const u8) ![]u8 {
     const base = try std.fmt.allocPrint(alloc,
         \\You are zigharness, a coding agent working in the user's terminal.

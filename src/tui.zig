@@ -421,6 +421,10 @@ const Ui = struct {
             try self.noticeConventions();
         } else if (eql(u8, cmd, "conventions") or eql(u8, cmd, "agents")) {
             try self.noticeConventions();
+        } else if (eql(u8, cmd, "skills")) {
+            try self.listSkills();
+        } else if (eql(u8, cmd, "skill")) {
+            try self.toggleSkill(it.next() orelse return self.complain("usage: /skill <name>  (/skills lists them)"));
         } else if (eql(u8, cmd, "cost")) {
             try self.cost();
         } else if (eql(u8, cmd, "model")) {
@@ -451,12 +455,56 @@ const Ui = struct {
         try term.writeOut(self.io, aw.written());
     }
 
+    /// Every skill visible from the session directory.
+    fn listSkills(self: *Ui) !void {
+        const skills = try agent.listSkills(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"));
+        if (skills.len == 0) {
+            try self.line("{s}no skills (dirs with SKILL.md under ./skills, ~/.zigharness/skills, ~/.agents/skills){s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            return;
+        }
+        try self.clearLive();
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        for (skills) |sk| {
+            var on = false;
+            for (self.active.items) |n| if (std.mem.eql(u8, n, sk.path)) {
+                on = true;
+                break;
+            };
+            try aw.writer.print("{s}{s}{s}{s}\n", .{
+                if (on) self.paint(term.ansi.bold) else self.paint(term.ansi.dim),
+                sk.name,
+                if (on) "  (active)" else "",
+                self.paint(term.ansi.reset),
+            });
+        }
+        try term.writeOut(self.io, aw.written());
+    }
+
+    /// Toggle a skill on or off. Active skills' SKILL.md content is
+    /// appended to the system prompt every turn (same channel as the
+    /// on-touch conventions, so edits apply from the next call).
+    fn toggleSkill(self: *Ui, name: []const u8) !void {
+        const sk = (try agent.findSkill(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"), name)) orelse
+            return self.complain("no such skill; /skills lists them");
+        for (self.active.items, 0..) |n, i| {
+            if (std.mem.eql(u8, n, sk.path)) {
+                _ = self.active.orderedRemove(i);
+                try self.line("{s}skill {s} off{s}\n", .{ self.paint(term.ansi.dim), sk.name, self.paint(term.ansi.reset) });
+                return;
+            }
+        }
+        try self.active.append(self.ui_alloc, sk.path);
+        try self.line("{s}skill {s} on{s}\n", .{ self.paint(term.ansi.bold), sk.name, self.paint(term.ansi.reset) });
+    }
+
     fn help(self: *Ui) !void {
         try self.line(
             \\  /new         start a new session
             \\  /resume N    switch to session N   /list to see them
             \\  /model       show the model        /quit to leave
             \\  /conventions  the AGENTS.md files that apply here
+            \\  /skills       list skills  ·  /skill <name> toggles one on/off
             \\  /cost         tokens used; ctrl+r shows or hides reasoning
             \\
             \\  enter submit · alt+enter or ctrl+j newline · ↑/↓ history

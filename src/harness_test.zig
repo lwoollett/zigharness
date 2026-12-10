@@ -754,6 +754,40 @@ fn echoServerPath(alloc: std.mem.Allocator) ?[]const u8 {
     return std.fmt.allocPrint(alloc, "{s}/mcp-echo-server", .{dir}) catch null;
 }
 
+test "skills: discover across roots, first root wins, find by name" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.process.currentPathAlloc(io, a);
+    const base = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}", .{ root, tmp.sub_path });
+    const cwd = try std.fmt.allocPrint(a, "{s}/proj", .{base});
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{base});
+    // Project skill shadows the user-wide one of the same name.
+    try tmp.dir.createDirPath(io, "proj/skills/deploy");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/skills/deploy/SKILL.md", .data = "project deploy rules" });
+    try tmp.dir.createDirPath(io, "home/.agents/skills/deploy");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/deploy/SKILL.md", .data = "user deploy rules" });
+    try tmp.dir.createDirPath(io, "home/.agents/skills/review");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/review/SKILL.md", .data = "review checklist" });
+    // A dir WITHOUT SKILL.md is not a skill.
+    try tmp.dir.createDirPath(io, "proj/skills/empty");
+
+    const skills = try agent.listSkills(a, io, cwd, home);
+    try testing.expectEqual(@as(usize, 2), skills.len); // empty dir excluded, dupes collapsed
+    try testing.expectEqualStrings("deploy", skills[0].name); // name-sorted
+    try testing.expectEqualStrings("review", skills[1].name);
+    try testing.expect(std.mem.indexOf(u8, skills[0].path, "proj/skills/deploy") != null); // project wins
+
+    const found = try agent.findSkill(a, io, cwd, home, "review");
+    try testing.expect(found != null);
+    try testing.expect(std.mem.indexOf(u8, found.?.path, "home/.agents/skills/review") != null);
+    try testing.expect((try agent.findSkill(a, io, cwd, home, "nope")) == null);
+}
+
 test "mcp: discover, list, call round trip over stdio" {
     var arena = testArena();
     defer arena.deinit();
