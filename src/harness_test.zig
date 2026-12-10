@@ -10,6 +10,7 @@ const store_mod = @import("store.zig");
 const term = @import("term.zig");
 const env_mod = @import("env.zig");
 const agent = @import("agent.zig");
+const mcp = @import("mcp.zig");
 
 // ---- llm.zig
 
@@ -732,4 +733,131 @@ test "bash: exit code, stdout and stderr; interrupt kills the whole process grou
     const slow = tools.bash(ctx, "{\"command\":\"sleep 5\",\"timeout\":300}");
     try testing.expect(slow.failed);
     try testing.expect(std.mem.indexOf(u8, slow.text, "timed out") != null);
+}
+
+// ---- mcp.zig: integration against the built echo server
+
+/// Path of the mcp-echo-server binary, set by build.zig for the test
+/// run step (the zom kill-writer pattern). Test skipped when unset
+/// (e.g. a bare `zig build test` replay without the env wiring).
+///
+/// 0.17 has no getEnvVarOwned; std.c.getenv is the portable face (and
+/// the value is an arena copy the caller never frees).
+fn echoServerPath(alloc: std.mem.Allocator) ?[]const u8 {
+    const raw = std.c.getenv("ZIGHARNESS_MCP_ECHO") orelse return null;
+    const dir = std.mem.span(raw);
+    if (dir.len == 0) return null;
+    return std.fmt.allocPrint(alloc, "{s}/mcp-echo-server", .{dir}) catch null;
+}
+
+test "mcp: discover, list, call round trip over stdio" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    const server_path = echoServerPath(a) orelse return; // build.zig wiring absent
+    const cfg = mcp.ServerConfig{ .name = "echo", .argv = &.{server_path} };
+    var conn = try mcp.connect(a, io, cfg);
+    defer conn.deinit();
+
+    // Discover: identity surfaced from the result's _meta.
+    try testing.expectEqualStrings("echo-test-server", conn.info.name);
+    try testing.expectEqualStrings("0.1.0", conn.info.version);
+    try testing.expectEqualStrings("Echo server for tests.", conn.instructions);
+
+    // List: harness-facing names carry the server prefix.
+    try testing.expectEqual(@as(usize, 2), conn.tools.len);
+    try testing.expectEqualStrings("echo__echo", conn.tools[0].name);
+    try testing.expectEqualStrings("echo", conn.tool_names[0]);
+    try testing.expectEqualStrings("echo__boom", conn.tools[1].name);
+    // The inputSchema passed through as JSON.
+    try testing.expect(std.mem.indexOf(u8, conn.tools[0].parameters_json, "\"required\":[\"text\"]") != null);
+
+    // Call: text content back, isError false.
+    const ok = try mcp.callTool(&conn, "echo", "{\"text\":\"hello mcp\"}");
+    try testing.expect(!ok.failed);
+    try testing.expectEqualStrings("hello mcp", ok.text);
+
+    // Call with empty arguments text: server defaults the echo to "".
+    const empty = try mcp.callTool(&conn, "echo", "{}");
+    try testing.expect(!empty.failed);
+    try testing.expectEqualStrings("", empty.text);
+
+    // Tool execution error: isError true maps to failed, text kept.
+    const boom = try mcp.callTool(&conn, "boom", "{}");
+    try testing.expect(boom.failed);
+    try testing.expectEqualStrings("boom called", boom.text);
+
+    // A second connection is independent (fresh id counter, fresh IO).
+    var conn2 = try mcp.connect(a, io, cfg);
+    defer conn2.deinit();
+    const again = try mcp.callTool(&conn2, "echo", "{\"text\":\"second\"}");
+    try testing.expectEqualStrings("second", again.text);
+}
+
+test "mcp: unknown method is a protocol error; spawn failure is SpawnFailed" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    const server_path = echoServerPath(a) orelse return;
+    const cfg = mcp.ServerConfig{ .name = "echo", .argv = &.{server_path} };
+    var conn = try mcp.connect(a, io, cfg);
+    defer conn.deinit();
+
+    try testing.expectError(error.ProtocolError, conn.request("no/such/method", "{}"));
+
+    const missing = mcp.ServerConfig{ .name = "x", .argv = &.{ "/nonexistent/binary/zzz" } };
+    try testing.expectError(error.SpawnFailed, mcp.connect(a, io, missing));
+}
+
+// ---- env.zig / mcp.zig: server config parsing and connectAll
+
+test "mcp server spec: name=command with args, semicolon separated, junk skipped" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cfgs = try env_mod.parseMcpServers(a, " fs = npx some-mcp-server --flag ; echo=/x/y args here;  ; broken ; =nocmd");
+    try testing.expectEqual(@as(usize, 2), cfgs.len);
+    try testing.expectEqualStrings("fs", cfgs[0].name);
+    try testing.expectEqual(@as(usize, 3), cfgs[0].argv.len);
+    try testing.expectEqualStrings("npx", cfgs[0].argv[0]);
+    try testing.expectEqualStrings("some-mcp-server", cfgs[0].argv[1]);
+    try testing.expectEqualStrings("--flag", cfgs[0].argv[2]);
+    try testing.expectEqualStrings("echo", cfgs[1].name);
+    try testing.expectEqualStrings("/x/y", cfgs[1].argv[0]);
+
+    try testing.expectEqual(@as(usize, 0), (try env_mod.parseMcpServers(a, "")).len);
+    try testing.expectEqual(@as(usize, 0), (try env_mod.parseMcpServers(a, ";;=;x")).len);
+}
+
+test "mcp connectAll: a live server is connected, a dead one is skipped with a note" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    const server_path = echoServerPath(a) orelse return;
+    const spec = try std.fmt.allocPrint(a, "echo={s} ;dead=/nonexistent/binary/zzz", .{server_path});
+    const cfgs = try env_mod.parseMcpServers(a, spec);
+    var notes: std.ArrayList([]const u8) = .empty;
+    const conns = try mcp.connectAll(a, io, cfgs, &notes);
+    defer mcp.closeAll(conns);
+
+    try testing.expectEqual(@as(usize, 1), conns.len);
+    try testing.expectEqual(@as(usize, 2), notes.items.len);
+    try testing.expect(std.mem.startsWith(u8, notes.items[0], "mcp echo: 2 tool(s)"));
+    try testing.expect(std.mem.indexOf(u8, notes.items[1], "unavailable") != null);
+
+    // The surviving server dispatches end to end via the agent shim.
+    var servers = agent.McpServers{ .conns = conns };
+    const res = servers.dispatch(a, "echo__echo", "{\"text\":\"shimmed\"}").?;
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings("shimmed", res.text);
+    // A built-in name falls through (null), an unprefixed unknown too.
+    try testing.expect(servers.dispatch(a, "read", "{}") == null);
+    try testing.expect(servers.dispatch(a, "other__echo", "{}") == null);
 }

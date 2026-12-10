@@ -40,4 +40,25 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+
+    // The MCP echo server the integration test spawns over stdio. It is
+    // installed next to zigharness and its path reaches the test through
+    // the ZIGHARNESS_MCP_ECHO env var (like zom's kill-writer pattern).
+    const echo_mod = b.createModule(.{
+        .root_source_file = b.path("src/mcp_echo_server.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const echo_server = b.addExecutable(.{
+        .name = "mcp-echo-server",
+        .root_module = echo_mod,
+    });
+    b.installArtifact(echo_server);
+    const run_echo = b.addRunArtifact(echo_server);
+    run_echo.step.dependOn(b.getInstallStep());
+    run_echo.setEnvironmentVariable(
+        "ZIGHARNESS_MCP_ECHO",
+        b.fmt("{s}/zig-out/bin", .{b.root.root_dir.path orelse "."}),
+    );
+    test_step.dependOn(&run_echo.step);
 }

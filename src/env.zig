@@ -4,6 +4,7 @@
 //! keys are read: a coding agent runs inside other people's repos, and
 //! their .env must not be able to repoint PATH or HOME.
 const std = @import("std");
+const mcp = @import("mcp.zig");
 
 pub const max_file_bytes: usize = 64 * 1024;
 
@@ -59,6 +60,31 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, process: *const std.process.En
     }
     applyPath(&ov, alloc, io, ".env");
     return ov;
+}
+
+// ---- MCP server list (ZIGHARNESS_MCP)
+
+/// Parse `ZIGHARNESS_MCP`: servers separated by `;`, each `name=command
+/// with args` (command split on spaces; no quoting — keep server
+/// commands simple). Malformed entries are skipped, not fatal.
+pub fn parseMcpServers(alloc: std.mem.Allocator, spec: []const u8) ![]mcp.ServerConfig {
+    var out: std.ArrayList(mcp.ServerConfig) = .empty;
+    errdefer out.deinit(alloc);
+    var it = std.mem.splitScalar(u8, spec, ';');
+    while (it.next()) |entry_raw| {
+        const entry = std.mem.trim(u8, entry_raw, " \t");
+        if (entry.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+        const name = std.mem.trim(u8, entry[0..eq], " \t");
+        const command = std.mem.trim(u8, entry[eq + 1 ..], " \t");
+        if (name.len == 0 or command.len == 0) continue;
+        var argv: std.ArrayList([]const u8) = .empty;
+        var cit = std.mem.tokenizeScalar(u8, command, ' ');
+        while (cit.next()) |word| try argv.append(alloc, word);
+        if (argv.items.len == 0) continue;
+        try out.append(alloc, .{ .name = name, .argv = try argv.toOwnedSlice(alloc) });
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 fn applyPath(ov: *Overlay, alloc: std.mem.Allocator, io: std.Io, path: [:0]const u8) void {

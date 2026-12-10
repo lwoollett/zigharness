@@ -13,6 +13,7 @@ const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const agent = @import("agent.zig");
 const term = @import("term.zig");
+const mcp = @import("mcp.zig");
 
 const Key = term.Key;
 const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
@@ -33,6 +34,8 @@ pub const Options = struct {
     resume_session: ?u64 = null,
     /// The model's context window, for trimming.
     context_tokens: usize = agent.default_context_tokens,
+    /// Parsed ZIGHARNESS_MCP server configs; connected inside `run`.
+    mcp_cfgs: []mcp.ServerConfig = &.{},
 };
 
 /// The agent thread's view of the UI: an event queue plus the interrupt
@@ -95,6 +98,8 @@ const Ui = struct {
     active: std.ArrayList([]const u8) = .empty,
     /// Token accounting for /cost and the context window.
     budget: agent.ContextBudget = .{},
+    /// MCP connections, owned by run() and outliving every turn.
+    servers: agent.McpServers = .{},
     show_reasoning: bool = false,
     /// Reasoning text was printed on the current line; the answer needs a newline first.
     reasoning_shown: bool = false,
@@ -353,6 +358,7 @@ const Ui = struct {
             .home = self.environ.get("HOME"),
             .active_conventions = &self.active,
             .budget = &self.budget,
+            .mcp_servers = &self.servers,
             .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
             .interrupt = &self.shared.interrupt,
             .sink = .{ .ctx = &self.shared, .emit = Shared.emit },
@@ -495,6 +501,18 @@ const LineReader = struct {
 };
 
 pub fn run(o: Options) !u8 {
+    // Connect MCP servers before the loop: notes print with the banner,
+    // and the connections outlive every turn.
+    var mcp_notes: std.ArrayList([]const u8) = .empty;
+    var mcp_conns: []*mcp.Connection = &.{};
+    if (o.mcp_cfgs.len > 0) {
+        if (mcp.connectAll(o.session_alloc, o.io, o.mcp_cfgs, &mcp_notes)) |conns| {
+            mcp_conns = conns;
+        } else |_| {}
+    }
+    const servers = agent.McpServers{ .conns = mcp_conns };
+    defer mcp.closeAll(mcp_conns);
+
     var ui = Ui{
         .io = o.io,
         .session_alloc = o.session_alloc,
@@ -507,6 +525,7 @@ pub fn run(o: Options) !u8 {
         .colors = false,
         .model_explicit = o.model_explicit,
         .budget = .{ .context_tokens = o.context_tokens },
+        .servers = servers,
         .shared = .{ .alloc = o.session_alloc },
     };
     ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;
@@ -535,6 +554,7 @@ pub fn run(o: Options) !u8 {
         try ui.newSession();
     }
     try ui.line("{s}zigharness · session {d} · {s} · /help{s}\n", .{ ui.paint(term.ansi.dim), ui.session_serial, ui.cfg.model, ui.paint(term.ansi.reset) });
+    for (mcp_notes.items) |note| try ui.line("{s}{s}{s}\n", .{ ui.paint(term.ansi.dim), note, ui.paint(term.ansi.reset) });
     try ui.noticeConventions();
     if (ui.raw_in) try ui.drawPrompt();
 
