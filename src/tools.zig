@@ -38,6 +38,10 @@ pub const edit_schema =
     \\{"type":"object","properties":{"path":{"type":"string","description":"File to edit."},"oldText":{"type":"string","description":"Exact text to replace. Must match exactly once in the file."},"newText":{"type":"string","description":"Replacement text."}},"required":["path","oldText","newText"]}
 ++ "";
 
+pub const trim_schema =
+    \\{"type":"object","properties":{"keep_last":{"type":"integer","description":"Keep only the last N turns of conversation in context; everything older is dropped from view (the full history stays on disk and resumes)."},"note":{"type":"string","description":"Short summary of what the dropped turns established — shown as a note so the facts survive the cut."}},"required":["keep_last"]}
+++ "";
+
 pub const write_schema =
     \\{"type":"object","properties":{"path":{"type":"string","description":"File to create or overwrite."},"content":{"type":"string","description":"Full file content."}},"required":["path","content"]}
 ++ "";

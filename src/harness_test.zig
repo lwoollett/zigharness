@@ -721,6 +721,31 @@ test "trimToFit last_resort trims only when the request would not fit" {
     try testing.expect(budget.estimate(big) + budget.overhead <= 1600); // margin from the 50% stop
 }
 
+test "trimTranscript drops older groups, keeps the note and the kept tail" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = agent.ContextBudget{ .context_tokens = 100_000 };
+    var transcript: []model.Message = &.{};
+    for (0..5) |n| transcript = try std.mem.concat(a, model.Message, &.{ transcript, try group(a, n, 50) });
+    const before = transcript.len;
+
+    const report = try agent.trimTranscript(&transcript, &budget, a, 2, "facts: the flag is --fast; port is 8443");
+    try testing.expect(std.mem.indexOf(u8, report, "trimmed") != null);
+    // Note + kept tail: the note is message 0, then the last 2 groups.
+    try testing.expect(std.mem.startsWith(u8, transcript[0].content, "[context trimmed by you:"));
+    try testing.expect(std.mem.indexOf(u8, transcript[0].content, "--fast") != null);
+    try testing.expect(std.mem.indexOf(u8, transcript[0].content, "8443") != null);
+    // keep_last=2 keeps u3..a4 (4 messages); u0/a0/u1/a1/u2/a2 (6) are
+    // dropped, replaced by one note message.
+    try testing.expectEqual(before - 6 + 1, transcript.len);
+    try testing.expectEqual(@as(usize, 6), budget.omitted);
+
+    // keep_last covering everything is a no-op.
+    const report2 = try agent.trimTranscript(&transcript, &budget, a, 99, "");
+    try testing.expect(std.mem.indexOf(u8, report2, "nothing older") != null);
+}
+
 test "systemPromptMetered carries the meter; bare systemPrompt does not" {
     var arena = testArena();
     defer arena.deinit();

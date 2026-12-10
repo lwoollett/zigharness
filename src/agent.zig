@@ -16,6 +16,71 @@ pub const tool_defs: []const llm.Tool = &.{
     .{ .name = "write", .description = "Create or overwrite a file with the given content.", .parameters_json = tools.write_schema },
 };
 
+/// The self-managed-memory tool: the model drops old turns from its own
+/// view when it judges them spent, optionally leaving a note. Offered
+/// only when the turn has a budget and a trim hook.
+pub const trim_tool_def: llm.Tool = .{
+    .name = "trim",
+    .description = "Drop older turns from your context when they are no longer needed (the full history stays on disk). Leave a short note describing what the dropped turns established so the facts survive the cut. Do not trim turns you still need.",
+    .parameters_json = tools.trim_schema,
+};
+
+/// Pull `keep_last` (positive integer) out of a trim arguments object.
+fn parseKeepLast(alloc: std.mem.Allocator, args_json: []const u8) usize {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, args_json, .{}) catch return 0;
+    if (v != .object) return 0;
+    const kv = v.object.get("keep_last") orelse return 0;
+    return switch (kv) {
+        .integer => |n| if (n > 0) @intCast(n) else 0,
+        else => 0,
+    };
+}
+
+/// Pull the optional `note` string.
+fn parseNote(alloc: std.mem.Allocator, args_json: []const u8) []const u8 {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, args_json, .{}) catch return "";
+    if (v != .object) return "";
+    const nv = v.object.get("note") orelse return "";
+    return switch (nv) {
+        .string => |str| str,
+        else => "",
+    };
+}
+
+/// The agent-side trim implementation behind tools.Context.trim. Drops
+/// every turn group except the last `keep_last`, prepending the model's
+/// note so the facts survive. The store keeps the full history.
+pub fn trimTranscript(transcript: *[]model.Message, budget: *ContextBudget, alloc: std.mem.Allocator, keep_last: usize, note: []const u8) ![]const u8 {
+    const msgs = transcript.*;
+    // Walk back over `keep_last` turn groups (a group starts at a user
+    // message, same rule evictOldest uses). An earlier self-trim note
+    // (index 0) is not a turn and never counts.
+    var count: usize = 0;
+    var i = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        if (msgs[i].role == .user and i != msgs.len - 1) {
+            count += 1;
+            if (count == keep_last) break;
+        }
+    }
+    const evicted = i;
+    if (evicted == 0 or (evicted == 1 and count < keep_last and std.mem.startsWith(u8, msgs[0].content, "[context trimmed by you:")))
+        return "nothing older to trim — the whole conversation fits in keep_last.";
+    var head: std.Io.Writer.Allocating = .init(alloc);
+    try head.writer.print("[context trimmed by you: ", .{});
+    if (note.len > 0) {
+        try head.writer.print("{s} — ", .{note});
+    }
+    try head.writer.print("{d} earlier turn(s) dropped; the full history is on disk (resumable).]", .{evicted});
+    var out: std.ArrayList(model.Message) = .empty;
+    try out.append(alloc, .{ .role = .user, .content = try head.toOwnedSlice() });
+    try out.appendSlice(alloc, msgs[evicted..]);
+    transcript.* = try out.toOwnedSlice(alloc);
+    budget.omitted += evicted;
+    return std.fmt.allocPrint(alloc, "trimmed {d} turn(s); context now ≈ {d} tokens of the {d}-token window.", .{ evicted, budget.estimate(transcript.*), budget.context_tokens }) catch "trimmed.";
+}
+
 /// Live MCP connections for a turn. Tool schemas are appended to the
 /// built-in `tool_defs` (built once by `allToolDefs`); a model tool
 /// call whose name carries a connected server's prefix dispatches to
@@ -477,6 +542,9 @@ pub const Turn = struct {
     active_conventions: ?*std.ArrayList([]const u8) = null,
     /// Context accounting; owned by the UI, mutated only while a turn runs.
     budget: ?*ContextBudget = null,
+    /// Self-managed memory: set when `budget` is set. The `trim` tool
+    /// hands the model's keep/note decision to `trimTranscript`.
+    trim_hook: ?*const fn (transcript: *[]model.Message, budget: *ContextBudget, alloc: std.mem.Allocator, keep_last: usize, note: []const u8) anyerror![]const u8 = null,
     /// Live MCP server connections; empty when none are configured.
     mcp_servers: *const McpServers = &.{},
     tools_ctx: tools.Context,
@@ -522,7 +590,11 @@ pub fn runTurn(t: Turn) !void {
             .{ b.estimate(t.transcript.*), b.context_tokens, b.calls, b.omitted },
         ) else null;
         const system = try systemPromptMetered(alloc, t.io, t.tools_ctx.cwd, t.home, active, meter);
-        const defs = try t.mcp_servers.defs(alloc);
+        var all_defs: std.ArrayList(llm.Tool) = .empty;
+        try all_defs.appendSlice(alloc, tool_defs);
+        if (t.budget != null and t.trim_hook != null) try all_defs.append(alloc, trim_tool_def);
+        try all_defs.appendSlice(alloc, try t.mcp_servers.defs(alloc));
+        const defs = try all_defs.toOwnedSlice(alloc);
         if (t.budget) |b| {
             const dropped = try trimToFit(alloc, t.transcript, b, system.len / 4);
             if (dropped > 0) try t.sink.emit(t.sink.ctx, .{ .trimmed = .{ .omitted = dropped, .est_tokens = b.estimate(t.transcript.*) } });
@@ -576,7 +648,16 @@ pub fn runTurn(t: Turn) !void {
             const name = try alloc.dupe(u8, call.name);
             try activateConventions(&t, call);
             try t.sink.emit(t.sink.ctx, .{ .tool_start = .{ .name = name, .summary = brief(call.arguments_json) } });
-            const res = t.mcp_servers.dispatch(alloc, name, resArgs(call.arguments_json)) orelse
+            const res = if (std.mem.eql(u8, name, "trim")) blk: {
+                if (t.budget != null and t.trim_hook != null) {
+                    const args = resArgs(call.arguments_json);
+                    break :blk tools.Result{ .text = t.trim_hook.?(t.transcript, t.budget.?, alloc, parseKeepLast(alloc, args), parseNote(alloc, args)) catch |e|
+                        std.fmt.allocPrint(alloc, "trim failed: {s}", .{@errorName(e)}) catch "trim failed.", .failed = false };
+                }
+                break :blk tools.Result{ .text = "trim is not available in this session.", .failed = true };
+            } else if (t.mcp_servers.dispatch(alloc, name, resArgs(call.arguments_json))) |r|
+                r
+            else
                 tools.dispatch(tctx, name, resArgs(call.arguments_json));
             try t.sink.emit(t.sink.ctx, .{ .tool_end = .{ .name = name, .summary = firstLine(res.text), .failed = res.failed } });
             const m = model.Message{
