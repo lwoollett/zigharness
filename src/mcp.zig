@@ -166,12 +166,6 @@ pub const Connection = struct {
     }
 };
 
-pub const Discovered = struct {
-    connection: Connection,
-    /// Server `instructions` from the discover result, if it sent any.
-    instructions: []const u8 = "",
-};
-
 /// Launch `argv`, probe with `server/discover` (the modern-era probe;
 /// no v1/legacy fallbacks), then `tools/list`. On success all strings
 /// live in `alloc`; on error the child is always cleaned up.
@@ -385,4 +379,3 @@ pub fn closeAll(conns: []*Connection) void {
     for (conns) |c| c.deinit();
 }
 
-// rebuild trigger 2
