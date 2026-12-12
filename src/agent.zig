@@ -25,26 +25,11 @@ pub const trim_tool_def: llm.Tool = .{
     .parameters_json = tools.trim_schema,
 };
 
-/// Pull `keep_last` (positive integer) out of a trim arguments object.
-fn parseKeepLast(alloc: std.mem.Allocator, args_json: []const u8) usize {
-    const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, args_json, .{}) catch return 0;
-    if (v != .object) return 0;
-    const kv = v.object.get("keep_last") orelse return 0;
-    return switch (kv) {
-        .integer => |n| if (n > 0) @intCast(n) else 0,
-        else => 0,
-    };
-}
-
-/// Pull the optional `note` string.
-fn parseNote(alloc: std.mem.Allocator, args_json: []const u8) []const u8 {
-    const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, args_json, .{}) catch return "";
-    if (v != .object) return "";
-    const nv = v.object.get("note") orelse return "";
-    return switch (nv) {
-        .string => |str| str,
-        else => "",
-    };
+/// Fetch one field from a trim arguments object (minimal JSON field
+/// pick; wrong type or missing key yields `default`).
+fn trimArg(v: std.json.Value, key: []const u8, default: std.json.Value) std.json.Value {
+    if (v != .object) return default;
+    return v.object.get(key) orelse default;
 }
 
 /// The agent-side trim implementation behind tools.Context.trim. Drops
@@ -651,7 +636,16 @@ pub fn runTurn(t: Turn) !void {
             const res = if (std.mem.eql(u8, name, "trim")) blk: {
                 if (t.budget != null and t.trim_hook != null) {
                     const args = resArgs(call.arguments_json);
-                    break :blk tools.Result{ .text = t.trim_hook.?(t.transcript, t.budget.?, alloc, parseKeepLast(alloc, args), parseNote(alloc, args)) catch |e|
+                    const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, args, .{}) catch std.json.Value{ .object = .{} };
+                    const keep_last: usize = switch (trimArg(parsed, "keep_last", .{ .integer = 0 })) {
+                        .integer => |n| if (n > 0) @intCast(n) else 0,
+                        else => 0,
+                    };
+                    const note: []const u8 = switch (trimArg(parsed, "note", .{ .string = "" })) {
+                        .string => |str| str,
+                        else => "",
+                    };
+                    break :blk tools.Result{ .text = t.trim_hook.?(t.transcript, t.budget.?, alloc, keep_last, note) catch |e|
                         std.fmt.allocPrint(alloc, "trim failed: {s}", .{@errorName(e)}) catch "trim failed.", .failed = false };
                 }
                 break :blk tools.Result{ .text = "trim is not available in this session.", .failed = true };
