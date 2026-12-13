@@ -66,19 +66,19 @@ pub fn trimTranscript(transcript: *[]model.Message, budget: *ContextBudget, allo
     return std.fmt.allocPrint(alloc, "trimmed {d} turn(s); context now ≈ {d} tokens of the {d}-token window.", .{ evicted, budget.estimate(transcript.*), budget.context_tokens }) catch "trimmed.";
 }
 
-/// Live MCP connections for a turn. Tool schemas are appended to the
-/// built-in `tool_defs` (built once by `allToolDefs`); a model tool
-/// call whose name carries a connected server's prefix dispatches to
-/// that server's `tools/call`.
+/// Live MCP connections for a turn. `defs` returns the servers' tools
+/// ONLY — the built-ins and trim are assembled by the caller (`runTurn`),
+/// so no request ever lists a tool twice; a model tool call whose name
+/// carries a connected server's prefix dispatches to that server's
+/// `tools/call`.
 pub const McpServers = struct {
     conns: []*mcp.Connection = &.{},
 
     pub fn defs(self: *const McpServers, alloc: std.mem.Allocator) ![]const llm.Tool {
-        var total = tool_defs.len;
+        var total: usize = 0;
         for (self.conns) |c| total += c.tools.len;
         const out = try alloc.alloc(llm.Tool, total);
-        @memcpy(out[0..tool_defs.len], tool_defs);
-        var i = tool_defs.len;
+        var i: usize = 0;
         for (self.conns) |c| {
             @memcpy(out[i .. i + c.tools.len], c.tools);
             i += c.tools.len;

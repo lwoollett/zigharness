@@ -37,7 +37,16 @@ must pass an ABSOLUTE path or `bash` would run in the wrong place
 without anyone noticing. (3) `zig build test` hides passing-test
 output; to probe what the build system passes at compile time, have a
 test write the value to a file (a debug print in a passing test is
-invisible).
+invisible). (4) The first live improve attempt was blocked not by the
+new code but by a pre-existing regression: since 089c33f every request
+carried the four built-in tools TWICE (runTurn prepends `tool_defs`
+and then appended `McpServers.defs`, which also started from
+`tool_defs`); NIM answers duplicate tool names with a bare "Invalid
+request" 400, which says nothing about duplication. Found by routing
+the harness through a one-shot dumping proxy (captured body: 8 tools)
+after curl replicas of the "same" request passed — never debug a 400
+from a re-typed body; capture the real bytes. Fixed same session:
+`defs` now returns only the servers' tools, with a regression test.
 
 **Tests**: `zig build test` exit 0 (40 tests, three new: repo
 resolution via the executable walk, the ZIGHARNESS_SELF_REPO override

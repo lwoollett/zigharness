@@ -923,6 +923,34 @@ test "mcp server spec: name=command with args, semicolon separated, junk skipped
     try testing.expectEqual(@as(usize, 0), (try env_mod.parseMcpServers(a, ";;=;x")).len);
 }
 
+test "McpServers.defs returns only the servers' tools, never the built-ins" {
+    // 089c33f regressed: runTurn prepends tool_defs and then appended
+    // McpServers.defs, which ALSO started from tool_defs — every request
+    // carried the four built-ins twice, and NIM answers duplicate tool
+    // names with a bare "Invalid request" 400. defs is the servers'
+    // tools alone now; the caller assembles the full list.
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var none = agent.McpServers{};
+    try testing.expectEqual(@as(usize, 0), (try none.defs(a)).len);
+
+    const server_path = echoServerPath(a) orelse return;
+    const cfgs = try env_mod.parseMcpServers(a, try std.fmt.allocPrint(a, "echo={s}", .{server_path}));
+    var notes: std.ArrayList([]const u8) = .empty;
+    const conns = try mcp.connectAll(a, testing.io, cfgs, &notes);
+    defer mcp.closeAll(conns);
+    var servers = agent.McpServers{ .conns = conns };
+    const d = try servers.defs(a);
+    try testing.expectEqual(@as(usize, 2), d.len);
+    for (d) |t| {
+        for ([_][]const u8{ "read", "bash", "edit", "write", "trim" }) |builtin| {
+            try testing.expect(!std.mem.eql(u8, t.name, builtin));
+        }
+    }
+}
+
 test "mcp connectAll: a live server is connected, a dead one is skipped with a note" {
     var arena = testArena();
     defer arena.deinit();
