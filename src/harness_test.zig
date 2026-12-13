@@ -898,7 +898,7 @@ test "mcp: unknown method is a protocol error; spawn failure is SpawnFailed" {
 
     try testing.expectError(error.ProtocolError, conn.request("no/such/method", "{}"));
 
-    const missing = mcp.ServerConfig{ .name = "x", .argv = &.{ "/nonexistent/binary/zzz" } };
+    const missing = mcp.ServerConfig{ .name = "x", .argv = &.{"/nonexistent/binary/zzz"} };
     try testing.expectError(error.SpawnFailed, mcp.connect(a, io, missing));
 }
 
