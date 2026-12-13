@@ -1,35 +1,58 @@
-# zigharness cycle notes — cross-repo coordination log
+# zigharness improvement cycles — coordination notes
 
-zigharness has no CYCLE-NOTES.md of its own; per the cycle-11 precedent its
-gates and decisions are recorded here in the zom repo (the harness dep is
-`../zom`, and the 5-hourly improvement cycle reads this file first).
+The harness improves itself: `zigharness improve` (run from this repo, or
+anywhere the binary can walk up to it) boots a self-directed session
+that reads this file first, lands ONE small improvement, gates on
+`zig build test`, commits, and appends the next dated entry below.
+Cycles 1–12 were run externally by the zom 5-hourly improvement cycle;
+their entries live in `../zom/CYCLE-NOTES.md` (the zigharness sections).
+Everything from cycle 13 on is recorded here.
 
-## 2026-12-11 (cycle 12) — zigharness cross-compile gates proven (4 targets)
+## 2026-12-13 (cycle 13) — `improve`: the harness runs its own cycles
 
-**What**: The follow-up flagged by cycle 11: `zig build test -Dtarget=<t>`
-compile checks for the harness (zig 0.17.1, main at 469438b, tree clean).
-Zero compile errors on every leg — the only failures are the expected
-"unable to spawn foreign binary" / "host system unable to execute" lines
-(foreign binaries can't run on the pi; compile-before-spawn = compile PASSED):
+**What**: The self-improvement loop lands as a new subcommand.
+`zigharness improve [hint]` is the existing `run` path with two things
+swapped: the session's working directory is the harness's own source
+tree, and the first message is a cycle protocol hardcoded in the binary
+(read CYCLE-NOTES.md and `git log`, pick one small improvement,
+implement, gate on `zig build test`, commit, append the dated entry,
+commit the notes; a cycle that finds nothing safe appends a no-op entry
+instead of forcing a change). The optional argument is an operator hint
+appended to the protocol — steering without editing it. `max_turns` is
+60 for a cycle (a chat turn's 25 is too tight); every round-trip is
+persisted, so an over-long cycle is resumable, not lost. The repo is
+resolved at runtime with no compiled-in path: `ZIGHARNESS_SELF_REPO`
+(if set, it must point at a checkout), else a walk up from the
+executable (`zig-out/bin` and `.zig-cache` both sit inside the repo),
+else a walk up from the cwd; a binary that cannot find its checkout
+says so and exits.
 
-- x86_64-linux-gnu: compile clean
-- aarch64-macos: compile clean
-- x86_64-macos: compile clean
-- aarch64-linux-gnu: FULL RUN green (exit 0) — native target re-proof
+**Learned**: (1) `@srcDir` does not exist in zig 0.17, and
+`@src().file` is module-relative under `zig build` ("main.zig", no
+directory) — a compiled-in source root is not reliably obtainable, so
+repo resolution is a pure runtime walk (exe path first, cwd second).
+(2) The file tools resolve the session cwd against the process cwd and
+silently fall back to it when the directory is missing, so `improve`
+must pass an ABSOLUTE path or `bash` would run in the wrong place
+without anyone noticing. (3) `zig build test` hides passing-test
+output; to probe what the build system passes at compile time, have a
+test write the value to a file (a debug print in a passing test is
+invisible).
 
-The `run exe mcp-echo-server` step fails on foreign targets only because it
-RUNS the built binary; no diagnostics in it.
+**Tests**: `zig build test` exit 0 (40 tests, three new: repo
+resolution via the executable walk, the ZIGHARNESS_SELF_REPO override
+plus its bogus-path error, and the protocol prompt format with and
+without an operator hint). Live smoke: `improve` run from /tmp against
+a dead endpoint resolved the repo from the binary path, printed the
+full protocol, created a resumable session (2050) and exited 1; a bogus
+SELF_REPO and an orphaned binary both exit 1 with their guidance
+messages. Cross-compile legs: the cycle-12 gate (compile check for
+x86_64-linux-gnu, x86_64-macos, aarch64-macos, aarch64-linux-gnu).
 
-**Learned**: (1) On foreign targets the build summary shows `7/10 steps
-succeeded` with both failures being run steps — read the error lines, not
-the summary, to judge a cross-compile leg. (2) Foreground timeouts above
-600s promote to a tracked background process — one combined x86_64-macos +
-aarch64-linux command hit that; the results were still recoverable via
-process poll. (3) The aarch64-linux full run printed a benign `llm: api
-error BadRequest` test-noise line yet exited 0 — exit code governs, as with
-zom's fault-injection `failed command:` noise.
-
-**Gates**: all four legs above on a fresh compile (the foreign legs cannot
-replay a cached green — they always re-link for the new target). No code
-changes to the harness; this cycle is gates + this notes file only.
-Feature list remains complete per Luke's minimal direction — nothing added.
+**Next-cycle candidates**: (a) the first live self-run — this entry was
+written by the pi session that landed the feature, so `improve` itself
+has not yet run a cycle; (b) this repo has no AGENTS.md — write one
+(build/test commands, commit style, the minimal direction) so every
+session started here, not just improve cycles, picks up the
+conventions; (c) Linux remains compile-proven only — no live run on a
+Linux host yet.
