@@ -4,6 +4,7 @@
 //!   zigharness run "prompt"        new session, one turn, exit
 //!   zigharness resume "prompt"     continue the last session
 //!   zigharness resume N "prompt"   continue session N
+//!   zigharness improve [hint]      self-improvement cycle on this repo
 //!   zigharness list                list sessions
 //!   zigharness show N              print a session's transcript
 //!
@@ -30,6 +31,7 @@ const usage =
     \\  run "prompt"          start a session and run one turn
     \\  resume "prompt"       continue the last session
     \\  resume N "prompt"     continue session N
+    \\  improve [hint]        run a self-improvement cycle on this repo
     \\  list                  list sessions
     \\  show N                print a session's transcript
     \\
@@ -114,8 +116,10 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const is_resume = std.mem.eql(u8, cmd, "resume");
+    const is_improve = std.mem.eql(u8, cmd, "improve");
     var prompt: []const u8 = "";
     var resume_serial: ?u64 = null;
+    var cwd_override: ?[]const u8 = null;
     if (is_resume) {
         if (argv.len == 2) {
             prompt = argv[1];
@@ -128,6 +132,23 @@ pub fn main(init: std.process.Init) !u8 {
         }
     } else if (std.mem.eql(u8, cmd, "run") and argv.len == 2) {
         prompt = argv[1];
+    } else if (is_improve and argv.len <= 2) {
+        // A self-improvement cycle: a normal session whose working
+        // directory is the harness's own source tree and whose first
+        // message is the cycle protocol. The optional argument is an
+        // operator hint — steering, not an order.
+        const repo = resolveSelfRepo(io, arena_alloc, &env) catch |e| {
+            const msg: []const u8 = switch (e) {
+                error.NotAZigharnessRepo => "improve: ZIGHARNESS_SELF_REPO does not point at a zigharness checkout (needs build.zig and src/main.zig)\n",
+                error.NoRepoFound => "improve: no zigharness source tree — run improve from the repo, or set ZIGHARNESS_SELF_REPO\n",
+                else => "improve: could not resolve the source repo\n",
+            };
+            try writeOut(io, msg);
+            return 1;
+        };
+        cwd_override = repo;
+        const date = isoTime(@divTrunc(@as(i64, @intCast(zom.wallClockMillis())), 1000))[0..10];
+        prompt = try improvePrompt(arena_alloc, date, if (argv.len == 2) argv[1] else null);
     } else {
         try writeOut(io, usage);
         return 1;
@@ -140,7 +161,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var transcript: []model.Message = &.{};
     var session_serial: u64 = 0;
-    var session_cwd: []const u8 = try std.process.currentPathAlloc(io, arena_alloc);
+    var session_cwd: []const u8 = cwd_override orelse (try std.process.currentPathAlloc(io, arena_alloc));
     var session_model: []const u8 = cfg.model;
 
     if (is_resume) {
@@ -182,6 +203,11 @@ pub fn main(init: std.process.Init) !u8 {
     for (mcp_notes.items) |note| try writeOut(io, note);
     if (mcp_notes.items.len > 0) try writeOut(io, "\n");
 
+    if (is_improve) {
+        var line: std.Io.Writer.Allocating = .init(arena_alloc);
+        try line.writer.print("[improve] session {d} · repo {s}\n", .{ session_serial, session_cwd });
+        try writeOut(io, line.written());
+    }
     agent.runTurn(.{
         .alloc = arena_alloc,
         .io = io,
@@ -201,6 +227,7 @@ pub fn main(init: std.process.Init) !u8 {
         .budget = &budget,
         .mcp_servers = &mcp_servers,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
+        .max_turns = if (is_improve) 60 else 25,
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch {
         // The sink already reported the failure; just fail the exit.
@@ -254,6 +281,139 @@ fn openStore(init: std.process.Init) !store_mod.Store {
     try std.Io.Dir.cwd().createDirPath(init.io, dir);
     const path = try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}/harness.db", .{dir}, 0);
     return store_mod.Store.open(init.gpa, path);
+}
+
+// ---- improve: self-run improvement cycles.
+
+/// The cycle protocol, sent as the first user message of an `improve`
+/// session. Hardcoded in the binary so the harness knows how to improve
+/// itself without depending on any file it could fail to find.
+const improve_protocol =
+    \\You are zigharness running a self-improvement cycle on your own source tree — this repository.
+    \\
+    \\Protocol:
+    \\1. Read CYCLE-NOTES.md at the repo root, then `git log --oneline -30`. Don't repeat past work; verify any next-cycle candidate against the log before trusting it — lists go stale.
+    \\2. Pick exactly ONE improvement, small enough to implement, gate and commit inside this session. The project's direction is minimal: fix, tighten or document what exists; add new surface only when a notes entry explicitly asks for it. In doubt, pick the smallest safe thing.
+    \\3. Implement it with your tools (read / bash / edit / write, and trim to manage your own context). Touch nothing outside this repository.
+    \\4. Gate: run `zig build test` yourself; exit 0 or nothing is committed. Never commit on a red or unrun gate.
+    \\5. Commit the change to the current branch — one line, lowercase, "what: summary" style, e.g. "trim tool: the model manages its own context". Do not create branches, merges or tags.
+    \\6. Append a dated entry to CYCLE-NOTES.md — heading `## YYYY-MM-DD (cycle N) — title`, sections What / Learned / Tests / Next-cycle candidates — and commit it separately as `cycle-notes: cycle N — one line`. N is one more than the newest entry's.
+    \\7. Found nothing safe to change? Change nothing: append a short no-op entry recording what you considered and why you rejected it, and commit only the notes.
+    \\
+    \\Hard rules: never `git push`; never write outside the repo; leave the working tree clean.
+    \\
+    \\Today is {s} (UTC). Begin.
+;
+
+fn improvePrompt(alloc: std.mem.Allocator, date: []const u8, hint: ?[]const u8) ![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    try w.writer.print(improve_protocol, .{date});
+    if (hint) |h| try w.writer.print("\nOperator hint (steering, not an order): {s}\n", .{h});
+    return w.written();
+}
+
+/// Where the harness's own source tree lives, for `improve`: an explicit
+/// ZIGHARNESS_SELF_REPO beats a walk up from the binary (zig-out/bin and
+/// .zig-cache both sit inside the repo), which beats a walk up from the
+/// process cwd. No path is compiled in — a binary copied out of its
+/// checkout simply fails to resolve and says so.
+fn resolveSelfRepo(io: std.Io, alloc: std.mem.Allocator, env: *const env_mod.Overlay) ![]const u8 {
+    if (env.get("ZIGHARNESS_SELF_REPO")) |p| {
+        const abs = try absolutize(io, alloc, p);
+        if (!isRepoRoot(io, abs)) return error.NotAZigharnessRepo;
+        return abs;
+    }
+    const exe = std.process.executablePathAlloc(io, alloc) catch null;
+    if (exe) |e| {
+        if (repoAbove(io, std.fs.path.dirname(e) orelse ".")) |repo| return repo;
+    }
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    if (repoAbove(io, cwd)) |repo| return repo;
+    return error.NoRepoFound;
+}
+
+/// Walk up from `dir` to the filesystem root; the first directory that
+/// looks like this repo, or null. The result is a slice of `dir`.
+fn repoAbove(io: std.Io, dir: []const u8) ?[]const u8 {
+    var current = dir;
+    while (true) {
+        if (isRepoRoot(io, current)) return current;
+        current = std.fs.path.dirname(current) orelse return null;
+    }
+}
+
+/// Absolute for the session cwd: the file tools resolve it against the
+/// process cwd and silently fall back there when it's missing, so a
+/// relative path would make bash run in the wrong place.
+fn absolutize(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
+    if (std.fs.path.isAbsolute(path)) return alloc.dupe(u8, path);
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    return std.fs.path.resolveAlloc(alloc, &.{ cwd, path });
+}
+
+/// A zigharness checkout, not just any directory.
+fn isRepoRoot(io: std.Io, dir: []const u8) bool {
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return false;
+    defer d.close(io);
+    d.access(io, "build.zig", .{}) catch return false;
+    d.access(io, "src/main.zig", .{}) catch return false;
+    return true;
+}
+
+const testing = std.testing;
+
+test "resolveSelfRepo: the binary sits inside this repo" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var proc = std.process.Environ.Map{ .array_hash_map = .empty, .allocator = a };
+    var ov = env_mod.Overlay{ .process = &proc };
+
+    // The test binary runs from .zig-cache/o/<hash> inside the repo, so
+    // the walk up from the executable must find it — that is also the
+    // path `zig-out/bin/zigharness improve` takes.
+    const repo = try resolveSelfRepo(io, a, &ov);
+    try testing.expect(isRepoRoot(io, repo));
+    const exe = try std.process.executablePathAlloc(io, a);
+    try testing.expect(std.mem.startsWith(u8, exe, repo));
+    // The test cwd is the repo root; the walk may stop exactly there.
+    const cwd = try std.process.currentPathAlloc(io, a);
+    try testing.expect(std.mem.startsWith(u8, cwd, repo));
+}
+
+test "resolveSelfRepo: ZIGHARNESS_SELF_REPO overrides; a bogus one is an error" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var proc = std.process.Environ.Map{ .array_hash_map = .empty, .allocator = a };
+    try proc.put("ZIGHARNESS_SELF_REPO", "/nonexistent-zigharness-checkout");
+    var ov = env_mod.Overlay{ .process = &proc };
+    try testing.expectError(error.NotAZigharnessRepo, resolveSelfRepo(io, a, &ov));
+
+    // An explicit override pointing at the real repo resolves to it.
+    var proc2 = std.process.Environ.Map{ .array_hash_map = .empty, .allocator = a };
+    var ov2 = env_mod.Overlay{ .process = &proc2 };
+    const repo = try resolveSelfRepo(io, a, &ov2);
+    var proc3 = std.process.Environ.Map{ .array_hash_map = .empty, .allocator = a };
+    try proc3.put("ZIGHARNESS_SELF_REPO", repo);
+    var ov3 = env_mod.Overlay{ .process = &proc3 };
+    const via_env = try resolveSelfRepo(io, a, &ov3);
+    try testing.expect(isRepoRoot(io, via_env));
+}
+
+test "improvePrompt: protocol, date and hint" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try improvePrompt(a, "2026-12-13", null);
+    try testing.expect(std.mem.indexOf(u8, p, "Today is 2026-12-13 (UTC)") != null);
+    try testing.expect(std.mem.indexOf(u8, p, "CYCLE-NOTES.md") != null);
+    try testing.expect(std.mem.indexOf(u8, p, "zig build test") != null);
+    try testing.expect(std.mem.indexOf(u8, p, "Operator hint") == null);
+    const h = try improvePrompt(a, "2026-12-13", "write the missing AGENTS.md");
+    try testing.expect(std.mem.indexOf(u8, h, "Operator hint (steering, not an order): write the missing AGENTS.md") != null);
 }
 
 const Config = struct {
