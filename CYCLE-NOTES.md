@@ -65,3 +65,29 @@ has not yet run a cycle; (b) this repo has no AGENTS.md — write one
 session started here, not just improve cycles, picks up the
 conventions; (c) Linux remains compile-proven only — no live run on a
 Linux host yet.
+
+## 2026-12-13 (cycle 14) — repository agent conventions
+
+**What**: Added the missing root `AGENTS.md`, completing cycle 13's
+candidate (b). It records the Zig 0.17.1 build and test commands, the
+sibling zom dependency and test layout, the minimal-change direction,
+focused editing and regression-test expectations, and the commit and
+cycle-notes conventions. No source or runtime behavior changed.
+
+**Learned**: The candidate was still valid: `git log --all -- AGENTS.md`
+showed no earlier file, and the working tree had none. The README already
+contained most of the facts, but only a root conventions file is loaded
+automatically into ordinary sessions started in this repository. Keeping
+the file short and pointing to the README and cycle notes avoids creating
+a second detailed manual.
+
+**Tests**: `zig build test` exited 0 after adding the file. `git diff
+--check` passed. This was documentation-only, so no new unit test was
+needed.
+
+**Next-cycle candidates**: (a) Linux remains compile-proven only; do a
+live run on a Linux host when one is available. (b) Audit the README's
+"four tools" wording against the current built-in and MCP tool surface,
+then make the smallest documentation correction if it is stale. (c) Keep
+future cycles focused on small fixes or regressions observed live rather
+than adding features without an explicit candidate.
