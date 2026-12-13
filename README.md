@@ -37,6 +37,7 @@ export ZIGHARNESS_API_KEY=... ZIGHARNESS_MODEL=moonshotai/kimi-k3.1-pro
 ./zig-out/bin/zigharness tui          # interactive session
 ./zig-out/bin/zigharness tui 7        # resume session 7
 ./zig-out/bin/zigharness run "..."    # one turn, exit
+./zig-out/bin/zigharness improve      # a self-improvement cycle on this repo
 ./zig-out/bin/zigharness list
 ./zig-out/bin/zigharness show 7
 ```
@@ -124,6 +125,35 @@ off. An active skill's SKILL.md is appended to the system prompt every
 turn — the same channel as conventions, so edits apply from the very
 next model call. Skill state is per-session and in-memory.
 
+## Self-improvement
+
+`zigharness improve` runs an improvement cycle on the harness's own
+source tree: a normal agent session whose working directory is this
+repo and whose first message is a cycle protocol hardcoded in the
+binary — read CYCLE-NOTES.md and `git log`, pick ONE small improvement,
+implement it, gate on `zig build test`, commit, then append and commit
+a dated CYCLE-NOTES.md entry (What / Learned / Tests / Next-cycle
+candidates). A cycle that finds nothing safe appends a no-op entry
+instead of forcing a change, and nothing is ever pushed.
+
+The repo is resolved without any compiled-in path: `ZIGHARNESS_SELF_REPO`
+if set (it must point at a checkout), else a walk up from the binary —
+`zig-out/bin` and `.zig-cache` both sit inside the repo — else a walk
+up from the process cwd. A binary copied out of its checkout says so
+instead of guessing. An optional argument is an operator hint that
+rides at the end of the protocol — steering, not an order:
+
+```sh
+./zig-out/bin/zigharness improve "write the missing AGENTS.md"
+```
+
+Cycles are ordinary sessions: `list`, `show` and `resume` work on them.
+History: cycles 1–12 were run externally by zom's 5-hourly improvement
+cycle (their entries live in `../zom/CYCLE-NOTES.md`); from cycle 13
+the log lives in this repo's CYCLE-NOTES.md, and the harness runs its
+own cycles. Note that a cycle inherits the launching environment — a
+cron-driven `improve` needs `zig` on its PATH.
+
 ## Context window
 
 Every turn resends the transcript, so a long session would eventually
@@ -170,7 +200,7 @@ shown is never repeated.
 ## Layout
 
 ```
-src/main.zig      CLI entry: tui / run / resume / list / show
+src/main.zig      CLI entry: tui / run / resume / improve / list / show
 src/tui.zig       inline UI: worker thread, event rendering, slash commands
 src/term.zig      terminal primitives: raw mode, key decoder, line editor
 src/agent.zig     the loop, UI-agnostic: events in, persistence out
