@@ -181,6 +181,7 @@ restores the full history. `/cost` shows the numbers.
 | `ZIGHARNESS_COMPACT` | off — `1` turns on fixed-threshold compaction (trim at 75% down to 50%); the default trims only as a last resort, when the next request would not fit the window at all |
 | `ZIGHARNESS_STALL_TIMEOUT_MS` | `120000` — no data for this long ends a model call |
 | `ZIGHARNESS_MCP` | off — stdio MCP servers, `;`-separated, each `name=command [args...]` (no quoting); their tools join the turn as `<server>__<tool>` |
+| `ZIGHARNESS_SELF_REPO` | unset — pin the checkout `improve` runs on (must contain `build.zig` and `src/main.zig`); when unset it is found by walking up from the binary, then the cwd |
 | `ZIGHARNESS_REASONING` | off — print reasoning in the one-shot commands |
 | `NO_COLOR` | — |
 
