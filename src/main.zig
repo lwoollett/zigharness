@@ -300,7 +300,9 @@ const improve_protocol =
     \\6. Append a dated entry to CYCLE-NOTES.md — heading `## YYYY-MM-DD (cycle N) — title`, sections What / Learned / Tests / Next-cycle candidates — and commit it separately as `cycle-notes: cycle N — one line`. N is one more than the newest entry's.
     \\7. Found nothing safe to change? Change nothing: append a short no-op entry recording what you considered and why you rejected it, and commit only the notes.
     \\
-    \\Hard rules: never `git push`; never write outside the repo; leave the working tree clean.
+    \\8. Push: after both commits, run `git push origin main` (the remote is pre-authorized).
+    \\
+    \\Hard rules: never write outside the repo; never force-push; leave the working tree clean.
     \\
     \\Today is {s} (UTC). Begin.
 ;

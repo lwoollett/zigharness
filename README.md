@@ -136,7 +136,8 @@ binary — read CYCLE-NOTES.md and `git log`, pick ONE small improvement,
 implement it, gate on `zig build test`, commit, then append and commit
 a dated CYCLE-NOTES.md entry (What / Learned / Tests / Next-cycle
 candidates). A cycle that finds nothing safe appends a no-op entry
-instead of forcing a change, and nothing is ever pushed.
+instead of forcing a change. Completed cycles push their commits to
+`origin main` automatically (the push is part of the cycle protocol).
 
 The repo is resolved without any compiled-in path: `ZIGHARNESS_SELF_REPO`
 if set (it must point at a checkout), else a walk up from the binary —
