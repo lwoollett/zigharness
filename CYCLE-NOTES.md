@@ -163,3 +163,40 @@ live self-run on Linux, but a cycle run via the `zigharness improve`
 binary end-to-end has not been observed from the outside. (c) Keep
 future cycles focused on small fixes or regressions observed live
 rather than adding features without an explicit candidate.
+
+## 2026-12-13 (cycle 17) — /list and list show each session's model
+
+**What**: Landed cycle 16's candidate (a). The TUI's `/list` printed
+serial, turn count and cwd while the CLI `list` printed serial, turns,
+created time and cwd — neither surfaced `SessionInfo.model`, so a
+session could not be picked by model when resuming. `SessionInfo`
+has carried `model` since it was introduced, so this was presentation
+only: one format string per surface, model inserted between turns and
+time/cwd (`{d} turns  {model}  {cwd}` in the TUI; a `{model}` column
+in the CLI tab-separated row). No store or schema change.
+
+**Learned**: The working tree was dirty at cycle start: `src/main.zig`
+already contained exactly the CLI half of the candidate, uncommitted
+and unstaged, with no notes entry claiming it — evidently a previous
+session stopped mid-cycle. The session protocol says the tree should
+be clean on entry, so the first act was to inspect the stray diff,
+check it against the code (`listSessions` did supply `model`; the edit
+was correct and minimal) and adopt it rather than reverting work that
+matched the chosen improvement. Tests pin `SessionInfo` fields but not
+either list format, so no test changes were needed; the TUI column has
+no unit coverage of its rendered output, which is consistent with how
+the other `/list` columns are tested (they are not).
+
+**Tests**: `zig build test` exit 0 (the fixture stderr lines about
+api errors are expected test output, not failures). Working tree clean
+after the source commit.
+
+**Next-cycle candidates**: (a) A follow-up session resumed onto a
+model it no longer has access to still cannot switch models mid-session
+— `model_explicit` decides only whether a resume keeps the old model;
+if a mid-session `/model` switch is cheap, small and safe, verify
+whether it exists before proposing it. (b) Cycle-16 candidate (b)
+still stands: a cycle observed end-to-end via the `zigharness improve`
+binary from the outside. (c) Keep future cycles focused on small fixes
+or regressions observed live rather than adding features without an
+explicit candidate.
