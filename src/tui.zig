@@ -412,7 +412,7 @@ const Ui = struct {
             try self.noticeConventions();
         } else if (eql(u8, cmd, "list")) {
             const list = try self.store.listSessions(self.session_alloc);
-            for (list) |s| try self.line("{d:>6}  {d:>3} turns  {s}\n", .{ s.serial, s.turn_count, s.cwd });
+            for (list) |s| try self.line("{d:>6}  {d:>3} turns  {s}  {s}\n", .{ s.serial, s.turn_count, s.model, s.cwd });
         } else if (eql(u8, cmd, "resume")) {
             if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
             const arg = it.next() orelse return self.complain("usage: /resume N  (see /list)");

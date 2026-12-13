@@ -90,7 +90,7 @@ pub fn main(init: std.process.Init) !u8 {
         const list = try st.listSessions(arena_alloc);
         var w: std.Io.Writer.Allocating = .init(arena_alloc);
         for (list) |s| {
-            try w.writer.print("{d}\t{d} turns\t{s}\t{s}\n", .{ s.serial, s.turn_count, isoTime(@divTrunc(s.created_ms, 1000)), s.cwd });
+            try w.writer.print("{d}\t{d} turns\t{s}\t{s}\t{s}\n", .{ s.serial, s.turn_count, s.model, isoTime(@divTrunc(s.created_ms, 1000)), s.cwd });
         }
         try writeOut(io, w.written());
         return 0;
