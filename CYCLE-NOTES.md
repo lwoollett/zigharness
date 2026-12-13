@@ -91,3 +91,37 @@ live run on a Linux host when one is available. (b) Audit the README's
 then make the smallest documentation correction if it is stale. (c) Keep
 future cycles focused on small fixes or regressions observed live rather
 than adding features without an explicit candidate.
+
+## 2026-12-13 (cycle 15) — README tool-surface audit
+
+**What**: Landed cycle 14's candidate (b). The audit confirmed the
+staleness and fixed three spots: the tagline said "Four tools" although
+`trim` (089c33f) and MCP (d602e04) came later — now "Four built-in tools
+plus `trim` and MCP tools"; the Layout comment for `src/tools.zig`
+repeated the same claim; and MCP was entirely undocumented — zero
+mentions of it in the README — so the Config table gained a
+`ZIGHARNESS_MCP` row (format verified against `env.parseMcpServers`:
+`;`-separated `name=command [args...]`, no quoting) and the tool list
+gained one MCP line (`<server>__<tool>`, dispatched to the server's
+`tools/call`). Five added lines, two changed, docs only.
+
+**Learned**: The candidate was still valid — `grep -i mcp README.md`
+matched nothing and "four" matched exactly the two stale lines. The
+README's per-tool bullet list already included `trim`, so the tagline
+contradicted the body two screens later; a tagline is a claim the rest
+of the file must not falsify. When documenting a variable, copy its
+grammar from the parser (`parseMcpServers`), not from memory — the
+schema lives in the code, and "malformed entries are skipped, not
+fatal" was worth not promising in a table cell.
+
+**Tests**: `zig build test` exit 0 (documentation-only change, no new
+test needed). `git diff` reviewed before committing; working tree clean
+after both commits.
+
+**Next-cycle candidates**: (a) Linux remains compile-proven only; do a
+live run on a Linux host when one is available. (b) The Skills section
+documents `/skills` and `/skill` but not how skill directories are
+discovered (verify against the code first; add a line only if the
+behavior is actually user-visible). (c) Keep future cycles focused on
+small fixes or regressions observed live rather than adding features
+without an explicit candidate.
