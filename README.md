@@ -4,7 +4,7 @@ A minimal coding-agent harness in Zig 0.17, persisted on the
 [zom](https://github.com/lwoollett/zom) runtime. Based off pi, except more
 minimal.
 
-One binary. One loop. Four tools. Sessions are zom objects.
+One binary. One loop. Four built-in tools plus `trim` and MCP tools. Sessions are zom objects.
 
 ## What it does
 
@@ -26,6 +26,8 @@ is rebuilt from the stored turns on every start.
 - `trim` — the model trims its own context: drops older turns from view
   (the store keeps everything; resume restores full history), leaving a
   short note so the facts survive the cut
+- MCP tools — servers from `ZIGHARNESS_MCP` join every turn as
+  `<server>__<tool>`, dispatched to the server's `tools/call`
 
 ## Usage
 
@@ -178,6 +180,7 @@ restores the full history. `/cost` shows the numbers.
 | `ZIGHARNESS_CONTEXT_TOKENS` | `128000` — the model's window, for trimming |
 | `ZIGHARNESS_COMPACT` | off — `1` turns on fixed-threshold compaction (trim at 75% down to 50%); the default trims only as a last resort, when the next request would not fit the window at all |
 | `ZIGHARNESS_STALL_TIMEOUT_MS` | `120000` — no data for this long ends a model call |
+| `ZIGHARNESS_MCP` | off — stdio MCP servers, `;`-separated, each `name=command [args...]` (no quoting); their tools join the turn as `<server>__<tool>` |
 | `ZIGHARNESS_REASONING` | off — print reasoning in the one-shot commands |
 | `NO_COLOR` | — |
 
@@ -205,7 +208,7 @@ src/tui.zig       inline UI: worker thread, event rendering, slash commands
 src/term.zig      terminal primitives: raw mode, key decoder, line editor
 src/agent.zig     the loop, UI-agnostic: events in, persistence out
 src/llm.zig       SSE chat-completions client (std.http, TLS), stream assembly
-src/tools.zig     the four tools
+src/tools.zig     the tools (built-ins, trim, schemas)
 src/model.zig     zom classes: Session owns a Seq of Turn
 src/store.zig     persistence; transcript rebuild
 src/harness_test.zig
