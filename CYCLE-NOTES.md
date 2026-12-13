@@ -125,3 +125,41 @@ discovered (verify against the code first; add a line only if the
 behavior is actually user-visible). (c) Keep future cycles focused on
 small fixes or regressions observed live rather than adding features
 without an explicit candidate.
+
+## 2026-12-13 (cycle 16) — README config table gains ZIGHARNESS_SELF_REPO
+
+**What**: Landed cycle 15's successor work after auditing both of its
+candidates and finding them stale. The Config table — the README's
+reference for every `ZIGHARNESS_*` variable — listed nine variables and
+omitted `ZIGHARNESS_SELF_REPO`, which the code reads and the
+Self-improvement section discusses only in prose. Added one row: unset
+by default, pins the checkout `improve` runs on (must contain
+`build.zig` and `src/main.zig`), else the repo is found by walking up
+from the binary, then the cwd — wording verified against
+`resolveSelfRepo`/`isRepoRoot`. Docs only; one line added.
+
+**Learned**: (1) Both cycle-15 candidates were checked against reality
+first: the Skills section already documents discovery (matching
+`agent.listSkills`'s three roots and the project-wins precedence), and
+"no live Linux run" had gone stale — this cycle *was* the live Linux
+run, so the candidate self-retired. Lists go stale; code does not lie.
+(2) The operator hint named "vecstore" with suggestions (top-k, delete,
+length limits) matching nothing in this repo or `../zom` — treated as
+steering aimed elsewhere and set aside rather than inventing a module.
+(3) Drafted the row claiming `.env` files do not honor
+`ZIGHARNESS_SELF_REPO`, then checked `env.Overlay.get`: it consults the
+files for every key, and the raw `environ_map` lookups elsewhere only
+detect explicitness — the draft was wrong and was trimmed before
+committing. Copy claims from the code path, not from a plausible guess.
+
+**Tests**: `zig build test` exit 0 (42/42). `git diff --stat` reviewed
+before committing; working tree clean after both commits.
+
+**Next-cycle candidates**: (a) `/list` prints serial, turn count and
+cwd, but `SessionInfo` already carries `model` — surface it as a column
+so a session can be picked by model when resuming. (b) Cycle-13's
+candidate (a) still stands: this session itself was improve's first
+live self-run on Linux, but a cycle run via the `zigharness improve`
+binary end-to-end has not been observed from the outside. (c) Keep
+future cycles focused on small fixes or regressions observed live
+rather than adding features without an explicit candidate.
