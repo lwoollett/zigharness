@@ -7,6 +7,11 @@ const std = @import("std");
 
 pub const max_read_bytes: usize = 64 * 1024;
 pub const max_output_bytes: usize = 64 * 1024;
+/// Cap on what `edit` may load and what `write` will accept. `read` is
+/// bounded by max_read_bytes, but a model emitting an endless write (or
+/// an edit against a huge file) otherwise gets an unbounded allocation
+/// on a path where failure is invisible to the model.
+pub const max_edit_bytes: usize = 1024 * 1024;
 pub const default_bash_timeout_ms: i64 = 60_000;
 
 pub const Result = struct {
@@ -95,7 +100,9 @@ pub fn read(ctx: Context, args_json: []const u8) Result {
     var dir = workDir(ctx);
     defer dir.close(ctx.io);
     const data = dir.readFileAlloc(ctx.io, a.path, ctx.alloc, .limited(max_read_bytes)) catch |e| {
-        if (e == error.FileTooBig) return .{ .text = "File exceeds read limit.", .failed = true };
+        // .limited is "read up to the limit; more remains -> error":
+        // StreamTooLong is how an over-limit file reports itself.
+        if (e == error.StreamTooLong) return .{ .text = "File exceeds read limit.", .failed = true };
         return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) });
     };
     defer ctx.alloc.free(data);
@@ -258,8 +265,12 @@ pub fn edit(ctx: Context, args_json: []const u8) Result {
 
     var dir = workDir(ctx);
     defer dir.close(ctx.io);
-    const data = dir.readFileAlloc(ctx.io, a.path, ctx.alloc, .unlimited) catch |e|
-        return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) });
+    const data = dir.readFileAlloc(ctx.io, a.path, ctx.alloc, .limited(max_edit_bytes)) catch |e| switch (e) {
+        // .limited is "read up to the limit; more remains -> error":
+        // StreamTooLong is how an over-limit file reports itself.
+        error.StreamTooLong => return fail(ctx, "Cannot edit {s}: file exceeds the {d}-byte edit limit; rewrite it with bash instead.", .{ a.path, max_edit_bytes }),
+        else => return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) }),
+    };
     defer ctx.alloc.free(data);
 
     const out = spliceEdit(ctx.alloc, data, a.oldText, a.newText) catch |e| switch (e) {
@@ -284,6 +295,7 @@ const WriteArgs = struct {
 pub fn write(ctx: Context, args_json: []const u8) Result {
     const a = Args(WriteArgs).parse(ctx, args_json) orelse
         return .{ .text = "Invalid arguments for write.", .failed = true };
+    if (a.content.len > max_edit_bytes) return fail(ctx, "write refused: content is {d} bytes, over the {d}-byte limit; write it in pieces or with bash.", .{ a.content.len, max_edit_bytes });
 
     var dir = workDir(ctx);
     defer dir.close(ctx.io);

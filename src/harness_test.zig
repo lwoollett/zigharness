@@ -420,6 +420,45 @@ test "file tools resolve relative paths against the session directory, not the p
     try testing.expect(!r2.failed);
 }
 
+test "edit and write are bounded: huge file refuses, huge content refuses, both as recoverable text" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const session_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = session_dir };
+
+    // edit on a file over the limit: refused before the read allocates.
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = "x" });
+    {
+        var f = try tmp.dir.openFile(io, "big.txt", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setLength(io, tools.max_edit_bytes + 1);
+    }
+    try testing.expectEqual(tools.max_edit_bytes + 1, (try tmp.dir.statFile(io, "big.txt", .{})).size);
+    const e = tools.edit(ctx, "{\"path\":\"big.txt\",\"oldText\":\"tail\",\"newText\":\"n\"}");
+    try testing.expect(e.failed);
+    try testing.expect(std.mem.indexOf(u8, e.text, "edit limit") != null);
+    // The file is untouched.
+    try testing.expectEqual(tools.max_edit_bytes + 1, (try tmp.dir.statFile(io, "big.txt", .{})).size);
+
+    // write with oversized content: refused before any filesystem work.
+    const payload = try a.alloc(u8, tools.max_edit_bytes + 1);
+    @memset(payload, 'y');
+    const escaped = try std.fmt.allocPrint(a, "{{\"path\":\"new.txt\",\"content\":\"{s}\"}}", .{payload});
+    const w = tools.write(ctx, escaped);
+    try testing.expect(w.failed);
+    try testing.expect(std.mem.indexOf(u8, w.text, "write refused") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "new.txt", .{}));
+
+    // write at exactly the limit still succeeds.
+    const ok = tools.write(ctx, try std.fmt.allocPrint(a, "{{\"path\":\"ok.txt\",\"content\":\"{s}\"}}", .{payload[0..tools.max_edit_bytes]}));
+    try testing.expect(!ok.failed);
+    try testing.expectEqual(tools.max_edit_bytes, (try tmp.dir.statFile(io, "ok.txt", .{})).size);
+}
+
 // ---- env.zig
 
 fn procMap(a: std.mem.Allocator) std.process.Environ.Map {
