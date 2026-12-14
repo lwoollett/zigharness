@@ -1726,6 +1726,65 @@ test "tui: keys typed while a reply streams are echoed at once; /btw when idle i
     try testing.expect(std.mem.indexOf(u8, mock.last_body.items, "the second question") != null);
 }
 
+test "tui: the cursor returns to the input, not the chevron, after a spinner tick" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var mock = try MockLlm.start(io);
+    mock.reply = .slow_text;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    try tui_pty.send("hello\r");
+    // Mid-reply, with the stream held open for MockLlm.pause_ms: the
+    // live block (status row over the prompt row) is on screen.
+    try tui_pty.expect(a, "line one", 100);
+
+    // Type-ahead "abc": after the echo the cursor belongs at column 6
+    // (3 for `❯ ` plus three characters), and every spinner tick that
+    // rewrites the status row above must put it back there. Before the
+    // fix the tick's trailing newline left the cursor at column 1 — on
+    // the chevron — until the next keystroke.
+    try tui_pty.send("abc");
+    try tui_pty.expect(a, "❯ abc\x1b[6G", 20);
+    const abc_at = std.mem.indexOf(u8, tui_pty.out.items, "❯ abc\x1b[6G").?;
+
+    // Let several ticks land (one every 80 ms) while the reply is still
+    // held open, then inspect every status-row rewrite since the echo.
+    tui_pty.settle(a, 20); // ~400 ms: about five ticks
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "line two") == null);
+    var rest: []const u8 = tui_pty.out.items[abc_at..];
+    var ticks: usize = 0;
+    while (std.mem.indexOf(u8, rest, "\x1b[1A\r\x1b[K")) |at| {
+        // The tick is: up one row, rewrite the status row, newline
+        // (landing at column 1, on the chevron), then the park. A redraw
+        // of the prompt row (\r\x1b[K) would have come first had the
+        // cursor been left there — the park must come first.
+        const after = rest[at + "\x1b[1A\r\x1b[K".len ..];
+        const nl = std.mem.indexOfScalar(u8, after, '\n') orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.startsWith(u8, after[nl + 1 ..], "\x1b[6G"));
+        ticks += 1;
+        rest = after;
+    }
+    try testing.expect(ticks >= 3);
+    try tui_pty.expect(a, "line two", 100);
+    // Idle by quiescence before quitting: `/quit` while the turn winds
+    // down is type-ahead, and the "abc" still in the buffer would be
+    // submitted with it as a prompt.
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.send("\x15"); // ctrl-u: clear the type-ahead
+    tui_pty.settle(a, 5);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+}
+
 /// A one-connection-per-request SSE "model": every POST is answered
 /// with a single bash tool call. Requests are counted, so a second
 /// call — the turn running on after the UI died — is visible.

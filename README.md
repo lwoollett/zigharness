@@ -84,7 +84,8 @@ when idle; while the model works, a spinner with elapsed time and the
 streams, so you can keep typing: slash commands run at once, anything
 else is held as type-ahead for the next prompt. Only the row that
 changes is rewritten: the spinner tick touches the status row alone,
-a keystroke the prompt row alone.
+a keystroke the prompt row alone, and the cursor always returns to
+where you are in the input — never to the chevron.
 
 Assistant replies are rendered as markdown when stdout is a terminal:
 headings, fenced and indented code (a dim `│` bar, body verbatim),

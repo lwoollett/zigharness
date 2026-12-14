@@ -109,6 +109,10 @@ const Ui = struct {
     frame: usize = 0,
     drawn_frame: usize = 0,
     drawn_sec: i64 = -1,
+    /// The terminal column (1-based) the prompt row was last drawn to:
+    /// where the cursor belongs when it is put back after the status row
+    /// above it is rewritten. 3 is the position after `❯ `.
+    cursor_col: usize = 3,
     turn_started_ms: i64 = 0,
     input: term.Input = .{},
     decoder: term.KeyDecoder = .{},
@@ -216,7 +220,9 @@ const Ui = struct {
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         const w = &aw.writer;
-        // Up to the status row, rewrite it, back down to the prompt row.
+        // Up to the status row, rewrite it, back down to the prompt row
+        // (the newline lands at column 1, on the chevron), and put the
+        // cursor back where the user is typing.
         try w.writeAll("\x1b[1A");
         try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
             term.ansi.clear_line,
@@ -228,6 +234,7 @@ const Ui = struct {
         });
         self.drawn_frame = frame;
         self.drawn_sec = sec;
+        try self.parkCursor(w);
         try term.writeOut(self.io, aw.written());
     }
 
@@ -249,7 +256,10 @@ const Ui = struct {
         try term.writeOut(self.io, aw.written());
     }
 
-    /// The `❯` row with the input and cursor; no trailing newline.
+    /// The `❯` row with the input and cursor; no trailing newline. The
+    /// cursor is left at the input position, and that column is
+    /// remembered in `cursor_col` so `parkCursor` can put it back after
+    /// the status row above is rewritten.
     fn writePrompt(self: *Ui, w: *std.Io.Writer) !void {
         try w.print("{s}{s}❯ {s}", .{ term.ansi.clear_line, self.paint(user_color), self.paint(term.ansi.reset) });
         const width = term.terminalWidth() orelse 80;
@@ -258,8 +268,19 @@ const Ui = struct {
         const cur_col = term.columnsBefore(buf, self.input.cursor);
         const start = if (cur_col >= avail) cur_col - avail + 1 else 0;
         _ = try term.writeWindowed(w, buf, start, avail);
+        self.cursor_col = 3 + cur_col - start;
         var cbuf: [16]u8 = undefined;
-        try w.writeAll(term.ansi.column(3 + cur_col - start, &cbuf));
+        try w.writeAll(term.ansi.column(self.cursor_col, &cbuf));
+    }
+
+    /// Put the cursor back at the input position on the row it is on.
+    /// After a status-row rewrite (the spinner tick) the cursor is at
+    /// column 1 of the prompt row — on the chevron — and it used to stay
+    /// there until the next keystroke: the cursor "returned to the
+    /// starting chevron" while the model worked.
+    fn parkCursor(self: *Ui, w: *std.Io.Writer) !void {
+        var cbuf: [16]u8 = undefined;
+        try w.writeAll(term.ansi.column(self.cursor_col, &cbuf));
     }
 
     // ---- events from the agent thread
