@@ -927,3 +927,43 @@ the UI thread and the turn's worker; wrap it in
 The `!` echo/output colours were not pinned in the pty tests
 (NO_COLOR); a colour-terminal trace could confirm them. (f) Cycle 29
 (a)–(c) still stand.
+
+## 2026-12-15 (cycle 31) — no-op: the "black typing / invisible chevron" report did not reproduce
+
+**What**: Operator report: typing renders black on the background
+and the `❯` at the start of user messages cannot be seen. No source
+change: the report did not reproduce. A pty trace of the current
+binary shows the prompt row as `ESC[1m ESC[96m ❯ ␠ ESC[0m` + input,
+and the echoed prompt as `ESC[1;96m ❯ … ESC[0m` — bold bright cyan,
+no background set anywhere in the repo (the only SGRs outside
+`term.ansi` are cursor motion, erase and the italic/code/quote
+palette). The installed binary matched `zig-out` and HEAD. Ghostty's
+resolved defaults (`+show-config --default`): bright cyan `#70c0b1`
+on `#282c34`, visible; the user's config sets only window padding,
+and nothing in the repo, `install.sh` or the shell rc emits an OSC
+4/10/11 palette change. The operator ran the five-line SGR probe and
+reported all lines fine.
+
+**Learned**: (1) "Text is the background colour" is a terminal-side
+symptom the program cannot observe: confirm what the bytes *are*
+(a pty trace, cheap and decisive) before touching the palette. (2)
+`strings` cannot recover Ghostty's palette (stored as packed ints);
+`ghostty +show-config --default` prints the resolved values. (3) On
+macOS the Ghostty config lives in `~/Library/Application
+Support/com.mitchellh.ghostty/config`, not `~/.config/ghostty` — an
+empty `~/.config` does not mean "no config". (4) The live prompt row
+closes the colour after `❯ ` and writes the typed text outside it,
+while the echoed block colours chevron and text alike. Intentional
+(input stays default), but worth knowing when reading a report that
+names both.
+
+**Tests**: none added. `zig build test` exit 0, `test-direct` exit 0
+(80 tests).
+
+**Next-cycle candidates**: (a) If the report returns, ask for the
+SGR probe result first: A-only black points at bold (`bold-color`);
+all black points at a palette remapped by a leftover OSC 4 (fix:
+`ESC]104 ESC\`). A `ZIGHARNESS_USER_COLOR`-style override or dropping
+bold from `user_color` are the two smallest fixes, each one line plus
+the two tests pinning `\x1b[1;96m`. (b) Cycle 30 (a)–(f), cycle 29
+(a)–(c) still stand.
