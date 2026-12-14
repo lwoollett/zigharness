@@ -801,3 +801,57 @@ flash entirely, at the cost of tracking what is on screen. (b)
 `clearLive` and `line` rewrite by erasing the live rows; a resize
 (SIGWINCH) mid-turn leaves `live` stale. (c) Cycle 27 (a)–(d) still
 stand.
+
+
+## 2026-12-15 (cycle 29) — a slash-command menu and a context info bar
+
+**What**: Operator request: make the slash commands discoverable and
+show the context window in use, both without disturbing the
+cycle-27/28 invariants (text in the scrollback, prompt row under it,
+cursor at the input column, one short write per keystroke). The live
+block is now status (busy only), prompt, bar, menu rows. `/` opens the
+menu (also ↑ on an empty line); the text after `/` filters by prefix;
+↑/↓ move the highlight (↓ off the end closes, leaving the `/`); tab
+completes the name; enter completes the argument-taking commands and
+runs the others; esc closes and keeps the text. The bar is the `/cost`
+estimate, right-aligned and dim: a ten-cell gauge, `used/window`, the
+percentage, yellow past 75% and red past 90%. `Picker` is pure state
+and unit-tested; `term.cutColumns` cuts hints on a code point.
+
+**Learned**: (1) The gate was green and the binary was still wrong:
+enter on `/li` ran an unknown command, because the "runs the rest"
+branch returned before completing the name. Found only by tracing
+the real keys through a pty after the tests passed. A test asserts the
+behaviour the author thought of; a trace of the actual keys shows the
+behaviour. Do both. (2) A pty test that fails before `finish` leaked
+its TUI child — two orphans from two failed runs, found by `ps` on
+`.zig-cache/tmp` homes. Every `PtyTui.spawn` now carries `defer
+abort`. A test helper that owns a child needs an ownership transfer
+(`done`) so the deferred cleanup and the normal teardown do not both
+run. (3) Dead plumbing written for a theory: `bar_stale`/`refreshBar`
+existed for "a usage event lands with no block redraw", but the bar's
+estimate comes from the transcript, which only changes with a block
+redraw anyway. Removed rather than wired. (4) Small traps: the pty
+turns `\n` into `\r\n`, so expect without the newline; the TUI creates
+session 1 at startup, so `/new` makes #2 — do not pin serials in a
+test. (5) The larger idle redraw deadlocked the 64 KB-line pty test:
+test blocked writing the line, child blocked writing its redraw.
+A non-blocking master plus drain-while-waiting fixes it; see the
+test's comment.
+
+**Tests**: unit tests for `Picker` (filter, case, wrap, dismiss,
+aliases), `isCommand`, `contextBar` (fill, 50%, colours, NO_COLOR),
+`shortCount`, `cutColumns` (ASCII, multi-byte, narrow), and the tab
+key. One pty test drives the real keys end to end: ↑ opens, every
+command listed, ↓ in place (no block erase), esc closes, ↑ reopens,
+`/co` filters, tab completes, enter runs `/cost`, `/li` + enter runs
+`/list`, the bar moves off zero after a turn. `zig build test` exit 0,
+`test-direct` exit 0, `All 76 tests passed.`; no orphaned TUI after
+the suite or after a deliberate failure.
+
+**Next-cycle candidates**: (a) The menu while busy rewrites the whole
+block on each character (a filter change changes the rows); a
+rows-only rewrite would keep the keystroke cost down there too.
+(b) The bar's estimate is the `/cost` one — an estimate; a measured
+usage from the last call could be shown beside it. (c) Cycle 28 (a)–(c)
+still stand.
