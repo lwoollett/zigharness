@@ -91,9 +91,23 @@ prints; a line still arriving when the turn is interrupted is printed
 as-is and an open code block is closed. Piped output is the model's
 text verbatim.
 
+Three things on screen are colour-coded so they never blur together:
+your prompt is **bright cyan** (a heading stays magenta, so the two
+cannot be confused), a tool call is a **yellow** label above a code
+block, and the model's reply is unstyled text. A tool call's block
+holds what it actually does rather than its JSON — the command for
+`bash` (every line of a heredoc), the path and line window for `read`,
+a `--- old / +++ new` diff for `edit`, the path and content for
+`write`, `key: value` lines for anything else — and is exactly as
+tall as that content, one line or fifty. `NO_COLOR` gives the same
+shape as plain text.
+
 ```
 ❯ Read note.txt and tell me the secret word
-[tool read] {"path":"note.txt"}
+[tool read]
+│
+│ note.txt
+│
 The secret word is pinecone.
 
 ❯ ⠋ thinking… (12s)

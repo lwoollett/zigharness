@@ -833,6 +833,38 @@ test "steering: an empty note is ignored; the queue is safe to push after a drai
     try testing.expectEqual(@as(usize, 0), sink.count(.steered));
 }
 
+test "toolDisplay: the human-readable content, not the JSON envelope; newlines intact" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // bash: the command as written, a heredoc keeps all its lines.
+    const sh = agent.toolDisplay(a, "bash", "{\"command\":\"cat <<'EOF'\\nhello\\nEOF\",\"timeout\":30}");
+    try testing.expectEqualStrings("cat <<'EOF'\nhello\nEOF\n# timeout 30s", sh);
+
+    // read: path, plus the window when paged.
+    try testing.expectEqualStrings("src/main.zig", agent.toolDisplay(a, "read", "{\"path\":\"src/main.zig\"}"));
+    try testing.expectEqualStrings("src/main.zig   offset 10 · limit 5", agent.toolDisplay(a, "read", "{\"path\":\"src/main.zig\",\"offset\":10,\"limit\":5}"));
+
+    // edit: path then a diff-shaped old/new, multi-line texts intact.
+    const ed = agent.toolDisplay(a, "edit", "{\"path\":\"a.zig\",\"oldText\":\"x\\n\",\"newText\":\"y\\n  z\"}");
+    try testing.expectEqualStrings("a.zig\n--- old\nx\n+++ new\ny\n  z", ed);
+    // Only ONE trailing newline is dropped: a genuinely blank last line stays.
+    const blank = agent.toolDisplay(a, "edit", "{\"path\":\"a.zig\",\"oldText\":\"x\\n\\n\",\"newText\":\"y\"}");
+    try testing.expectEqualStrings("a.zig\n--- old\nx\n\n+++ new\ny", blank);
+
+    // write: path then the content.
+    const wr = agent.toolDisplay(a, "write", "{\"path\":\"n.txt\",\"content\":\"a\\nb\\n\"}");
+    try testing.expectEqualStrings("n.txt\na\nb\n", wr);
+
+    // Unknown / MCP tool: key: value lines, numbers bare, objects as JSON.
+    const other = agent.toolDisplay(a, "srv__find", "{\"q\":\"x\",\"n\":3,\"opts\":{\"deep\":true}}");
+    try testing.expectEqualStrings("q: x\nn: 3\nopts: {\"deep\":true}", other);
+
+    // Unparseable arguments: the raw bytes, never a crash.
+    try testing.expectEqualStrings("{nope", agent.toolDisplay(a, "bash", "{nope"));
+}
+
 test "turn limit: the default is 60, and a MaxTurns failure names the number and the way on" {
     var arena = testArena();
     defer arena.deinit();

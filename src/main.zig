@@ -164,7 +164,7 @@ pub fn main(init: std.process.Init) !u8 {
     // The session's model wins on resume unless the env overrides it.
     var active: std.ArrayList([]const u8) = .empty;
     var budget = agent.ContextBudget{ .context_tokens = cfg.context_tokens, .trim_mode = if (cfg.compact) .threshold else .last_resort };
-    var sink = CliSink{ .io = io, .session = session_serial, .show_reasoning = envSet(&env, "ZIGHARNESS_REASONING") };
+    var sink = CliSink{ .io = io, .alloc = arena_alloc, .session = session_serial, .show_reasoning = envSet(&env, "ZIGHARNESS_REASONING") };
     // The reply is rendered as markdown when stdout is a terminal, and
     // passes through as the model wrote it when it is piped.
     var md = markdown.Stream.init(init.gpa, .{});
@@ -225,6 +225,8 @@ pub fn main(init: std.process.Init) !u8 {
 /// Plain stdout rendering for the one-shot commands.
 const CliSink = struct {
     io: std.Io,
+    /// Arena for scratch output (tool blocks); lives for the process.
+    alloc: std.mem.Allocator,
     session: u64,
     show_reasoning: bool = false,
     /// Markdown renderer for the reply in flight. Piped output gets no
@@ -265,9 +267,18 @@ const CliSink = struct {
             },
             .text => |t| try writeOut(self.io, t),
             .text_end => try writeOut(self.io, "\n"),
-            .tool_start => |e| try writeOut(self.io, fmtLine(&buf, "[tool {s}] {s}\n", .{ e.name, e.summary })),
+            .tool_start => |e| {
+                try writeOut(self.io, fmtLine(&buf, "[tool {s}]\n", .{e.name}));
+                // A code block like the TUI's; with no renderer (piped
+                // output) the default style draws the bars as plain text.
+                const style: markdown.Style = if (self.md) |m| m.style else .{};
+                const block = try markdown.codeBlock(self.alloc, style, e.display);
+                if (block.len > 0) try writeOut(self.io, block);
+            },
             .tool_end => |e| {
-                if (e.failed) try writeOut(self.io, fmtLine(&buf, "[tool {s}] failed: {s}", .{ e.name, e.summary }));
+                // The summary is a first line without its newline: add one,
+                // or the next tool's label is glued onto the failure.
+                if (e.failed) try writeOut(self.io, fmtLine(&buf, "[tool {s}] failed: {s}\n", .{ e.name, e.summary }));
             },
             .status => |s| std.debug.print("llm: {s}\n", .{s}),
             .persisted => {},

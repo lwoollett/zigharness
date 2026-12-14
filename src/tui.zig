@@ -19,6 +19,14 @@ const markdown = @import("markdown.zig");
 const Key = term.Key;
 const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
+/// The user's colour: bright cyan, deliberately NOT the magenta of a
+/// heading, so a prompt never reads as a title. Used by the echoed
+/// prompt, the live input chevron and the /btw echo alike.
+const user_color = term.ansi.bold ++ "\x1b[96m";
+
+/// The tool-call label colour, apart from both user and heading.
+const tool_color = term.ansi.bold ++ "\x1b[33m";
+
 pub const Options = struct {
     /// Arena the agent thread allocates from (transcript, tool results).
     session_alloc: std.mem.Allocator,
@@ -194,7 +202,7 @@ const Ui = struct {
 
     /// The `❯` row with the input and cursor; no trailing newline.
     fn writePrompt(self: *Ui, w: *std.Io.Writer) !void {
-        try w.print("{s}{s}❯ {s}", .{ term.ansi.clear_line, self.paint(term.ansi.bold ++ term.ansi.magenta), self.paint(term.ansi.reset) });
+        try w.print("{s}{s}❯ {s}", .{ term.ansi.clear_line, self.paint(user_color), self.paint(term.ansi.reset) });
         const width = term.terminalWidth() orelse 80;
         const avail = if (width > 3) width - 3 else 1;
         const buf = self.input.buf.items;
@@ -255,7 +263,14 @@ const Ui = struct {
             .tool_start => |e| {
                 if (self.streaming) try term.writeOut(self.io, "\n");
                 self.streaming = false;
-                try self.line("{s}[tool {s}] {s}{s}\n", .{ self.paint(term.ansi.dim), e.name, e.summary, self.paint(term.ansi.reset) });
+                // The call as a code block: the label on its own line, then
+                // exactly as many lines as the content needs — a one-line
+                // command is one line, a heredoc is all of it.
+                try self.clearLive();
+                try self.line("{s}[tool {s}]{s}\n", .{ self.paint(tool_color), e.name, self.paint(term.ansi.reset) });
+                const block = try markdown.codeBlock(self.ui_alloc, self.md.style, e.display);
+                defer self.ui_alloc.free(block);
+                if (block.len > 0) try term.writeOut(self.io, block);
             },
             .tool_end => |e| {
                 if (e.failed) try self.line("{s}  ↳ failed: {s}{s}\n", .{ self.paint(term.ansi.red), e.summary, self.paint(term.ansi.reset) });
@@ -428,7 +443,13 @@ const Ui = struct {
 
     fn submit(self: *Ui, text: []const u8) !void {
         if (text[0] == '/') return self.slash(text);
-        try self.line("{s}❯ {s}{s}\n", .{ self.paint(term.ansi.bold ++ term.ansi.magenta), text, self.paint(term.ansi.reset) });
+        // A block of its own, in its own colour: bold cyan, chevron,
+        // continuation lines aligned beneath the text. A heading is
+        // magenta with a `▌` — the two can no longer be confused.
+        try self.clearLive();
+        const block = try markdown.userBlock(self.ui_alloc, self.md.style, text);
+        defer self.ui_alloc.free(block);
+        try term.writeOut(self.io, block);
         const prompt = try self.session_alloc.dupe(u8, text);
         self.shared.interrupt.store(false, .release);
         self.worker_state = .{ .turn = .{
@@ -494,7 +515,7 @@ const Ui = struct {
             const owned = try self.session_alloc.dupe(u8, note);
             try self.steer.push(self.session_alloc, owned);
             try self.clearLive();
-            try self.line("{s}❯ {s}{s}  {s}(queued for this turn){s}\n", .{ self.paint(term.ansi.bold ++ term.ansi.magenta), note, self.paint(term.ansi.reset), self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            try self.line("{s}❯ {s}{s}  {s}(queued for this turn){s}\n", .{ self.paint(user_color), note, self.paint(term.ansi.reset), self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             if (self.tty_out) try self.drawStatus();
         } else if (eql(u8, cmd, "quit") or eql(u8, cmd, "exit") or eql(u8, cmd, "q")) {
             self.quit = true;
@@ -693,6 +714,9 @@ pub fn run(o: Options) !u8 {
     };
     ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;
     // Markdown palette: only when the rest of the UI is coloured.
+    // Headings keep magenta; the user's prompt takes bright cyan so it
+    // never reads as a title, and tools take yellow to sit apart from
+    // both.
     if (ui.colors) ui.md.style = .{
         .heading = term.ansi.bold ++ term.ansi.magenta,
         .bold = term.ansi.bold,
@@ -701,6 +725,8 @@ pub fn run(o: Options) !u8 {
         .quote = "\x1b[2;37m",
         .dim = term.ansi.dim,
         .reset = term.ansi.reset,
+        .user = user_color,
+        .tool = tool_color,
     };
     defer ui.input.deinit(o.ui_alloc);
     defer ui.decoder.deinit(o.ui_alloc);
