@@ -80,9 +80,11 @@ With no command at all, `zigharness` opens the TUI on a new session. `resume` wi
 Text prints into the normal terminal — scrollback, selection, copy and
 search all work — and only the live lines are redrawn: the `❯` prompt
 when idle; while the model works, a spinner with elapsed time and the
-`❯` prompt beneath it. The prompt stays there so you can keep typing:
-slash commands run at once, anything else is held as type-ahead for the
-next prompt.
+`❯` prompt beneath it. The prompt stays there, under the text as it
+streams, so you can keep typing: slash commands run at once, anything
+else is held as type-ahead for the next prompt. Only the row that
+changes is rewritten: the spinner tick touches the status row alone,
+a keystroke the prompt row alone.
 
 Assistant replies are rendered as markdown when stdout is a terminal:
 headings, fenced and indented code (a dim `│` bar, body verbatim),
@@ -123,7 +125,7 @@ The secret word is pinecone.
 | `ctrl+a` `ctrl+e` | start / end of line |
 | `ctrl+u` `ctrl+k` `ctrl+w` | clear line / kill to end / kill word |
 | `esc` / `ctrl+c` / `/stop` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk |
-| `/btw <note>` | steer the running turn: the note reaches the model on its next call — the current round-trip is persisted first, the note follows it as a user message, and the turn continues. Tool calls the model had queued before the note are skipped and marked as such |
+| `/btw <note>` | steer the running turn: the note reaches the model on its next call — the current round-trip is persisted first, the note follows it as a user message, and the turn continues. Tool calls the model had queued before the note are skipped and marked as such. When nothing is running the note is simply sent as the next prompt |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
 
 `/new` `/resume N` `/list` `/model [name]` `/cost` `/conventions` `/skills`
@@ -280,8 +282,12 @@ src/store.zig     persistence; transcript rebuild
 src/harness_test.zig
 ```
 
-`zig build test` runs the suite. Each test pins something that broke
-live: the `tool_calls` replay must be an array (not the whole message
+`zig build test` runs the suite (it builds `zig-out/bin/zigharness` and
+the MCP echo server first; the pty and MCP tests fail, never skip, when
+those are missing). `zig build test-direct` runs the same test binary as
+a plain child, so its own `All N tests passed.` line and exit code are
+the gate, with no build-runner summary in between. Each test pins
+something that broke live: the `tool_calls` replay must be an array (not the whole message
 object), `tx.get` strings must be copied out of the transaction arena,
 API error bodies must classify as `HttpStatus` not `BadJson`, fragmented
 tool-call deltas must reassemble by index.

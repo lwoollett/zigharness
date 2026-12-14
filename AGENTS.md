@@ -10,6 +10,7 @@ smallest safe change.
 ```sh
 zig build          # build zig-out/bin/zigharness
 zig build test     # required gate; do not commit unless it exits 0
+zig build test-direct  # same binary, run directly: honest exit code
 zig build run -- tui
 ```
 

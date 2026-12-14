@@ -1219,12 +1219,14 @@ test "bash: exit code, stdout and stderr; interrupt kills the whole process grou
 /// (e.g. a bare `zig build test` replay without the env wiring).
 ///
 /// 0.17 has no getEnvVarOwned; std.c.getenv is the portable face (and
-/// the value is an arena copy the caller never frees).
-fn echoServerPath(alloc: std.mem.Allocator) ?[]const u8 {
-    const raw = std.c.getenv("ZIGHARNESS_MCP_ECHO") orelse return null;
+/// the value is an arena copy the caller never frees). An absent path is
+/// a TEST FAILURE, not a skip: these tests used to `orelse return` when
+/// build.zig did not wire the variable through, and passed vacuously.
+fn echoServerPath(alloc: std.mem.Allocator) ![]const u8 {
+    const raw = std.c.getenv("ZIGHARNESS_MCP_ECHO") orelse return error.NoEchoServerPath;
     const dir = std.mem.span(raw);
-    if (dir.len == 0) return null;
-    return std.fmt.allocPrint(alloc, "{s}/mcp-echo-server", .{dir}) catch null;
+    if (dir.len == 0) return error.NoEchoServerPath;
+    return std.fmt.allocPrint(alloc, "{s}/mcp-echo-server", .{dir});
 }
 
 test "skills: discover across roots, first root wins, find by name" {
@@ -1267,7 +1269,7 @@ test "mcp: discover, list, call round trip over stdio" {
     const a = arena.allocator();
     const io = testing.io;
 
-    const server_path = echoServerPath(a) orelse return; // build.zig wiring absent
+    const server_path = try echoServerPath(a);
     const cfg = mcp.ServerConfig{ .name = "echo", .argv = &.{server_path} };
     var conn = try mcp.connect(a, io, cfg);
     defer conn.deinit();
@@ -1313,7 +1315,7 @@ test "mcp: unknown method is a protocol error; spawn failure is SpawnFailed" {
     const a = arena.allocator();
     const io = testing.io;
 
-    const server_path = echoServerPath(a) orelse return;
+    const server_path = try echoServerPath(a);
     const cfg = mcp.ServerConfig{ .name = "echo", .argv = &.{server_path} };
     var conn = try mcp.connect(a, io, cfg);
     defer conn.deinit();
@@ -1358,7 +1360,7 @@ test "McpServers.defs returns only the servers' tools, never the built-ins" {
     var none = agent.McpServers{};
     try testing.expectEqual(@as(usize, 0), (try none.defs(a)).len);
 
-    const server_path = echoServerPath(a) orelse return;
+    const server_path = try echoServerPath(a);
     const cfgs = try env_mod.parseMcpServers(a, try std.fmt.allocPrint(a, "echo={s}", .{server_path}));
     var notes: std.ArrayList([]const u8) = .empty;
     const conns = try mcp.connectAll(a, testing.io, cfgs, &notes);
@@ -1379,7 +1381,7 @@ test "mcp connectAll: a live server is connected, a dead one is skipped with a n
     const a = arena.allocator();
     const io = testing.io;
 
-    const server_path = echoServerPath(a) orelse return;
+    const server_path = try echoServerPath(a);
     const spec = try std.fmt.allocPrint(a, "echo={s} ;dead=/nonexistent/binary/zzz", .{server_path});
     const cfgs = try env_mod.parseMcpServers(a, spec);
     var notes: std.ArrayList([]const u8) = .empty;
@@ -1415,11 +1417,12 @@ test "mcp connectAll: a live server is connected, a dead one is skipped with a n
 const tui = @import("tui.zig");
 
 /// The built harness, next to the MCP echo server (see build.zig).
-fn harnessBin(alloc: std.mem.Allocator) ?[]const u8 {
-    const raw = std.c.getenv("ZIGHARNESS_MCP_ECHO") orelse return null;
+/// Missing is a failure, never a skip (see echoServerPath).
+fn harnessBin(alloc: std.mem.Allocator) ![]const u8 {
+    const raw = std.c.getenv("ZIGHARNESS_MCP_ECHO") orelse return error.NoHarnessBin;
     const dir = std.mem.span(raw);
-    if (dir.len == 0) return null;
-    return std.fmt.allocPrint(alloc, "{s}/zigharness", .{dir}) catch null;
+    if (dir.len == 0) return error.NoHarnessBin;
+    return std.fmt.allocPrint(alloc, "{s}/zigharness", .{dir});
 }
 
 extern "c" fn openpty(amaster: *c_int, aslave: *c_int, name: ?[*]u8, termp: ?*const anyopaque, winp: ?*const anyopaque) c_int;
@@ -1459,7 +1462,7 @@ test "tui: a pty full of unread output blocks the writer, it does not fail" {
     const a = arena.allocator();
     const io = testing.io;
 
-    const bin = harnessBin(a) orelse return;
+    const bin = try harnessBin(a);
     var home = std.testing.tmpDir(.{});
     defer home.cleanup();
     const home_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{home.sub_path});
@@ -1547,6 +1550,182 @@ test "tui: a pty full of unread output blocks the writer, it does not fail" {
     try testing.expect(std.mem.indexOf(u8, out.items, "WriteFailed") == null);
 }
 
+/// The TUI on a pty against a mock model. The banner is drained before
+/// the first key (pre-raw-mode input is eaten by the canonical line
+/// discipline, so feeding earlier loses it).
+const PtyTui = struct {
+    child: std.process.Child,
+    master: std.posix.fd_t,
+    out: std.ArrayList(u8) = .empty,
+    home: std.testing.TmpDir,
+
+    fn spawn(a: std.mem.Allocator, io: std.Io, base_url: []const u8) !PtyTui {
+        const bin = try harnessBin(a);
+        var home = std.testing.tmpDir(.{});
+        errdefer home.cleanup();
+        const home_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{home.sub_path});
+
+        var master: c_int = undefined;
+        var slave: c_int = undefined;
+        try testing.expectEqual(@as(c_int, 0), openpty(&master, &slave, null, null, null));
+        errdefer _ = std.c.close(master);
+        const tty = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
+
+        var env = procMap(a);
+        try env.put("HOME", home_path);
+        try env.put("PATH", "/usr/bin:/bin");
+        try env.put("NO_COLOR", "1");
+        try env.put("ZIGHARNESS_BASE_URL", base_url);
+        try env.put("ZIGHARNESS_API_KEY", "k");
+        try env.put("ZIGHARNESS_MODEL", "m");
+
+        const child = try std.process.spawn(io, .{
+            .argv = &.{ bin, "tui" },
+            .cwd = .{ .path = home_path },
+            .environ_map = &env,
+            .stdin = .{ .file = tty },
+            .stdout = .{ .file = tty },
+            .stderr = .{ .file = tty },
+        });
+        // The child owns its dups; ours would hold the master's EOF back.
+        _ = std.c.close(slave);
+        var self = PtyTui{ .child = child, .master = master, .home = home };
+        var rounds: usize = 0;
+        while (std.mem.indexOf(u8, self.out.items, "/help") == null) : (rounds += 1) {
+            if (rounds > 100) return error.TestNoBanner;
+            _ = self.drain(a, 50);
+        }
+        return self;
+    }
+
+    fn drain(self: *PtyTui, a: std.mem.Allocator, timeout_ms: i32) PtyRead {
+        return drainPty(a, self.master, &self.out, timeout_ms);
+    }
+
+    /// Read until `needle` shows up in everything read so far.
+    fn expect(self: *PtyTui, a: std.mem.Allocator, needle: []const u8, rounds_max: usize) !void {
+        var rounds: usize = 0;
+        while (std.mem.indexOf(u8, self.out.items, needle) == null) : (rounds += 1) {
+            if (rounds > rounds_max) {
+                const tail = self.out.items[self.out.items.len - @min(self.out.items.len, 600)..];
+                std.debug.print("tui-pty: never saw {s}; tail:\n{s}\n", .{ needle, tail });
+                return error.TestNeverSaw;
+            }
+            if (self.drain(a, 50).eof) return error.TestChildGone;
+        }
+    }
+
+    /// Read a while longer without looking for anything.
+    fn settle(self: *PtyTui, a: std.mem.Allocator, rounds: usize) void {
+        for (0..rounds) |_| _ = self.drain(a, 20);
+    }
+
+    /// Wait for the UI to go idle, by quiescence: an idle UI writes
+    /// nothing (no spinner ticks), while a running turn writes a tick
+    /// at least every 80 ms. So `quiet_ms` with no new bytes is idle.
+    /// Matching exact prompt bytes was wrong twice over (NO_COLOR drops
+    /// the colour codes, and the type-ahead is still in the buffer).
+    fn expectQuiet(self: *PtyTui, a: std.mem.Allocator, quiet_ms: u31) !void {
+        var rounds: usize = 0;
+        while (true) : (rounds += 1) {
+            if (rounds > 400) return error.TestNeverIdle;
+            const before = self.out.items.len;
+            if (self.drain(a, 10).eof) return error.TestChildGone;
+            // Ten short drains without a byte add up to quiet_ms of silence.
+            var still: usize = 0;
+            while (still < 10) : (still += 1) {
+                if (self.drain(a, quiet_ms / 10).eof) return error.TestChildGone;
+                if (self.out.items.len != before) break;
+            }
+            if (still == 10) return;
+        }
+    }
+
+    fn send(self: *PtyTui, text: []const u8) !void {
+        if (!writeAllFd(self.master, text)) return error.PtyWriteFailed;
+    }
+
+    /// Quit and reap; the exit status must be clean.
+    fn finish(self: *PtyTui, a: std.mem.Allocator, io: std.Io) !void {
+        defer _ = std.c.close(self.master);
+        defer self.home.cleanup();
+        try self.send("/quit\r");
+        var rounds: usize = 0;
+        while (rounds < 200) : (rounds += 1) {
+            if (self.drain(a, 50).eof) break;
+        } else return error.TestChildDidNotExit;
+        const status = try self.child.wait(io);
+        switch (status) {
+            .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+            else => return error.TestUnexpectedTerm,
+        }
+    }
+};
+
+test "tui: keys typed while a reply streams are echoed at once; /btw when idle is sent" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var mock = try MockLlm.start(io);
+    mock.reply = .slow_text;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    try tui_pty.send("hello\r");
+
+    // The first line is on screen and the stream is then held open for
+    // MockLlm.pause_ms. A key typed now must be echoed while the model
+    // is still mid-reply. Before the fix the live block stayed cleared
+    // for the whole stream, so the echo could only arrive with the next
+    // redraw, after "line two" (the end of the reply).
+    try tui_pty.expect(a, "line one", 100);
+    // Before any key: the prompt row is back under the text (it used to
+    // stay cleared until the stream paused, which is what made typing
+    // look disabled).
+    const line_one_at = std.mem.indexOf(u8, tui_pty.out.items, "line one").?;
+    try tui_pty.expect(a, "❯ \x1b[3G", 10); // (already present: the idle prompt)
+    while (std.mem.indexOfPos(u8, tui_pty.out.items, line_one_at, "❯ \x1b[3G") == null) {
+        if (tui_pty.drain(a, 50).eof) return error.TestChildGone;
+    }
+    try tui_pty.send("abc");
+    try tui_pty.expect(a, "❯ abc", 20);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "line two") == null);
+
+    // The reply ends and the UI is idle again. A fixed sleep here was a
+    // race: `/btw` could land while the turn was still winding down,
+    // be queued as a steer, and the idle path went untested.
+    try tui_pty.expect(a, "line two", 100);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.send("\x15"); // ctrl-u: clear the type-ahead
+    tui_pty.settle(a, 5);
+    try tui_pty.expectQuiet(a, 400);
+    const before = mock.requests.load(.acquire);
+    const before_at = tui_pty.out.items.len;
+
+    // Idle `/btw`: the note is the next prompt. It used to be refused
+    // with "nothing running", dropping it on the floor.
+    try tui_pty.send("/btw the second question\r");
+    try tui_pty.expect(a, "❯ the second question", 40);
+    try tui_pty.expect(a, "line two", 200); // the second turn's reply
+    try tui_pty.finish(a, io);
+
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "nothing running") == null);
+    // Sent as the next prompt, not queued as a steer for a turn still
+    // running (which would echo "(queued)" and need no new request).
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_at..], "(queued)") == null);
+    try testing.expectEqual(before + 1, mock.requests.load(.acquire));
+    mock.body_mutex.lock();
+    defer mock.body_mutex.unlock();
+    try testing.expect(std.mem.indexOf(u8, mock.last_body.items, "the second question") != null);
+}
+
 /// A one-connection-per-request SSE "model": every POST is answered
 /// with a single bash tool call. Requests are counted, so a second
 /// call — the turn running on after the UI died — is visible.
@@ -1555,10 +1734,29 @@ const MockLlm = struct {
     port: u16,
     requests: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// What each request is answered with (see `Reply`); the default
+    /// is the one-shot tool call below.
+    reply: Reply = .tool_call,
+    /// The last request body, for assertions about what the model was
+    /// sent. Written on the server thread, read on the test thread once
+    /// the reply has landed: guarded, so the hand-off is defined.
+    body_mutex: zom.Mutex = .{},
+    last_body: std.ArrayList(u8) = .empty,
+
+    const Reply = enum { tool_call, slow_text };
 
     const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
         "data: [DONE]\n\n";
+
+    /// A plain-text answer in two lines with a long pause between them,
+    /// chunked and flushed one SSE line at a time: the UI is mid-stream
+    /// (first line on screen, second not yet) for about `pause_ms`.
+    const text_first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"line one\\n\"},\"finish_reason\":null}]}\n\n";
+    const text_second = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"line two\\n\"},\"finish_reason\":\"stop\"}]}\n\n";
+    const text_done = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
+        "data: [DONE]\n\n";
+    const pause_ms: i64 = 1500;
 
     fn start(io: std.Io) !MockLlm {
         var port: u16 = 41000;
@@ -1583,6 +1781,14 @@ const MockLlm = struct {
         }
     }
 
+    /// One `data:` line as an HTTP chunk, flushed on its own.
+    fn chunk(w: *std.Io.Writer, s: []const u8) void {
+        w.print("{x}\r\n", .{s.len}) catch return;
+        w.writeAll(s) catch return;
+        w.writeAll("\r\n") catch return;
+        w.flush() catch return;
+    }
+
     fn handle(self: *MockLlm, io: std.Io, conn: std.Io.net.Stream) void {
         defer conn.close(io);
         _ = self.requests.fetchAdd(1, .release);
@@ -1592,11 +1798,11 @@ const MockLlm = struct {
         var have: usize = 0;
         var body_end: usize = 0;
         while (have < req.len) {
-            var chunk: [8192]u8 = undefined;
-            var one = [1][]u8{&chunk};
+            var chunk_buf: [8192]u8 = undefined;
+            var one = [1][]u8{&chunk_buf};
             const n = conn.read(io, &one) catch return;
             if (n == 0) return;
-            @memcpy(req[have..][0..n], chunk[0..n]);
+            @memcpy(req[have..][0..n], chunk_buf[0..n]);
             have += n;
             if (body_end == 0) {
                 if (std.mem.indexOf(u8, req[0..have], "\r\n\r\n")) |hdr_end| {
@@ -1606,11 +1812,30 @@ const MockLlm = struct {
             }
             if (body_end != 0 and have >= body_end) break;
         }
+        if (std.mem.indexOf(u8, req[0..have], "\r\n\r\n")) |hdr_end| {
+            self.body_mutex.lock();
+            defer self.body_mutex.unlock();
+            self.last_body.clearRetainingCapacity();
+            self.last_body.appendSlice(std.heap.page_allocator, req[hdr_end + 4 .. body_end]) catch {};
+        }
         var wbuf: [8192]u8 = undefined;
         var w = conn.writer(io, &wbuf);
-        w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{sse.len}) catch return;
-        w.interface.writeAll(sse) catch return;
-        w.interface.flush() catch return;
+        switch (self.reply) {
+            .tool_call => {
+                w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{sse.len}) catch return;
+                w.interface.writeAll(sse) catch return;
+                w.interface.flush() catch return;
+            },
+            .slow_text => {
+                w.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n") catch return;
+                chunk(&w.interface, text_first);
+                (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(pause_ms), .clock = .boot } }).sleep(io) catch {};
+                chunk(&w.interface, text_second);
+                chunk(&w.interface, text_done);
+                w.interface.writeAll("0\r\n\r\n") catch return;
+                w.interface.flush() catch return;
+            },
+        }
     }
 
     fn parseContentLength(head: []const u8) ?usize {

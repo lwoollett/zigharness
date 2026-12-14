@@ -47,9 +47,12 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 
-    // The MCP echo server the integration test spawns over stdio. It is
-    // installed next to zigharness and its path reaches the test through
-    // the ZIGHARNESS_MCP_ECHO env var (like zom's kill-writer pattern).
+    // The MCP echo server the integration test spawns over stdio, and
+    // the harness binary the pty tests drive. Both are installed next to
+    // each other and their directory reaches the tests through the
+    // ZIGHARNESS_MCP_ECHO env var. The test step depends on the install
+    // step, so `zig build test` on a clean checkout builds them: the
+    // tests FAIL when the binaries are missing, never silently skip.
     const echo_mod = b.createModule(.{
         .root_source_file = b.path("src/mcp_echo_server.zig"),
         .target = target,
@@ -60,11 +63,21 @@ pub fn build(b: *std.Build) void {
         .root_module = echo_mod,
     });
     b.installArtifact(echo_server);
-    const run_echo = b.addRunArtifact(echo_server);
-    run_echo.step.dependOn(b.getInstallStep());
-    run_echo.setEnvironmentVariable(
-        "ZIGHARNESS_MCP_ECHO",
-        b.fmt("{s}/zig-out/bin", .{b.root.root_dir.path orelse "."}),
-    );
-    test_step.dependOn(&run_echo.step);
+    run_tests.step.dependOn(b.getInstallStep());
+    const bin_dir = b.fmt("{s}/zig-out/bin", .{b.root.root_dir.path orelse "."});
+    run_tests.setEnvironmentVariable("ZIGHARNESS_MCP_ECHO", bin_dir);
+
+    // `zig build test` runs the test binary in the build runner's
+    // listen mode and reports results in its summary. `zig build
+    // test-direct` runs the same binary as a plain child with inherited
+    // stdio: the runner prints its own "All N tests passed." and the
+    // process exit code is the gate, so a crash in the runner itself
+    // cannot be hidden behind a success summary (cycle 26).
+    const direct = b.addRunFile(unit_tests.getEmittedBin());
+    // The pty tests run zig-out/bin/zigharness, not this binary: without
+    // this edge they tested whatever `zig build` last installed.
+    direct.step.dependOn(b.getInstallStep());
+    direct.setEnvironmentVariable("ZIGHARNESS_MCP_ECHO", bin_dir);
+    direct.expectExitCode(0);
+    b.step("test-direct", "Run the test binary directly (own summary, honest exit code)").dependOn(&direct.step);
 }

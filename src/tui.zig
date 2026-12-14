@@ -104,7 +104,11 @@ const Ui = struct {
     /// and /btw can be seen — and the prompt alone when idle.
     live: usize = 0,
     status: []const u8 = "thinking…",
+    /// The status row as last drawn; a tick that changes neither the
+    /// spinner frame nor the elapsed second rewrites nothing.
     frame: usize = 0,
+    drawn_frame: usize = 0,
+    drawn_sec: i64 = -1,
     turn_started_ms: i64 = 0,
     input: term.Input = .{},
     decoder: term.KeyDecoder = .{},
@@ -171,24 +175,69 @@ const Ui = struct {
         try term.writeOut(self.io, aw.written());
     }
 
-    /// The busy block: status row, then the prompt row beneath it (the
+    /// The busy block: a status row with the prompt row beneath it (the
     /// chevron stays so the user can see what they type while the model
-    /// works). Redraws in place: up to the top of the block, rewrite both.
+    /// works). Invariant: with the block on screen the cursor rests on
+    /// the prompt row, its bottom line, so the two rows can be rewritten
+    /// independently — the spinner tick never touches the prompt row,
+    /// and a keystroke never touches the status row. (A whole-block
+    /// repaint on every tick was the flicker that made typing feel
+    /// janky.) A full repaint happens only when the block itself moves:
+    /// a submit, a tool call, text arriving, the turn ending.
     fn drawStatus(self: *Ui) !void {
+        if (!self.tty_out) return;
+        if (self.live > 0) try self.clearLive();
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         const w = &aw.writer;
-        if (self.live == 2) try w.writeAll("\x1b[1A");
+        const sec = @divTrunc(self.now() - self.turn_started_ms, 1000);
         try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
             term.ansi.clear_line,
             self.paint(term.ansi.dim),
             spinner[self.frame % spinner.len],
             self.status,
-            @divTrunc(self.now() - self.turn_started_ms, 1000),
+            sec,
             self.paint(term.ansi.reset),
         });
+        self.drawn_frame = self.frame % spinner.len;
+        self.drawn_sec = sec;
         try self.writePrompt(w);
         self.live = 2;
+        try term.writeOut(self.io, aw.written());
+    }
+
+    /// The spinner tick: rewrite the status row alone, and only when its
+    /// content would change (a new frame, or the seconds counter moved).
+    fn tickStatus(self: *Ui) !void {
+        if (!self.tty_out or self.live != 2) return;
+        const sec = @divTrunc(self.now() - self.turn_started_ms, 1000);
+        const frame = self.frame % spinner.len;
+        if (frame == self.drawn_frame and sec == self.drawn_sec) return;
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        // Up to the status row, rewrite it, back down to the prompt row.
+        try w.writeAll("\x1b[1A");
+        try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
+            term.ansi.clear_line,
+            self.paint(term.ansi.dim),
+            spinner[frame],
+            self.status,
+            sec,
+            self.paint(term.ansi.reset),
+        });
+        self.drawn_frame = frame;
+        self.drawn_sec = sec;
+        try term.writeOut(self.io, aw.written());
+    }
+
+    /// Rewrite the prompt row alone, where the cursor already rests:
+    /// a keystroke while the model works.
+    fn drawPromptInPlace(self: *Ui) !void {
+        if (!self.tty_out or self.live != 2) return;
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        try self.writePrompt(&aw.writer);
         try term.writeOut(self.io, aw.written());
     }
 
@@ -230,7 +279,13 @@ const Ui = struct {
                 // arrives or the message ends.
                 const out = try self.md.feed(t);
                 defer self.ui_alloc.free(out);
-                if (out.len > 0) try term.writeOut(self.io, out);
+                // A delta that ended inside a line renders nothing (it is
+                // held): leave the block as it is rather than clear and
+                // redraw it for no visible change.
+                if (out.len > 0) {
+                    try term.writeOut(self.io, out);
+                    if (self.tty_out) try self.drawStatus();
+                }
             },
             .text_end => {
                 // Every rendered line ends in its own newline; release
@@ -277,7 +332,11 @@ const Ui = struct {
             },
             .status => |s| {
                 self.status = s;
-                if (self.tty_out and !self.streaming) try self.drawStatus();
+                // The status row alone, while the block is on screen; the
+                // text changed, so the tick's "nothing new" check must
+                // not swallow it.
+                self.drawn_sec = -1;
+                if (self.live == 2) try self.tickStatus();
             },
             .persisted => |p| self.turns = p.turns,
             .interrupted => {
@@ -288,7 +347,7 @@ const Ui = struct {
             .steered => {
                 try self.clearLive();
                 self.streaming = false;
-                try self.line("{s}↳ note folded into this turn{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+                try self.line("{s}↳ note delivered{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             },
             .failed => |name| {
                 try self.clearLive();
@@ -441,7 +500,11 @@ const Ui = struct {
 
     // ---- turns and sessions
 
-    fn submit(self: *Ui, text: []const u8) !void {
+    /// Any prompt: a slash command runs now, anything else starts a turn.
+    /// Explicit `anyerror`: `slash` calls back into this for `/btw` when
+    /// nothing is running, and two inferred error sets that reference
+    /// each other are a dependency loop.
+    fn submit(self: *Ui, text: []const u8) anyerror!void {
         if (text[0] == '/') return self.slash(text);
         // A block of its own, in its own colour: bold cyan, chevron,
         // continuation lines aligned beneath the text. A heading is
@@ -509,7 +572,11 @@ const Ui = struct {
         } else if (eql(u8, cmd, "btw")) {
             const note = std.mem.trim(u8, it.rest(), " ");
             if (note.len == 0) return self.complain("usage: /btw <note>  — reaches the model on its next call, without stopping the turn");
-            if (!self.busy) return self.complain("nothing running — just type the message");
+            // Nothing to steer: the note is the next prompt, sent now.
+            // (It used to be refused with "nothing running", which
+            // dropped it on the floor at exactly the moment the user
+            // had finished typing it.)
+            if (!self.busy) return self.submit(note);
             // Echoed like a prompt so the transcript shows where it landed;
             // the string outlives the input buffer (session arena).
             const owned = try self.session_alloc.dupe(u8, note);
@@ -797,19 +864,23 @@ pub fn run(o: Options) !u8 {
         }
 
         if (ui.raw_in and ui.dirty) {
-            // Idle: the prompt row. Busy: the status+prompt block, so
-            // type-ahead is visible (skipped mid-stream; the text would
-            // fight the redraw).
+            // Idle: the prompt row. Busy with the block on screen: the
+            // prompt row alone, in place — the status row above it is
+            // left alone, so a keystroke costs one short write and the
+            // spinner never fights it. Busy with no block on screen (a
+            // tool just ended, say): the whole block, here.
             if (ui.busy) {
-                if (ui.tty_out and !ui.streaming) try ui.drawStatus();
+                if (ui.live == 2) try ui.drawPromptInPlace() else if (ui.tty_out) try ui.drawStatus();
             } else try ui.drawPrompt();
             ui.dirty = false;
         }
-        if (ui.busy and !ui.streaming and ui.live > 0 and ui.tty_out) {
+        // The spinner: a tick that changes nothing (same frame, same
+        // second) writes nothing at all.
+        if (ui.busy and ui.live > 0 and ui.tty_out) {
             const now_ms = ui.now();
             if (now_ms - last_frame_ms >= 80) {
                 ui.frame += 1;
-                try ui.drawStatus();
+                try ui.tickStatus();
                 last_frame_ms = now_ms;
             }
         }
