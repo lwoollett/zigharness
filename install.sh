@@ -28,8 +28,17 @@ fi
 zig build -Doptimize=ReleaseFast
 
 mkdir -p "$BIN_DIR" "$DATA_DIR"
-cp zig-out/bin/zigharness "$BIN_DIR/"
-cp zig-out/bin/mcp-echo-server "$DATA_DIR/" 2>/dev/null || true
+# Install by rename, never by overwriting in place: `cp` over an existing
+# binary truncates and rewrites the same inode, and macOS then kills the
+# result on exec with "Code Signature Invalid" (the kernel's signature
+# cache is keyed to the inode). A temp file + mv gives a fresh inode.
+install_bin() {
+  src="$1"; dst="$2"
+  tmp="$dst.new.$$"
+  cp "$src" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+}
+install_bin zig-out/bin/zigharness "$BIN_DIR/zigharness"
+if [ -f zig-out/bin/mcp-echo-server ]; then install_bin zig-out/bin/mcp-echo-server "$DATA_DIR/mcp-echo-server"; fi
 
 # Example env on first install only (never overwrite a real key).
 if [ ! -f "$DATA_DIR/.env" ]; then
