@@ -733,15 +733,12 @@ pub fn run(o: Options) !u8 {
     defer ui.md.deinit();
 
     var raw = term.RawMode{};
-    var nb = term.NonBlocking{};
     if (ui.raw_in) {
         try raw.enter();
-        nb.enter() catch {};
         try term.writeOut(o.io, term.ansi.paste_on);
     }
     defer if (ui.raw_in) {
         term.writeOut(o.io, term.ansi.clear_line ++ term.ansi.paste_off) catch {};
-        nb.exit();
         raw.exit();
     };
 
@@ -758,6 +755,18 @@ pub fn run(o: Options) !u8 {
     try ui.noticeConventions();
     if (ui.raw_in) try ui.drawPrompt();
 
+    // Never leave the agent running past the UI — on ANY exit, not
+    // just a quit key. A render error (a closed terminal, a failed
+    // write) used to unwind this frame with the worker thread still
+    // live, still writing events into `ui.shared` and round-trips into
+    // the store while they were being torn down: the cycle-26
+    // segfault. Interrupt first (tools poll the flag, the stream loop
+    // checks between chunks), then join before the frame is invalid.
+    defer if (ui.busy) {
+        ui.shared.interrupt.store(true, .release);
+        ui.worker.?.join();
+    };
+
     var events: std.ArrayList(agent.Event) = .empty;
     var keys: std.ArrayList(Key) = .empty;
     defer keys.deinit(o.ui_alloc);
@@ -767,13 +776,19 @@ pub fn run(o: Options) !u8 {
         try ui.pump(&events);
 
         if (ui.raw_in) {
+            // Poll before reading: keys arrive when they arrive, and
+            // the wait doubles as the loop's pacing sleep. `poll` (the
+            // lone-ESC settle) still runs only when no bytes arrived,
+            // or a split escape sequence would settle early.
             var buf: [4096]u8 = undefined;
-            const n = std.posix.read(0, &buf) catch |e| switch (e) {
-                error.WouldBlock => 0,
-                else => return e,
-            };
             keys.clearRetainingCapacity();
-            if (n > 0) try ui.decoder.feed(o.ui_alloc, buf[0..n], &keys) else try ui.decoder.poll(o.ui_alloc, &keys);
+            if (term.waitStdinReadable(15)) {
+                const n = std.posix.read(0, &buf) catch |e| switch (e) {
+                    error.WouldBlock => 0,
+                    else => return e,
+                };
+                if (n > 0) try ui.decoder.feed(o.ui_alloc, buf[0..n], &keys) else try ui.decoder.poll(o.ui_alloc, &keys);
+            } else try ui.decoder.poll(o.ui_alloc, &keys);
             for (keys.items) |k| try ui.onKey(k);
         } else if (!ui.busy) {
             const text = (try lines.next(o.ui_alloc)) orelse break;
@@ -798,15 +813,12 @@ pub fn run(o: Options) !u8 {
                 last_frame_ms = now_ms;
             }
         }
-        if (ui.busy or ui.raw_in) {
+        if (ui.busy and !ui.raw_in) {
+            // Pipe mode has no poll to pace the loop while a turn runs;
+            // raw mode is paced by the stdin poll above.
             (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(15), .clock = .boot } }).sleep(o.io) catch {};
         }
     }
 
-    // Never leave the agent running past the UI.
-    if (ui.busy) {
-        ui.shared.interrupt.store(true, .release);
-        ui.worker.?.join();
-    }
     return 0;
 }

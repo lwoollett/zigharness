@@ -1400,3 +1400,337 @@ test "mcp connectAll: a live server is connected, a dead one is skipped with a n
     try testing.expect(servers.dispatch(a, "read", "{}") == null);
     try testing.expect(servers.dispatch(a, "other__echo", "{}") == null);
 }
+
+// ---- tui.zig: the live cycle-26 crash chain --------------------------------
+//
+// A pty is shared by stdin/stdout/stderr through ONE open file
+// description (the shell dups a single tty fd). NonBlocking.enter() set
+// O_NONBLOCK on that description, so renders raced the terminal: a
+// write that filled the pty buffer failed with EAGAIN -> WriteFailed,
+// and the error return unwound run() while the agent thread was still
+// writing into its frame — a segfault, and the zom store lost the
+// unflushed session. Two pins: the writer now blocks instead of
+// failing, and run() never returns with the agent thread live.
+
+const tui = @import("tui.zig");
+
+/// The built harness, next to the MCP echo server (see build.zig).
+fn harnessBin(alloc: std.mem.Allocator) ?[]const u8 {
+    const raw = std.c.getenv("ZIGHARNESS_MCP_ECHO") orelse return null;
+    const dir = std.mem.span(raw);
+    if (dir.len == 0) return null;
+    return std.fmt.allocPrint(alloc, "{s}/zigharness", .{dir}) catch null;
+}
+
+extern "c" fn openpty(amaster: *c_int, aslave: *c_int, name: ?[*]u8, termp: ?*const anyopaque, winp: ?*const anyopaque) c_int;
+
+const PtyRead = struct { n: usize, eof: bool };
+
+/// Write it all, accepting partial writes; false when the kernel refused.
+fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) bool {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (n < 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+/// Read whatever the pty has within `timeout_ms`, accumulating into
+/// `out`. EOF (the child is gone) is reported, not treated as an error.
+fn drainPty(a: std.mem.Allocator, fd: std.posix.fd_t, out: *std.ArrayList(u8), timeout_ms: i32) PtyRead {
+    var total: usize = 0;
+    while (true) {
+        var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, timeout_ms) catch return .{ .n = total, .eof = false };
+        if (ready == 0) return .{ .n = total, .eof = false };
+        var buf: [16384]u8 = undefined;
+        const n = std.posix.read(fd, &buf) catch return .{ .n = total, .eof = false };
+        if (n == 0) return .{ .n = total, .eof = true };
+        out.appendSlice(a, buf[0..n]) catch return .{ .n = total, .eof = false };
+        total += n;
+    }
+}
+
+test "tui: a pty full of unread output blocks the writer, it does not fail" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    const bin = harnessBin(a) orelse return;
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    const home_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{home.sub_path});
+
+    var master: c_int = undefined;
+    var slave: c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), openpty(&master, &slave, null, null, null));
+    defer _ = std.c.close(master);
+    const tty = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
+
+    var env = procMap(a);
+    try env.put("HOME", home_path);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("NO_COLOR", "1");
+    try env.put("ZIGHARNESS_BASE_URL", "http://127.0.0.1:1"); // the model call fails fast
+    try env.put("ZIGHARNESS_API_KEY", "k");
+    try env.put("ZIGHARNESS_MODEL", "m");
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ bin, "tui" },
+        .cwd = .{ .path = home_path },
+        .environ_map = &env,
+        // One file description behind all three, exactly as a shell
+        // sets a tty up: the leak must not depend on fd numbering.
+        .stdin = .{ .file = tty },
+        .stdout = .{ .file = tty },
+        .stderr = .{ .file = tty },
+    });
+    defer child.kill(io); // idempotent: a no-op once wait() has reaped
+    // The child owns its dups now; keeping ours open would hold the
+    // master's EOF back and the drain loop below would never see exit.
+    _ = std.c.close(slave);
+
+    // Wait for the banner before feeding: it is printed after raw mode
+    // is set, and input that arrives earlier is eaten by the tty's
+    // still-canonical line discipline (echo on, 4096-byte line limit).
+    var out: std.ArrayList(u8) = .empty;
+    var banner_rounds: usize = 0;
+    while (std.mem.indexOf(u8, out.items, "/help") == null) : (banner_rounds += 1) {
+        if (banner_rounds > 100) return error.TestNoBanner;
+        _ = drainPty(a, master, &out, 50);
+    }
+
+    // A prompt far larger than the pty buffer, fed without ever
+    // blocking: write only when the tty is ready, and drain its output
+    // every pass — the child's prompt redraws fill that side, and a
+    // blocked write on both ends is a deadlock.
+    const line = try a.alloc(u8, 64 * 1024);
+    @memset(line, 'x');
+    var sent: usize = 0;
+    while (sent < line.len) {
+        var wfd = [1]std.posix.pollfd{.{ .fd = master, .events = std.posix.POLL.OUT, .revents = 0 }};
+        const writable = std.posix.poll(&wfd, 50) catch 0;
+        if (writable > 0) {
+            const n = std.c.write(master, line[sent..].ptr, @min(8192, line.len - sent));
+            if (n > 0) sent += @intCast(n);
+        }
+        _ = drainPty(a, master, &out, 0);
+    }
+    if (!writeAllFd(master, "\r")) return error.PtyWriteFailed;
+
+    // The submit echo is now writing into a pty nobody drains: it must
+    // wait for the reader, then complete as we drain. Ask it to quit
+    // once the echo has mostly flowed, and read to EOF.
+    var quit_sent = false;
+    var rounds: usize = 0;
+    while (rounds < 200) : (rounds += 1) {
+        const d = drainPty(a, master, &out, 50);
+        if (d.eof) break;
+        if (!quit_sent and out.items.len > line.len / 2) {
+            if (!writeAllFd(master, "/quit\r")) return error.PtyWriteFailed;
+            quit_sent = true;
+        }
+    } else return error.TestChildDidNotExit;
+    if (child.id == null) {
+        std.debug.print("tui-pty: child reaped before wait (rounds={d} out={d})\n", .{ rounds, out.items.len });
+        return error.TestChildAlreadyReaped;
+    }
+    const child_term = try child.wait(io);
+    switch (child_term) {
+        .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+        else => return error.TestUnexpectedTerm,
+    }
+    try testing.expect(out.items.len >= line.len);
+    try testing.expect(std.mem.indexOf(u8, out.items, "WriteFailed") == null);
+}
+
+/// A one-connection-per-request SSE "model": every POST is answered
+/// with a single bash tool call. Requests are counted, so a second
+/// call — the turn running on after the UI died — is visible.
+const MockLlm = struct {
+    server: std.Io.net.Server,
+    port: u16,
+    requests: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
+        "data: [DONE]\n\n";
+
+    fn start(io: std.Io) !MockLlm {
+        var port: u16 = 41000;
+        while (port < 41020) : (port += 1) {
+            const address = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+            if (address.listen(io, .{})) |server| return .{ .server = server, .port = port } else |_| {}
+        }
+        return error.NoPort;
+    }
+
+    /// Wake the (blocked) accept and end the serve loop.
+    fn shutdown(self: *MockLlm, io: std.Io) void {
+        self.stop.store(true, .release);
+        const address = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = self.port } };
+        if (address.connect(io, .{ .mode = .stream })) |conn| conn.close(io) else |_| {}
+    }
+
+    fn serve(self: *MockLlm, io: std.Io) void {
+        while (!self.stop.load(.acquire)) {
+            const conn = self.server.accept(io) catch return;
+            self.handle(io, conn);
+        }
+    }
+
+    fn handle(self: *MockLlm, io: std.Io, conn: std.Io.net.Stream) void {
+        defer conn.close(io);
+        _ = self.requests.fetchAdd(1, .release);
+        // Read the whole request (headers + content-length body) before
+        // replying, so closing can never RST an unread request.
+        var req: [128 * 1024]u8 = undefined;
+        var have: usize = 0;
+        var body_end: usize = 0;
+        while (have < req.len) {
+            var chunk: [8192]u8 = undefined;
+            var one = [1][]u8{&chunk};
+            const n = conn.read(io, &one) catch return;
+            if (n == 0) return;
+            @memcpy(req[have..][0..n], chunk[0..n]);
+            have += n;
+            if (body_end == 0) {
+                if (std.mem.indexOf(u8, req[0..have], "\r\n\r\n")) |hdr_end| {
+                    const len = parseContentLength(req[0..hdr_end]) orelse return;
+                    body_end = hdr_end + 4 + len;
+                }
+            }
+            if (body_end != 0 and have >= body_end) break;
+        }
+        var wbuf: [8192]u8 = undefined;
+        var w = conn.writer(io, &wbuf);
+        w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{sse.len}) catch return;
+        w.interface.writeAll(sse) catch return;
+        w.interface.flush() catch return;
+    }
+
+    fn parseContentLength(head: []const u8) ?usize {
+        var lower_buf: [8192]u8 = undefined;
+        const n = @min(head.len, lower_buf.len);
+        for (head[0..n], 0..) |c, i| lower_buf[i] = std.ascii.toLower(c);
+        const idx = std.mem.indexOf(u8, lower_buf[0..n], "content-length:") orelse return null;
+        var rest = std.mem.trimStart(u8, head[idx + "content-length:".len ..], " ");
+        const end = std.mem.indexOfScalar(u8, rest, '\r') orelse rest.len;
+        return std.fmt.parseInt(usize, rest[0..end], 10) catch null;
+    }
+};
+
+/// Drains the UI's stdout pipe until the echoed prompt appears, then
+/// closes the read end: the next render gets EPIPE while the agent
+/// thread is mid-tool.
+const PipeCloser = struct {
+    fd: std.posix.fd_t,
+
+    fn run(self: *PipeCloser) void {
+        var acc: [16384]u8 = undefined;
+        var have: usize = 0;
+        while (have < acc.len) {
+            var fds = [1]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&fds, 5000) catch break;
+            if (ready == 0) break;
+            var chunk: [4096]u8 = undefined;
+            const n = std.posix.read(self.fd, &chunk) catch break;
+            if (n == 0) break;
+            const room = @min(n, acc.len - have);
+            @memcpy(acc[have..][0..room], chunk[0..room]);
+            have += room;
+            if (std.mem.indexOf(u8, acc[0..have], "❯ hi") != null) break;
+        }
+        _ = std.c.close(self.fd);
+    }
+};
+
+test "tui: a failed render waits for the agent thread before returning" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var st = try store_mod.Store.open(testing.allocator, tdb.path);
+    defer st.close();
+
+    var mock = try MockLlm.start(io);
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    const in_pipe = try std.Io.Threaded.pipe2(.{});
+    const out_pipe = try std.Io.Threaded.pipe2(.{});
+
+    const saved_in = std.c.dup(0);
+    const saved_out = std.c.dup(1);
+    if (saved_in < 0 or saved_out < 0) return error.DupFailed;
+    defer {
+        _ = std.c.dup2(saved_in, 0);
+        _ = std.c.dup2(saved_out, 1);
+        _ = std.c.close(saved_in);
+        _ = std.c.close(saved_out);
+    }
+
+    // Pipe mode: one prompt queued, then EOF as a safe way out.
+    if (!writeAllFd(in_pipe[1], "hi\n")) return error.PipeWriteFailed;
+    _ = std.c.close(in_pipe[1]);
+    _ = std.c.dup2(in_pipe[0], 0);
+    _ = std.c.close(in_pipe[0]);
+    _ = std.c.dup2(out_pipe[1], 1);
+    _ = std.c.close(out_pipe[1]);
+
+    var closer = PipeCloser{ .fd = out_pipe[0] };
+    const closer_thread = try std.Thread.spawn(.{}, PipeCloser.run, .{&closer});
+    defer closer_thread.join();
+
+    var env = procMap(a);
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{home.sub_path}));
+
+    var ui_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ui_arena.deinit();
+
+    const result = tui.run(.{
+        .session_alloc = a,
+        .ui_alloc = ui_arena.allocator(),
+        .io = io,
+        .cfg = .{ .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}), .api_key = "k", .model = "test-model" },
+        .store = &st,
+        .environ = &env,
+    });
+
+    // The terminal went away mid-turn: an error, never a clean exit.
+    if (result) |_| return error.TestExpectedError else |_| {}
+
+    // The interrupted round-trip is on disk: run() came back only after
+    // the agent thread stopped.
+    const list = try st.listSessions(a);
+    try testing.expect(list.len >= 1);
+    const loaded = (try st.loadTranscript(a, list[0].serial)).?;
+    try testing.expect(loaded.messages.len >= 3);
+
+    // And nothing came back for a second round: the UI's death also
+    // ended the turn. A stranded thread would call the model again.
+    (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(700), .clock = .boot } }).sleep(io) catch {};
+    try testing.expectEqual(@as(usize, 1), mock.requests.load(.acquire));
+}
+
+// fresh
+// v1
+// v2
+// v3
+// v4
+// v5
+// v6
+// diag

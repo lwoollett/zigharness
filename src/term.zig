@@ -1,5 +1,5 @@
 //! Terminal primitives for the inline UI: a process-wide streaming stdout
-//! writer, raw mode, non-blocking stdin, a key decoder (UTF-8, CSI/SS3
+//! writer, raw mode, polled stdin, a key decoder (UTF-8, CSI/SS3
 //! sequences, bracketed paste) and a single-line editor. No rendering
 //! policy lives here.
 const std = @import("std");
@@ -382,30 +382,14 @@ pub const RawMode = struct {
     }
 };
 
-/// O_NONBLOCK for fcntl(F_SETFL); std's Darwin `O` set omits it.
-const O_NONBLOCK: c_int = switch (@import("builtin").os.tag) {
-    .macos, .ios => 0x4,
-    .linux => 0x800,
-    .freebsd, .netbsd, .openbsd, .dragonfly => 0x80,
-    else => @compileError("O_NONBLOCK not defined for this OS"),
-};
-
-/// Non-blocking stdin so the UI can poll keys between frames.
-pub const NonBlocking = struct {
-    saved: c_int = 0,
-    active: bool = false,
-
-    pub fn enter(self: *NonBlocking) !void {
-        const flags = std.c.fcntl(0, std.posix.F.GETFL);
-        if (flags < 0) return error.FcntlFailed;
-        self.saved = flags;
-        if (std.c.fcntl(0, std.posix.F.SETFL, flags | O_NONBLOCK) < 0) return error.FcntlFailed;
-        self.active = true;
-    }
-
-    pub fn exit(self: *NonBlocking) void {
-        if (!self.active) return;
-        _ = std.c.fcntl(0, std.posix.F.SETFL, self.saved);
-        self.active = false;
-    }
-};
+/// Wait up to `timeout_ms` for stdin to be readable. The tty is never
+/// made non-blocking: O_NONBLOCK is a flag of the open file description
+/// that a shell's 0/1/2 all share, so setting it on stdin silently made
+/// stdout non-blocking too — and a large render that filled the pty
+/// buffer then failed with EAGAIN (WriteFailed) instead of blocking
+/// until the terminal caught up. That was the live cycle-26 crash.
+pub fn waitStdinReadable(timeout_ms: i32) bool {
+    var fds = [1]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+    _ = std.posix.poll(&fds, timeout_ms) catch return false;
+    return fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) != 0;
+}
