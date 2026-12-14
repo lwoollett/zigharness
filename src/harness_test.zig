@@ -1449,7 +1449,13 @@ fn drainPty(a: std.mem.Allocator, fd: std.posix.fd_t, out: *std.ArrayList(u8), t
         const ready = std.posix.poll(&fds, timeout_ms) catch return .{ .n = total, .eof = false };
         if (ready == 0) return .{ .n = total, .eof = false };
         var buf: [16384]u8 = undefined;
-        const n = std.posix.read(fd, &buf) catch return .{ .n = total, .eof = false };
+        const n = std.posix.read(fd, &buf) catch |e| switch (e) {
+            // Linux reports a closed pty slave as EIO on the master
+            // (macOS returns a clean 0-byte EOF). Both mean the child
+            // is gone — report EOF so quit-wait loops terminate.
+            error.InputOutput => return .{ .n = total, .eof = true },
+            else => return .{ .n = total, .eof = false },
+        };
         if (n == 0) return .{ .n = total, .eof = true };
         out.appendSlice(a, buf[0..n]) catch return .{ .n = total, .eof = false };
         total += n;
@@ -1528,13 +1534,22 @@ test "tui: a pty full of unread output blocks the writer, it does not fail" {
     // wait for the reader, then complete as we drain. Ask it to quit
     // once the echo has mostly flowed, and read to EOF.
     var quit_sent = false;
+    var resend: usize = 0;
     var rounds: usize = 0;
-    while (rounds < 200) : (rounds += 1) {
+    while (rounds < 400) : (rounds += 1) {
         const d = drainPty(a, master, &out, 50);
         if (d.eof) break;
         if (!quit_sent and out.items.len > line.len / 2) {
             if (!writeAllFd(master, "/quit\r")) return error.PtyWriteFailed;
             quit_sent = true;
+            continue;
+        }
+        // The child may be write-blocked and only reach /quit as its
+        // stdout drains; re-send so it cannot be starved (Linux pty
+        // buffers are smaller than macOS — cycles 26-28 hung here).
+        if (quit_sent and rounds % 20 == 19 and resend < 5) {
+            if (!writeAllFd(master, "/quit\r")) return error.PtyWriteFailed;
+            resend += 1;
         }
     } else return error.TestChildDidNotExit;
     if (child.id == null) {
@@ -1650,9 +1665,20 @@ const PtyTui = struct {
         defer _ = std.c.close(self.master);
         defer self.home.cleanup();
         try self.send("/quit\r");
+        // The child may be blocked writing (pending echo, spinner ticks
+        // on a full pty buffer) and only reaches /quit once its stdout
+        // unblocks — which happens as we drain. Re-send /quit while
+        // draining so it cannot be starved behind redraw output (on
+        // Linux a single /quit behind a large backlog never gets read;
+        // macOS differs — cycles 26-28 tests hung there).
         var rounds: usize = 0;
-        while (rounds < 200) : (rounds += 1) {
+        var resend: usize = 0;
+        while (rounds < 400) : (rounds += 1) {
             if (self.drain(a, 50).eof) break;
+            if (rounds % 20 == 19 and resend < 5) {
+                try self.send("/quit\r");
+                resend += 1;
+            }
         } else return error.TestChildDidNotExit;
         const status = try self.child.wait(io);
         switch (status) {
