@@ -213,6 +213,40 @@ test "dispatch: unknown tool is a failed result, not a crash" {
     try testing.expect(r.failed);
 }
 
+test "parse errors name the missing field, so one retry fixes it" {
+    var arena = testArena();
+    defer arena.deinit();
+    const ctx = tools.Context{ .alloc = arena.allocator(), .io = undefined, .cwd = "." };
+
+    // Observed live: an edit whose payload put the text first and dropped
+    // `path`. "a required field is absent" left the model guessing which.
+    const no_path = "{\"newText\":\"b\",\"oldText\":\"a\"}";
+    const r = tools.dispatch(ctx, "edit", no_path);
+    try testing.expect(r.failed);
+    try testing.expect(std.mem.indexOf(u8, r.text, "required field(s) absent: path") != null);
+
+    // Both missing, in schema order; and the byte offset still reported.
+    const neither = tools.dispatch(ctx, "edit", "{}");
+    try testing.expect(neither.failed);
+    try testing.expect(std.mem.indexOf(u8, neither.text, "required field(s) absent: path, oldText, newText") != null);
+    try testing.expect(std.mem.indexOf(u8, neither.text, "at byte") != null);
+
+    // A key named inside a VALUE is not a key: this is still `path` missing.
+    const decoy = "{\"oldText\":\"say \\\"path\\\" here\",\"newText\":\"x\"}";
+    const d = tools.dispatch(ctx, "edit", decoy);
+    try testing.expect(std.mem.indexOf(u8, d.text, "absent: path") != null);
+
+    // Fields with defaults are never reported: `read` needs only `path`.
+    const only_path = tools.dispatch(ctx, "read", "{}");
+    try testing.expect(std.mem.indexOf(u8, only_path.text, "absent: path") != null);
+    try testing.expect(std.mem.indexOf(u8, only_path.text, "offset") == null);
+
+    // Not a MissingField: the other hints are untouched.
+    const syntax = tools.dispatch(ctx, "read", "{\"path\":\n}");
+    try testing.expect(std.mem.indexOf(u8, syntax.text, "required field") == null);
+    try testing.expect(std.mem.indexOf(u8, syntax.text, "SyntaxError") != null);
+}
+
 // ---- store.zig
 
 const TestDb = struct {

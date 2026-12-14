@@ -134,7 +134,7 @@ fn Args(comptime T: type) type {
                 .ignore_unknown_fields = true,
             }) catch |e| {
                 if (e == error.OutOfMemory) return .oom;
-                return .{ .bad = describeParseError(ctx.alloc, @errorName(e), json, diag.getByteOffset()) };
+                return .{ .bad = describeParseError(T, ctx.alloc, @errorName(e), json, diag.getByteOffset()) };
             };
             return .{ .ok = parsed };
         }
@@ -152,24 +152,87 @@ fn Args(comptime T: type) type {
 
 /// A parse failure in words: the error, the byte it stopped at, the text
 /// around it, and the usual suspect for that error at that spot.
-fn describeParseError(alloc: std.mem.Allocator, err: []const u8, json: []const u8, byte_offset: u64) []const u8 {
+/// `MissingField` names the field: std.json only says "a required field
+/// is absent", which leaves the model to guess which one — the missing
+/// key is the whole fix.
+fn describeParseError(comptime T: type, alloc: std.mem.Allocator, err: []const u8, json: []const u8, byte_offset: u64) []const u8 {
     const at: usize = @intCast(@min(byte_offset, json.len));
     const ctx_lo = at -| 24;
     const ctx_hi = @min(at + 16, json.len);
-    const hint: []const u8 = if (std.mem.eql(u8, err, "SyntaxError"))
-        (if (at < json.len and (json[at] == '\n' or json[at] == '\r' or json[at] == '\t'))
-            "a raw control character inside a string — escape newlines as \\n, tabs as \\t, quotes as \\\", backslashes as \\\\"
-        else if (at > 0 and json[at - 1] == '\\')
-            "a stray or incomplete backslash escape in a string"
+    const hint: []const u8 = missingFieldHint(T, alloc, err, json) orelse
+        if (std.mem.eql(u8, err, "SyntaxError"))
+            (if (at < json.len and (json[at] == '\n' or json[at] == '\r' or json[at] == '\t'))
+                "a raw control character inside a string — escape newlines as \\n, tabs as \\t, quotes as \\\", backslashes as \\\\"
+            else if (at > 0 and json[at - 1] == '\\')
+                "a stray or incomplete backslash escape in a string"
+            else
+                "malformed JSON — check quotes, commas and brackets")
+        else if (std.mem.eql(u8, err, "UnexpectedToken"))
+            "a field has the wrong JSON type (string vs number vs object?)"
         else
-            "malformed JSON — check quotes, commas and brackets")
-    else if (std.mem.eql(u8, err, "MissingField"))
-        "a required field is absent"
-    else if (std.mem.eql(u8, err, "UnexpectedToken"))
-        "a field has the wrong JSON type (string vs number vs object?)"
-    else
-        "see the error name";
+            "see the error name";
     return std.fmt.allocPrint(alloc, "{s} at byte {d} of the arguments ({s}); text there: <<{s}>>", .{ err, at, hint, json[ctx_lo..ctx_hi] }) catch "unparseable arguments.";
+}
+
+/// For a MissingField failure, the required fields of `T` that the JSON
+/// object does not carry, in words; null for any other error.
+fn missingFieldHint(comptime T: type, alloc: std.mem.Allocator, err: []const u8, json: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, err, "MissingField")) return null;
+    var missing: std.ArrayList(u8) = .empty;
+    defer missing.deinit(alloc);
+    // The same test std.json applies when it raises MissingField, so the
+    // names agree with the parser by construction.
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, field_type, attrs| {
+        if (attrs.defaultValue(field_type) != null) continue; // optional in the schema
+        if (!hasTopLevelKey(json, name)) {
+            if (missing.items.len > 0) missing.appendSlice(alloc, ", ") catch return null;
+            missing.appendSlice(alloc, name) catch return null;
+        }
+    }
+    if (missing.items.len == 0) return "a required field is absent";
+    return std.fmt.allocPrint(alloc, "required field(s) absent: {s}", .{missing.items}) catch "a required field is absent";
+}
+
+/// Does `json`, a flat JSON object, have a top-level key `key`? Matches
+/// key names only, never text inside string values. Assumes schema-style
+/// keys (plain identifiers, no escapes) — true of every tool here.
+fn hasTopLevelKey(json: []const u8, key: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var i: usize = 0;
+    while (i < json.len) : (i += 1) {
+        const c = json[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (c) {
+            '{' => depth += 1,
+            '}' => if (depth > 0) {
+                depth -= 1;
+            },
+            '"' => {
+                // A quote at depth 1 starts a key; deeper, a value.
+                if (depth == 1) {
+                    const close = std.mem.indexOfScalarPos(u8, json, i + 1, '"') orelse return false;
+                    if (std.mem.eql(u8, json[i + 1 .. close], key)) return true;
+                    i = close;
+                } else {
+                    in_string = true;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 // ---- read.
