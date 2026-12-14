@@ -513,7 +513,7 @@ before.
 **Next-cycle candidates**: (a) Bare `resume` reopens the latest
 session; a `resume` picker (list + choose) would need new UI surface.
 (b) With no args the TUI starts a *new* session every time, so a
- habitual launch accumulates empty sessions; `/new`-on-start vs.
+habitual launch accumulates empty sessions; `/new`-on-start vs.
 resume-last is a product decision worth a note. (c) Cycle 22 (a)–(e)
 and cycle 21 (a)–(c) still stand.
 

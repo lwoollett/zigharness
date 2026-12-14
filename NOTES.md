@@ -39,13 +39,14 @@ Last updated: 2026-12-14, after cycle 21 (tree clean at `66f2f84`).
     >/dev/null`). It prints a path and exits 0 even when macOS will
     refuse to exec the result; the user found out in their terminal.
 
-(b) **Harness `edit` refuses valid payloads** — the agent's own tool,
-    not zigharness's. Refused a multi-line `oldText` five times in cycle
-    20 and a single-line, unique one in cycle 21, always "Invalid
-    arguments for edit." Multi-line is *not* the trigger. Every edit in
-    both cycles went through Python. Needs a repro against the harness
-    itself; until then the zigharness-side fix (byte offset in the
-    parse error) is the pattern to copy.
+(b) **Resolved in cycle 24 — not a harness defect.** The refusals
+    were a missing `path` key in the model's payload. Proven by reading
+    the raw `arguments` from the live store (`show <serial>`), not
+    inferred: 56/56 argument strings parsed; the one failure lacked
+    `path`. "Parallel edit blocks" (cycle 22 Learned 6) was a red
+    herring — 8/8 parallel edits succeeded. The zigharness-side error
+    now names the field (`required field(s) absent: path`), so the
+    model's slip is a one-retry fix. See cycle 24.
 
 (c) **`/btw` during a tool-calling round** has unit coverage at the
     seam but no pty smoke — the stub never emits tool calls. A stub that
@@ -106,6 +107,14 @@ Last updated: 2026-12-14, after cycle 21 (tree clean at `66f2f84`).
 8. **Gate hygiene**: `zig build test` exits 0 even when a test fails if
    the failure line is grepped away — always print the exit code of the
    *test* step (`${PIPESTATUS[0]}`), and `--summary all` for the count.
+
+9. **A live tool refusal: read the stored bytes before blaming the
+   tool.** `show <serial>` prints each call's raw `arguments` string
+   exactly as the harness received it. Re-parse those with a real JSON
+   parser (Python, not `grep` with guessed backslash counts — that
+   mislabelled every call in cycle 24) and count which ones lack a
+   required key. A scratch `zig` probe against a hand-copied payload
+   can fail for the *probe's* reasons and mislead.
 
 ## Smoke kit (reusable)
 
