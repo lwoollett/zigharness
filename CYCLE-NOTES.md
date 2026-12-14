@@ -749,3 +749,55 @@ renderer and gives up native scrollback, selection and search. (c)
 prompt is absent while reasoning streams; same shape as this fix.
 (d) Cycle 21 (c), cycle 22 (a)–(e), cycle 23 (a)–(b), cycle 24 (a)–(b)
 still stand.
+
+## 2026-12-15 (cycle 28) — the cursor returns to the input, not the chevron
+
+**What**: Operator feedback: while typing, "cursor returns to the
+starting chevron", bad UX. Cause, from a pty trace of the old binary:
+the spinner tick (`tickStatus`) rewrote the status row with up-one-row
+/ rewrite / newline, and that trailing newline lands the cursor at
+column 1 of the prompt row — on the chevron — where it then rested
+until the next keystroke. So every 80 ms, during a turn, the cursor
+sat on the `❯` even with text in the buffer. (The trace also shows
+the idle keystroke path: `drawPrompt` erases and rewrites the whole row
+and then addresses the cursor, so the cursor visits the chevron for
+the duration of the write — a redraw artifact, inherent to the
+line-editor approach, and not the persistent park the operator saw.)
+`writePrompt` now records the column it addressed the cursor to
+(`cursor_col`), and after a status-row rewrite the tick calls
+`parkCursor`, which emits the same column again. The row beneath is
+not touched; only the cursor comes back.
+
+**Learned**: (1) The cycle-27 invariant "with the block on screen the
+cursor rests on the prompt row" was true and still wrong: resting on
+the row is not resting at the input position. A cursor invariant has
+to name the column, not just the row. (2) Prove the mechanism before
+the fix: a 60-line Python `pty` trace (escape sequences rendered
+readably) took minutes and showed the tick's output ending in
+`...(0s)\r\n` with nothing after it — the cause on one line. (3) The
+test's `finish` failed first time, not from the fix but from teardown:
+`/quit` sent while the turn was still winding down is type-ahead, and
+the `abc` still in the buffer would have been submitted with it. The
+existing test already solves this (quiescence, ctrl-u, quiescence);
+reuse that shape rather than inventing a sleep. (4) `zig build test`
+can print a bare summary on a cache hit; for evidence, run the test
+binary by hand and show its own `All N tests passed.` and exit code.
+
+**Tests**: new pty test "the cursor returns to the input, not the
+chevron, after a spinner tick" against `MockLlm.slow_text`: type-ahead
+`abc` mid-reply, then every status-row rewrite (`ESC[1A CR ESC[K`)
+must be followed, immediately after its newline, by `ESC[6G` (column
+6 = `❯ ` + three characters), at least three such ticks observed while
+the reply is held open. Red on the mutation (the `parkCursor` call
+dropped from `tickStatus`), with the installed binary's mtime checked
+to be the mutant's; green on the fix, 5/5 direct runs `All 71 tests
+passed.`, `zig build test` exit 0, `test-direct` exit 0.
+
+**Next-cycle candidates**: (a) The idle keystroke redraw still visits
+the chevron for the duration of the write: `drawPrompt` erases and
+rewrites the whole row (`CR ESC[K … ESC[nG`). A diffing editor — emit
+only the changed tail of the row, then the column — would remove the
+flash entirely, at the cost of tracking what is on screen. (b)
+`clearLive` and `line` rewrite by erasing the live rows; a resize
+(SIGWINCH) mid-turn leaves `live` stale. (c) Cycle 27 (a)–(d) still
+stand.
