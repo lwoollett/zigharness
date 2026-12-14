@@ -200,3 +200,44 @@ still stands: a cycle observed end-to-end via the `zigharness improve`
 binary from the outside. (c) Keep future cycles focused on small fixes
 or regressions observed live rather than adding features without an
 explicit candidate.
+
+## 2026-12-14 (cycle 18) — /model <name> switches mid-session
+
+**What**: Landed cycle 17's candidate (a), matching the operator hint:
+verified no `/model` switch existed (the command printed the name and
+nothing else), then made it accept an argument. `/model` alone still
+shows the model; `/model <name>` updates `cfg.model` from the next turn
+on (dupe from `ui_alloc` — the agent thread reads the field, so the name
+cannot live in the freed input buffer), stores it on the session row via
+a new `Store.setSessionModel` (zom `tx.set` on the existing `Session`
+object), and refuses while a turn is busy, same guard wording as `/new`
+and `/resume`. A same-name switch is a no-op; `/help` and the README's
+command list and model-persistence paragraph gained the argument.
+
+**Learned**: (1) zom's `tx.set(ref, .field, value)` re-encodes the whole
+object and treats an identical payload as a no-op that does not advance
+the edition, so the store's same-name short-circuit is redundant with
+the storage layer but keeps the TUI from printing "(unchanged)" after a
+useless write. (2) Enter is only reachable when idle (`onKey`'s busy
+branch never submits), so the busy guard is unreachable by typing, like
+the `/new` one — kept for symmetry with the other session-changing
+commands. (3) `zig fmt --check` fails on `src/mcp.zig` and
+`src/mcp_echo_server.zig` — pre-existing, verified by stashing my diff
+and re-running; my files are formatted and the drift was left untouched.
+
+**Tests**: `zig build test` exit 0 (one new store test: the
+switch persists, a same-name set is a no-op, an unknown serial errors
+`error.NoSession`). The TUI rendering has no unit coverage, consistent
+with the other slash commands. Live smoke in a non-tty session with a
+throwaway HOME: `printf '/model other-model\n/model\n' | zigharness tui`
+printed `model other-model` then `other-model`, and `list` showed the
+session with the switched model.
+
+**Next-cycle candidates**: (a) Cycle-16 candidate (b) still stands: a
+cycle observed end-to-end via the `zigharness improve` binary from the
+outside. (b) `zig fmt` drift in `src/mcp.zig` / `src/mcp_echo_server.zig`
+is pre-existing; format those two files alone in a future cycle if the
+gate ever starts caring. (c) Keep future cycles focused on small fixes
+or regressions observed live rather than adding features without an
+explicit candidate.
+
