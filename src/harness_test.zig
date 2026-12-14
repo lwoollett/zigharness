@@ -478,6 +478,103 @@ test "edit and write are bounded: huge file refuses, huge content refuses, both 
     try testing.expectEqual(tools.max_edit_bytes, (try tmp.dir.statFile(io, "ok.txt", .{})).size);
 }
 
+test "read: an over-limit file returns its head with a marker instead of refusing" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const session_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = session_dir };
+
+    // A file past the read cap, in short lines.
+    var body: std.ArrayList(u8) = .empty;
+    while (body.items.len <= tools.max_read_bytes) {
+        for (0..64) |_| try body.appendSlice(a, "0123456789abcdef\n");
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = body.items });
+
+    // Before the fix this was a bare "File exceeds read limit." with no
+    // content; now the model gets the head, bounded, and an honest way on.
+    const r = tools.read(ctx, "{\"path\":\"big.txt\"}");
+    try testing.expect(!r.failed);
+    try testing.expect(std.mem.startsWith(u8, r.text, "   1  0123456789abcdef\n"));
+    try testing.expect(std.mem.indexOf(u8, r.text, "file exceeds the 65536-byte read limit") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "tail -c +65537 big.txt") != null);
+    try testing.expect(r.text.len < tools.max_output_bytes + 1024);
+
+    // offset re-reads from byte 0, so it cannot reach past the cap: the
+    // error says so instead of pretending the file ends there.
+    const past = tools.read(ctx, "{\"path\":\"big.txt\",\"offset\":100000}");
+    try testing.expect(past.failed);
+    try testing.expect(std.mem.indexOf(u8, past.text, "lines read") != null);
+
+    // A file exactly at the cap is whole, no marker.
+    const exact = try a.alloc(u8, tools.max_read_bytes);
+    @memset(exact, 'q');
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact.txt", .data = exact });
+    const r2 = tools.read(ctx, "{\"path\":\"exact.txt\",\"limit\":1}");
+    try testing.expect(!r2.failed);
+    try testing.expect(std.mem.indexOf(u8, r2.text, "read limit") == null);
+    try testing.expect(std.mem.startsWith(u8, r2.text, "1  qqqq"));
+}
+
+test "read: a long line is cut with a marker, a wide file paginates by its hint, a directory is named" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const session_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = session_dir };
+
+    // Minified-JS shape: one line past the per-line cap (a quarter of the
+    // output budget) but under the read cap, with a line after it.
+    const long = try a.alloc(u8, tools.max_output_bytes / 2);
+    @memset(long, 'L');
+    try tmp.dir.writeFile(io, .{ .sub_path = "min.js", .data = try std.fmt.allocPrint(a, "{s}\nshort\n", .{long}) });
+    const r = tools.read(ctx, "{\"path\":\"min.js\"}");
+    try testing.expect(!r.failed);
+    try testing.expect(std.mem.indexOf(u8, r.text, "…[line truncated]") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "short") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "read limit") == null);
+    var l_count: usize = 0;
+    for (r.text) |c| if (c == 'L') {
+        l_count += 1;
+    };
+    try testing.expectEqual(tools.max_output_bytes / 4, l_count);
+
+    // A wide file of short lines: the output cap cuts between lines and
+    // names the offset to continue from — which must actually work.
+    var wide: std.ArrayList(u8) = .empty;
+    for (0..5000) |_| try wide.appendSlice(a, "0123456789\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wide.txt", .data = wide.items });
+    const w1 = tools.read(ctx, "{\"path\":\"wide.txt\"}");
+    try testing.expect(!w1.failed);
+    const marker = "more lines not shown — use offset ";
+    const hint = std.mem.indexOf(u8, w1.text, marker) orelse return error.TestUnexpectedResult;
+    const digits = w1.text[hint + marker.len ..];
+    const end_digits = std.mem.indexOfScalar(u8, digits, ']') orelse return error.TestUnexpectedResult;
+    const next = try std.fmt.parseInt(usize, digits[0..end_digits], 10);
+    const w2 = tools.read(ctx, try std.fmt.allocPrint(a, "{{\"path\":\"wide.txt\",\"offset\":{d}}}", .{next}));
+    try testing.expect(!w2.failed);
+    // The continuation starts at the promised line, not at line 1 again,
+    // and the remainder fits without a second cut.
+    var first_line = w2.text[0..std.mem.indexOfScalar(u8, w2.text, '\n').?];
+    first_line = std.mem.trimStart(u8, first_line, " ");
+    const got = try std.fmt.parseInt(usize, first_line[0..std.mem.indexOfScalar(u8, first_line, ' ').?], 10);
+    try testing.expectEqual(next, got);
+    try testing.expect(std.mem.indexOf(u8, w2.text, marker) == null);
+
+    // A directory reads as a clear message, not a bare IsDir.
+    try tmp.dir.createDir(io, "pkg", .default_dir);
+    const d = tools.read(ctx, "{\"path\":\"pkg\"}");
+    try testing.expect(d.failed);
+    try testing.expect(std.mem.indexOf(u8, d.text, "is a directory") != null);
+}
+
 // ---- env.zig
 
 fn procMap(a: std.mem.Allocator) std.process.Environ.Map {

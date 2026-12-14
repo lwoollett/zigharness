@@ -99,24 +99,40 @@ pub fn read(ctx: Context, args_json: []const u8) Result {
 
     var dir = workDir(ctx);
     defer dir.close(ctx.io);
-    const data = dir.readFileAlloc(ctx.io, a.path, ctx.alloc, .limited(max_read_bytes)) catch |e| {
-        // .limited is "read up to the limit; more remains -> error":
-        // StreamTooLong is how an over-limit file reports itself.
-        if (e == error.StreamTooLong) return .{ .text = "File exceeds read limit.", .failed = true };
+    // A directory opens fine on macOS and only fails at read time with a
+    // bare error name; name it up front.
+    if (dir.statFile(ctx.io, a.path, .{})) |st| {
+        if (st.kind == .directory) return fail(ctx, "{s} is a directory.", .{a.path});
+    } else |_| {}
+    // Read one byte past the cap so an over-limit file is detected without
+    // discarding what was read: `.limited` returns StreamTooLong with every
+    // preceding byte gone, which left the model nothing to work with.
+    const f = dir.openFile(ctx.io, a.path, .{}) catch |e|
         return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) });
-    };
+    defer f.close(ctx.io);
+    var rbuf: [4096]u8 = undefined;
+    var fr = f.reader(ctx.io, &rbuf);
+    const data = fr.interface.readAllocShort(ctx.alloc, max_read_bytes + 1) catch |e|
+        return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) });
     defer ctx.alloc.free(data);
+    const over_limit = data.len > max_read_bytes;
+    const text: []const u8 = if (over_limit) data[0..max_read_bytes] else data;
 
     // Slice into lines, keep [offset, offset+limit).
-    var lines = std.ArrayList([]const u8).empty;
+    var lines: std.ArrayList([]const u8) = .empty;
     defer lines.deinit(ctx.alloc);
-    var it = std.mem.splitScalar(u8, data, '\n');
+    var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |ln| lines.append(ctx.alloc, ln) catch return .{ .text = "Out of memory.", .failed = true };
     // Drop a trailing empty element produced by a final newline.
     if (lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0) _ = lines.pop();
 
     const start: usize = @intCast(a.offset - 1);
-    if (start >= lines.items.len) return fail(ctx, "offset {d} is past end of file ({d} lines).", .{ a.offset, lines.items.len });
+    if (start >= lines.items.len) {
+        // offset re-reads from byte 0, so it can never reach past the cap:
+        // say that, rather than pretending the file ends where the read did.
+        if (over_limit) return fail(ctx, "offset {d} is past the {d} lines read; the file exceeds the {d}-byte read limit — use bash (tail -c +{d} {s}) for the rest.", .{ a.offset, lines.items.len, max_read_bytes, max_read_bytes + 1, a.path });
+        return fail(ctx, "offset {d} is past end of file ({d} lines).", .{ a.offset, lines.items.len });
+    }
     const end: usize = if (a.limit) |l| @min(lines.items.len, start + @as(usize, @intCast(@max(l, 0)))) else lines.items.len;
 
     var aw: std.Io.Writer.Allocating = .init(ctx.alloc);
@@ -125,14 +141,21 @@ pub fn read(ctx: Context, args_json: []const u8) Result {
     const width = std.fmt.count("{d}", .{end});
     for (lines.items[start..end], start..) |ln, i| {
         if (aw.written().len > max_output_bytes) {
-            w.print("... [truncated at {d} bytes]\n", .{max_output_bytes}) catch {};
+            w.print("... [truncated at {d} bytes; {d} more lines not shown — use offset {d}]\n", .{ max_output_bytes, end - i, i + 1 }) catch {};
             break;
         }
         var num_buf: [24]u8 = undefined;
         const num = std.fmt.bufPrint(&num_buf, "{d}", .{i + 1}) catch unreachable;
         for (num.len..width) |_| w.writeByte(' ') catch {};
-        w.print("{s}  {s}\n", .{ num, ln }) catch {};
+        // One line can exceed the whole output budget (minified JS, data
+        // files); cap it so the tool result stays bounded and one line
+        // cannot crowd out the rest.
+        const max_line = max_output_bytes / 4;
+        const shown = ln[0..@min(ln.len, max_line)];
+        w.print("{s}  {s}{s}\n", .{ num, shown, if (shown.len < ln.len) " …[line truncated]" else "" }) catch {};
     }
+    // The file outran the read cap: say so, and where to continue.
+    if (over_limit) w.print("... [file exceeds the {d}-byte read limit; only the first {d} bytes were read — use bash (tail -c +{d} {s}) for the rest]\n", .{ max_read_bytes, max_read_bytes, max_read_bytes + 1, a.path }) catch {};
     return .{ .text = aw.toOwnedSlice() catch "Out of memory." };
 }
 
