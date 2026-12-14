@@ -378,4 +378,3 @@ pub fn connectAll(
 pub fn closeAll(conns: []*Connection) void {
     for (conns) |c| c.deinit();
 }
-
