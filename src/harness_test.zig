@@ -1835,7 +1835,7 @@ const PtyTui = struct {
         var rounds: usize = 0;
         while (std.mem.indexOfPos(u8, self.out.items, from, needle) == null) : (rounds += 1) {
             if (rounds > rounds_max) {
-                const tail = self.out.items[self.out.items.len - @min(self.out.items.len, 600)..];
+                const tail = self.out.items[self.out.items.len - @min(self.out.items.len, 600) ..];
                 std.debug.print("tui-pty: never saw {s}; tail:\n{s}\n", .{ needle, tail });
                 return error.TestNeverSaw;
             }
