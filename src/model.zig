@@ -81,3 +81,38 @@ pub fn registerAll(db: *zom.Database) !void {
     try db.registerClass(Session);
     try db.registerClass(Root);
 }
+
+/// Message content as valid UTF-8, replacing invalid bytes with U+FFFD.
+/// Content is emitted as a JSON string, and std.json stringifies a
+/// []const u8 that is not valid UTF-8 as a *byte array* — every chat
+/// API answers that with a 400 (z.ai: "content[0].type: cannot be
+/// empty"), which bricks the session because the poisoned transcript
+/// is replayed on every resume. Tool output is arbitrary bytes (macOS
+/// `cat -v`, for one, passes 0xA0-0xFF through raw), so content is
+/// sanitized at the tool boundary and again on the wire. Valid input
+/// is returned as a copy.
+pub fn sanitizeUtf8(alloc: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return alloc.dupe(u8, bytes);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            try out.appendSlice(alloc, "\u{FFFD}");
+            i += 1;
+            continue;
+        };
+        if (i + n <= bytes.len) {
+            if (std.unicode.utf8Decode(bytes[i .. i + n])) |_| {
+                try out.appendSlice(alloc, bytes[i .. i + n]);
+                i += n;
+                continue;
+            } else |_| {}
+        }
+        // Invalid or truncated sequence: one replacement per byte, so
+        // a valid sequence starting inside is kept.
+        try out.appendSlice(alloc, "\u{FFFD}");
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}

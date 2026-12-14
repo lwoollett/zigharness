@@ -4,6 +4,7 @@
 //! message. Errors are returned as text too — the model should see
 //! "No such file" and recover, not crash the loop.
 const std = @import("std");
+const model = @import("model.zig");
 
 /// How much of a file `read` will load before paging. Large enough that
 /// source files and logs are read whole (the output cap below is what
@@ -59,6 +60,16 @@ pub const write_schema =
 // ---- Dispatch.
 
 pub fn dispatch(ctx: Context, name: []const u8, args_json: []const u8) Result {
+    const res = dispatchTool(ctx, name, args_json);
+    // Tool output is arbitrary bytes, and message content that is not
+    // valid UTF-8 cannot be sent as a JSON string (see
+    // model.sanitizeUtf8). Failure texts are ours (ASCII); the risk is
+    // shell and file bytes.
+    const clean = model.sanitizeUtf8(ctx.alloc, res.text) catch return res;
+    return .{ .text = clean, .failed = res.failed };
+}
+
+fn dispatchTool(ctx: Context, name: []const u8, args_json: []const u8) Result {
     if (std.mem.eql(u8, name, "read")) return read(ctx, args_json);
     if (std.mem.eql(u8, name, "bash")) return bash(ctx, args_json);
     if (std.mem.eql(u8, name, "edit")) return edit(ctx, args_json);

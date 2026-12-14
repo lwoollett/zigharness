@@ -43,6 +43,58 @@ test "buildRequestBody: replays tool_calls verbatim and tool results carry their
     try testing.expectEqual(@as(usize, 1), v.object.get("tools").?.array.items.len);
 }
 
+test "sanitizeUtf8: valid text is copied, invalid bytes become U+FFFD" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const clean = try model.sanitizeUtf8(a, "plain text");
+    try testing.expectEqualStrings("plain text", clean);
+
+    // 0xE2 promises a 3-byte sequence that never completes: one U+FFFD
+    // for it, one for the stray 0xFF, valid tail kept.
+    const fixed = try model.sanitizeUtf8(a, "a\xe2M\xffz");
+    try testing.expect(std.unicode.utf8ValidateSlice(fixed));
+    try testing.expectEqualStrings("a\u{FFFD}M\u{FFFD}z", fixed);
+}
+
+test "buildRequestBody: invalid-UTF-8 tool content is a string, never a byte array" {
+    // Live bug: a bash result containing raw 0xE2 (macOS cat -v passes
+    // 0xA0-0xFF through) was stringified as "content":[101,...], which
+    // the API answers with a 400 — and the persisted transcript replayed
+    // it on every resume, bricking the session.
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const transcript = [_]model.Message{
+        .{ .role = .user, .content = "run it" },
+        .{ .role = .assistant, .content = "", .tool_calls_json = "[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]" },
+        .{ .role = .tool, .content = "exit: \xe2M-^]", .tool_call_id = "c1", .tool_name = "bash" },
+    };
+    const body = try llm.buildRequestBody(a, .{ .model = "m" }, "", &transcript, &.{});
+    try testing.expect(std.mem.indexOf(u8, body, "\"content\":[") == null);
+
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    const content = v.object.get("messages").?.array.items[2].object.get("content").?;
+    try testing.expect(content == .string);
+    try testing.expect(std.unicode.utf8ValidateSlice(content.string));
+    try testing.expect(std.mem.indexOf(u8, content.string, "\u{FFFD}") != null);
+}
+
+test "tools.dispatch: shell bytes that are not valid UTF-8 are sanitized" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = tools.Context{ .alloc = a, .io = testing.io, .cwd = "." };
+
+    // printf octal 342 = 0xE2, an incomplete 3-byte sequence.
+    const res = tools.dispatch(ctx, "bash", "{\"command\":\"printf 'a\\\\342Mb'\"}");
+    try testing.expect(!res.failed);
+    try testing.expect(std.unicode.utf8ValidateSlice(res.text));
+    try testing.expect(std.mem.indexOf(u8, res.text, "a\u{FFFD}Mb") != null);
+}
+
 test "buildRequestBody: no tools means no tools key" {
     var arena = testArena();
     defer arena.deinit();

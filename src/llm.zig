@@ -67,6 +67,8 @@ pub const Error = error{
     ContextLengthExceeded,
     /// No data arrived before the receive timeout.
     Stall,
+    /// Sanitizing message content could not allocate.
+    OutOfMemory,
 } || std.http.Client.RequestError || std.http.Client.Request.ReceiveHeadError || std.Io.Writer.Error;
 
 /// Callbacks for one streaming call. All run synchronously on the caller's
@@ -159,7 +161,7 @@ pub fn buildRequestBody(
     for (transcript) |m| {
         if (!first) try w.writeByte(',');
         first = false;
-        try writeMessage(w, m);
+        try writeMessage(alloc, w, m);
     }
     try w.writeAll("]");
     if (tools.len > 0) {
@@ -181,12 +183,16 @@ pub fn buildRequestBody(
     return aw.toOwnedSlice();
 }
 
-fn writeMessage(w: *std.Io.Writer, m: model.Message) std.Io.Writer.Error!void {
+fn writeMessage(alloc: std.mem.Allocator, w: *std.Io.Writer, m: model.Message) Error!void {
+    // A content slice that is not valid UTF-8 would be stringified as a
+    // byte array, which the API rejects with a 400 (see
+    // model.sanitizeUtf8) — and a resumed session would hit it forever.
+    const content = try model.sanitizeUtf8(alloc, m.content);
     // Assistant messages carrying tool calls are replayed verbatim so the
     // ids/arguments match what the model saw when it made them.
     if (m.role == .assistant and m.tool_calls_json != null) {
         try w.writeAll("{\"role\":\"assistant\",\"content\":");
-        try std.json.Stringify.value(m.content, .{}, w);
+        try std.json.Stringify.value(content, .{}, w);
         try w.writeAll(",\"tool_calls\":");
         try w.writeAll(m.tool_calls_json.?);
         try w.writeByte('}');
@@ -195,7 +201,7 @@ fn writeMessage(w: *std.Io.Writer, m: model.Message) std.Io.Writer.Error!void {
     try w.writeAll("{\"role\":");
     try std.json.Stringify.value(m.role.name(), .{}, w);
     try w.writeAll(",\"content\":");
-    try std.json.Stringify.value(m.content, .{}, w);
+    try std.json.Stringify.value(content, .{}, w);
     if (m.role == .tool) {
         try w.writeAll(",\"tool_call_id\":");
         try std.json.Stringify.value(m.tool_call_id orelse "", .{}, w);

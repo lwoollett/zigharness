@@ -34,7 +34,10 @@ up to 16 MiB per file (`read` pages within it by line; over it, the
 result says so and names a `tail -c` that works); one tool result is at
 most 64 KB, with a marker saying where it was cut and how to continue; a
 turn is at most 60 model calls — a runaway guard, not a budget — and
-hitting it leaves the session resumable (`reply "continue"`). A tool
+hitting it leaves the session resumable (`reply "continue"`). Tool output
+must be text, so bytes that are not valid UTF-8 are replaced with U+FFFD
+before they become message content — JSON string content cannot carry
+them, and the API would reject the whole request. A tool
 error names the cause and, where there is one, the fix.
 
 ## Install
