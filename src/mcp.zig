@@ -72,21 +72,16 @@ pub const Connection = struct {
         if (self.child.id) |id| {
             const pid: std.posix.pid_t = @intCast(id);
             // The child exits at EOF on its stdin only if IT closed; a
-            // wedged server never does, so do NOT block in wait() (the
-            // Threaded-io wait4 has no timeout and never returns for a
-            // live child). TERM → short grace → KILL, then reap.
+            // wedged server never does. TERM → a grace slice → KILL, so
+            // the child is dead before the one blocking wait() that
+            // reaps — it cannot hang on a live child, and it closes the
+            // pipes. (The old reaper called std.os.linux.waitpid — a
+            // Linux syscall number — which is SIGSYS on macOS and
+            // crashed the test runner at the first teardown.)
             std.posix.kill(pid, .TERM) catch {};
-            var waited: u16 = 0;
-            var wstatus: i32 = 0;
-            while (waited < 50) : (waited += 1) {
-                const rc = std.os.linux.waitpid(pid, &wstatus, std.os.linux.W.NOHANG);
-                const pid_result: isize = @bitCast(rc);
-                if (pid_result == pid) break; // reaped
-                if (pid_result == -1) break; // ECHILD: already gone
-                (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .boot } }).sleep(self.io) catch {};
-            }
+            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .boot } }).sleep(self.io) catch {};
             std.posix.kill(pid, .KILL) catch {};
-            _ = std.os.linux.waitpid(pid, &wstatus, 0); // final reap (best effort)
+            _ = self.child.wait(self.io) catch {};
         }
     }
 
