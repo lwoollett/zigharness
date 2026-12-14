@@ -1823,8 +1823,17 @@ const PtyTui = struct {
 
     /// Read until `needle` shows up in everything read so far.
     fn expect(self: *PtyTui, a: std.mem.Allocator, needle: []const u8, rounds_max: usize) !void {
+        _ = try self.expectPos(a, 0, needle, rounds_max);
+    }
+
+    /// Like `expect`, but only at or after `from` in the capture, and
+    /// returns where it landed: text that recurs (a second turn's
+    /// "line one") or that an earlier line contains (the echo of
+    /// `!echo hi` holds "hi") needs an offset to mean this occurrence.
+    /// (The pty turns every `\n` into `\r\n`: expect that.)
+    fn expectPos(self: *PtyTui, a: std.mem.Allocator, from: usize, needle: []const u8, rounds_max: usize) !usize {
         var rounds: usize = 0;
-        while (std.mem.indexOf(u8, self.out.items, needle) == null) : (rounds += 1) {
+        while (std.mem.indexOfPos(u8, self.out.items, from, needle) == null) : (rounds += 1) {
             if (rounds > rounds_max) {
                 const tail = self.out.items[self.out.items.len - @min(self.out.items.len, 600)..];
                 std.debug.print("tui-pty: never saw {s}; tail:\n{s}\n", .{ needle, tail });
@@ -1832,6 +1841,7 @@ const PtyTui = struct {
             }
             if (self.drain(a, 50).eof) return error.TestChildGone;
         }
+        return std.mem.indexOfPos(u8, self.out.items, from, needle).?;
     }
 
     /// Read a while longer without looking for anything.
@@ -1866,10 +1876,15 @@ const PtyTui = struct {
 
     /// Quit and reap; the exit status must be clean.
     fn finish(self: *PtyTui, a: std.mem.Allocator, io: std.Io) !void {
-        // Its own defers clean up on every path; `abort` must not repeat.
-        self.done = true;
-        defer _ = std.c.close(self.master);
-        defer self.home.cleanup();
+        // `abort` cleans up on every path — including one that fails
+        // INSIDE this function. (`done` used to be set up front, so a
+        // `TestChildDidNotExit` here leaked the child: two orphans
+        // were found by `ps` after a failing quit-while-busy test.)
+        // `abort` is a no-op once the child is reaped, so the deferred
+        // call after a successful finish is safe. On success the
+        // cleanup happens below, once; on any error `abort` owns it
+        // (so this function must not also close the master).
+        errdefer self.abort(io);
         try self.send("/quit\r");
         // The child may be blocked writing (pending echo, spinner ticks
         // on a full pty buffer) and only reaches /quit once its stdout
@@ -1887,21 +1902,27 @@ const PtyTui = struct {
             }
         } else return error.TestChildDidNotExit;
         const status = try self.child.wait(io);
+        // Reaped: close the master once and drop the home; `abort` is
+        // a no-op from here (a failed status check below must not
+        // double-close or clean twice).
+        self.done = true;
+        _ = std.c.close(self.master);
+        self.home.cleanup();
         switch (status) {
             .exited => |code| try testing.expectEqual(@as(u8, 0), code),
             else => return error.TestUnexpectedTerm,
         }
     }
 
-    /// Cleanup for a test that failed before `finish`: kill the child
-    /// (a no-op once reaped) and drop the pty and the home. Safe to
-    /// defer right after `spawn`; `finish` marks itself done.
+    /// Cleanup for a test that failed before (or inside) `finish`:
+    /// kill the child (a no-op once reaped), close the master and drop
+    /// the home, each once. Safe to defer right after `spawn`.
     fn abort(self: *PtyTui, io: std.Io) void {
         if (self.done) return;
+        self.done = true;
         self.child.kill(io);
         _ = std.c.close(self.master);
         self.home.cleanup();
-        self.done = true;
     }
 };
 
@@ -2124,6 +2145,193 @@ test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves
     try testing.expect(!std.mem.eql(u8, bar_before, bar_after));
     try testing.expect(std.mem.indexOf(u8, bar_after, "/128k ") != null);
     try tui_pty.finish(a, io);
+}
+
+test "tui: !command runs in bash here, prints with a status line only on failure, and never reaches the model or the transcript" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var mock = try MockLlm.start(io);
+    mock.reply = .slow_text;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
+
+    // Clean exit: the echoed line, the spinner on `bash`, the output,
+    // no `exit 0` line, the prompt back. (The pty runs NO_COLOR, so
+    // the colours — the echo in user cyan, the output dim — are not
+    // pinned here.)
+    try tui_pty.send("!echo hi\r");
+    const echo1 = try tui_pty.expectPos(a, 0, "❯ !echo hi\r\n", 40);
+    try tui_pty.expect(a, " bash (", 40);
+    const hi_at = try tui_pty.expectPos(a, echo1, "hi\r\n", 40); // after the echo
+    try tui_pty.expectQuiet(a, 400);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "exit") == null);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "--- stdout ---") == null);
+
+    // stderr prints too, after stdout, then the non-zero status.
+    try tui_pty.send("!echo out; echo err >&2; exit 3\r");
+    const echo2 = try tui_pty.expectPos(a, hi_at, "❯ !echo out; echo err >&2; exit 3\r\n", 40);
+    _ = try tui_pty.expectPos(a, echo2, "out\r\nerr\r\nexited with code 3\r\n", 40);
+    try tui_pty.expectQuiet(a, 400);
+
+    // `!` alone: the usage complaint, nothing runs.
+    const before_usage = tui_pty.out.items.len;
+    try tui_pty.send("!\r");
+    _ = try tui_pty.expectPos(a, before_usage, "usage: !<command>", 20);
+    try tui_pty.expectQuiet(a, 400);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_usage..], " bash (") == null);
+
+    // `  !echo x` (a leading space) is a model prompt, not a command:
+    // the line goes to the turn as typed, and nothing ran.
+    const before_prompt = tui_pty.out.items.len;
+    try tui_pty.send("  !echo not-a-command\r");
+    _ = try tui_pty.expectPos(a, before_prompt, "line two\r\n", 200);
+    try tui_pty.expectQuiet(a, 400);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_prompt..], "not-a-command\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_prompt..], "command not found") == null);
+
+    // Decision 1: the model never saw the `!` lines and nothing was
+    // persisted — one request so far (the one real prompt), its body
+    // free of `echo hi`, and /cost counts the one call.
+    try testing.expectEqual(@as(usize, 1), mock.requests.load(.acquire));
+    mock.body_mutex.lock();
+    const body1 = try a.dupe(u8, mock.last_body.items);
+    mock.body_mutex.unlock();
+    try testing.expect(std.mem.indexOf(u8, body1, "not-a-command") != null);
+    try testing.expect(std.mem.indexOf(u8, body1, "echo hi") == null);
+    try tui_pty.send("/cost\r");
+    try tui_pty.expect(a, "calls 1 · prompt 10 · completion 5 · total 15 tokens", 40);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+}
+
+test "tui: !command mid-turn prints between deltas and the reply goes on below it; esc interrupts both" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var mock = try MockLlm.start(io);
+    mock.reply = .slow_text;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io);
+
+    // Mid-stream (line one on screen, line two held for pause_ms): a
+    // `!` is never type-ahead — it runs now and its output lands
+    // between the deltas; the reply goes on below it. The turn's status
+    // keeps the row: no `bash` label while the turn runs.
+    try tui_pty.send("hello\r");
+    const one_at = try tui_pty.expectPos(a, 0, "line one\r\n", 100);
+    const before_side = tui_pty.out.items.len;
+    try tui_pty.send("!echo side\r");
+    const echo_at = try tui_pty.expectPos(a, before_side, "❯ !echo side\r\n", 40);
+    const side_at = try tui_pty.expectPos(a, echo_at, "side\r\n", 40);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_side..], " bash (") == null);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "line two") == null);
+    const two_at = try tui_pty.expectPos(a, side_at, "line two\r\n", 100);
+    try testing.expect(one_at < side_at and side_at < two_at);
+    try tui_pty.expectQuiet(a, 400);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "interrupted") == null);
+    try testing.expectEqual(@as(usize, 1), mock.requests.load(.acquire));
+
+    // Interrupt while both run: esc sets the one flag — the job stops
+    // ("interrupted by user" within a poll tick) and the turn ends
+    // interrupted too. The turn's own limit stands (README: "a silent
+    // model call at the next chunk"): the stream is blocked reading
+    // until the mock's pause ends, so the held chunk may land before
+    // the turn notices — but the turn does not complete normally, and
+    // there is no further model call.
+    const before2 = tui_pty.out.items.len;
+    try tui_pty.send("again\r");
+    _ = try tui_pty.expectPos(a, before2, "line one\r\n", 100);
+    try tui_pty.send("!sleep 30 # zh-mid-marker\r");
+    _ = try tui_pty.expectPos(a, before2, "❯ !sleep 30 # zh-mid-marker\r\n", 20);
+    tui_pty.settle(a, 3); // the job has spawned; its command is running
+    try tui_pty.send("\x1b");
+    _ = try tui_pty.expectPos(a, before2, "interrupted by user\r\n", 60); // ~1 s: 10 rounds of 50 ms + slack
+    _ = try tui_pty.expectPos(a, before2, "⨯ interrupted\r\n", 100);
+    try tui_pty.expectQuiet(a, 400);
+    try testing.expectEqual(@as(usize, 2), mock.requests.load(.acquire));
+
+    // Nothing is left running: no `sleep 30` survived, and a fresh `!`
+    // works at once (the stale flag does not kill it).
+    const pgrep = try std.process.run(a, io, .{ .argv = &.{ "pgrep", "-f", "zh-mid-marker" } });
+    try testing.expect(!pgrep.term.success());
+    const before3 = tui_pty.out.items.len;
+    try tui_pty.send("!echo after\r");
+    const echo3 = try tui_pty.expectPos(a, before3, "❯ !echo after\r\n", 40);
+    _ = try tui_pty.expectPos(a, echo3, "after\r\n", 40);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+}
+
+test "tui: a second !command is refused while one runs; !output is capped at 4 MiB; quitting joins the job" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    // No turn is started here: the model endpoint is never reached.
+    var tui_pty = try PtyTui.spawn(a, io, "http://127.0.0.1:1");
+    defer tui_pty.abort(io);
+
+    // One at a time: the second is refused with the way out, its line
+    // is not echoed as a run, and the first is still what esc stops.
+    try tui_pty.send("!sleep 30 # zh-one-at-a-time\r");
+    try tui_pty.expect(a, "❯ !sleep 30 # zh-one-at-a-time\r\n", 20);
+    try tui_pty.expect(a, " bash (", 40);
+    const before2 = tui_pty.out.items.len;
+    try tui_pty.send("!echo second\r");
+    _ = try tui_pty.expectPos(a, before2, "a ! command is already running (esc interrupts)\r\n", 20);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before2..], "❯ !echo second") == null);
+    try tui_pty.send("\x1b");
+    _ = try tui_pty.expectPos(a, before2, "interrupted by user\r\n", 40);
+    try tui_pty.expectQuiet(a, 400);
+
+    // The display cap: a flood is stopped at shell_max_output_bytes and
+    // the limit line prints; everything before it is shown. (The pty
+    // doubles each newline, so count lines: `y\n` is 2 bytes to the
+    // tool, 4 on the wire.)
+    const before3 = tui_pty.out.items.len;
+    try tui_pty.send("!echo marker; yes | head -c 20000000\r");
+    const echo_at = try tui_pty.expectPos(a, before3, "❯ !echo marker; yes | head -c 20000000\r\n", 40);
+    const m_at = try tui_pty.expectPos(a, echo_at, "marker\r\n", 40);
+    const lim_at = try tui_pty.expectPos(a, m_at, "output limit exceeded\r\n", 600);
+    var lines: usize = 0;
+    for (tui_pty.out.items[m_at + "marker\r\n".len .. lim_at]) |c| {
+        if (c == '\n') lines += 1;
+    }
+    try testing.expect(lines * 2 >= tui.shell_max_output_bytes - 64 * 1024);
+    try testing.expect(lines * 2 <= tui.shell_max_output_bytes + 1024 * 1024);
+    try tui_pty.expectQuiet(a, 600);
+
+    // Quit while a job runs: the exit defer interrupts and joins it, so
+    // the process exits cleanly and promptly, and the command died.
+    const before4 = tui_pty.out.items.len;
+    try tui_pty.send("!sleep 30 # zh-quit-marker\r");
+    _ = try tui_pty.expectPos(a, before4, " bash (", 20);
+    tui_pty.settle(a, 3);
+    const started = zom.wallClockMillis();
+    try tui_pty.finish(a, io);
+    try testing.expect(zom.wallClockMillis() - started < 5_000);
+    const pgrep = try std.process.run(a, io, .{ .argv = &.{ "pgrep", "-f", "zh-quit-marker" } });
+    try testing.expect(!pgrep.term.success());
 }
 
 /// The info bar text as last drawn: the final `ctx …%` run in `out`.

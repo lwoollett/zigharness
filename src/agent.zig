@@ -508,6 +508,19 @@ pub const Event = union(enum) {
     usage: struct { call: llm.Usage, est_tokens: usize },
     /// Older turns were dropped from the model's view to fit the window.
     trimmed: struct { omitted: usize, est_tokens: usize },
+    /// A `!command` finished. Not from the agent: the TUI's own shell
+    /// job puts this in the queue so the result reaches the UI thread
+    /// by the one path events already take. The output prints as it
+    /// is; `exit_line` is what follows it (a non-zero exit status or
+    /// the stop reason), empty for a clean exit. Everything here is
+    /// allocated from `arena`, which the renderer destroys after
+    /// printing — one free site, nothing crosses allocators.
+    shell_end: struct {
+        stdout: []const u8,
+        stderr: []const u8,
+        exit_line: []const u8,
+        arena: *std.heap.ArenaAllocator,
+    },
 };
 
 pub const Sink = struct {

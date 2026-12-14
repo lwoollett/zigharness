@@ -289,6 +289,15 @@ const CliSink = struct {
             },
             .reasoning => |t| if (self.show_reasoning) try writeOut(self.io, t),
             .usage => {},
+            // Only the TUI runs `!command`; the one-shot commands never
+            // see one. Should it arrive anyway, print it and free the
+            // arena it owns rather than leak it.
+            .shell_end => |e| {
+                try writeOut(self.io, e.stdout);
+                try writeOut(self.io, e.stderr);
+                try writeOut(self.io, e.exit_line);
+                e.arena.deinit();
+            },
             .trimmed => |x| try writeOut(self.io, fmtLine(&buf, "[context] omitted {d} earlier turn(s) (~{d} tokens)\n", .{ x.omitted, x.est_tokens })),
             .failed => |name| try writeOut(self.io, fmtLine(&buf, "[harness] turn failed: {s} — session {d} is resumable\n", .{ name, self.session })),
         }

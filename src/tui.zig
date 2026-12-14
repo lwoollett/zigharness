@@ -217,6 +217,9 @@ pub const Options = struct {
     trim_mode: agent.TrimMode = .last_resort,
     /// Parsed ZIGHARNESS_MCP server configs; connected inside `run`.
     mcp_cfgs: []mcp.ServerConfig = &.{},
+    /// Thread-safe backing for the `!command` job's own arena (the
+    /// process GPA). Never used for UI state.
+    gpa: std.mem.Allocator = std.heap.smp_allocator,
 };
 
 /// The agent thread's view of the UI: an event queue plus the interrupt
@@ -226,6 +229,14 @@ const Shared = struct {
     mutex: zom.Mutex = .{},
     queue: std.ArrayList(agent.Event) = .empty,
     interrupt: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    /// Queue an event for the UI thread; allocation failure drops it
+    /// (the job still ends, and the UI still joins it).
+    fn push(self: *Shared, ev: agent.Event) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.queue.append(self.alloc, ev) catch {};
+    }
 
     fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
@@ -245,10 +256,70 @@ const Worker = struct {
     }
 };
 
+/// The `!command` job: the `bash` tool's executor on a thread, for the
+/// screen only (the model never sees the result). It allocates from its
+/// OWN arena — `session_alloc` is a plain arena the turn's worker
+/// already allocates from concurrently, and a third user would be a
+/// third racer — and the result event carries that arena, so the
+/// renderer frees everything at one site. The result goes through the
+/// event queue: the one path events take to the UI thread.
+const ShellWorker = struct {
+    io: std.Io,
+    cwd: []const u8,
+    interrupt: *std.atomic.Value(bool),
+    gpa: std.mem.Allocator,
+    /// Owned: the command line, freed here when the job ends.
+    command: []u8,
+    shared: *Shared,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn main(w: *ShellWorker) void {
+        const arena = w.gpa.create(std.heap.ArenaAllocator) catch {
+            w.gpa.free(w.command);
+            w.done.store(true, .release);
+            return;
+        };
+        arena.* = std.heap.ArenaAllocator.init(w.gpa);
+        const a = arena.allocator();
+        const res = tools.runShell(.{
+            .alloc = a,
+            .io = w.io,
+            .cwd = w.cwd,
+            .interrupt = w.interrupt,
+            .max_output_bytes = shell_max_output_bytes,
+        }, w.command) catch |e| tools.ShellRun{
+            .stdout = "",
+            .stderr = "",
+            .stopped = "failed to start",
+            .term_text = std.fmt.allocPrint(a, "cannot start bash: {s}", .{@errorName(e)}) catch "cannot start bash",
+            .failed = true,
+        };
+        w.gpa.free(w.command);
+        // After the output, the status line — only when it is not a
+        // clean 0 (the caller decides; here it is always a failure).
+        const exit_line: []const u8 = if (res.failed) blk: {
+            var aw: std.Io.Writer.Allocating = .init(a);
+            var it = std.mem.splitScalar(u8, res.term_text, '\n');
+            while (it.next()) |ln| aw.writer.print("{s}\n", .{ln}) catch {};
+            break :blk aw.toOwnedSlice() catch "";
+        } else "";
+        w.shared.push(.{ .shell_end = .{ .stdout = res.stdout, .stderr = res.stderr, .exit_line = exit_line, .arena = arena } });
+        w.done.store(true, .release);
+    }
+};
+
+/// What a `!command` may print before it is stopped. The tool's 64 KB
+/// cap stops the command and the screen must show everything, so the
+/// display path gets a display-sized cap instead: unbounded output
+/// would buffer for the whole run (the 60 s timeout is an *inactivity*
+/// one and never fires while output flows).
+pub const shell_max_output_bytes: usize = 4 * 1024 * 1024;
+
 const Ui = struct {
     io: std.Io,
     session_alloc: std.mem.Allocator,
     ui_alloc: std.mem.Allocator,
+    gpa: std.mem.Allocator,
     cfg: llm.Config,
     store: *store_mod.Store,
     environ: *std.process.Environ.Map,
@@ -261,6 +332,12 @@ const Ui = struct {
     shared: Shared,
     worker: ?std.Thread = null,
     worker_state: Worker = undefined,
+    /// The `!command` job, when one runs: at most one, because it
+    /// shares the turn's interrupt flag and two jobs on one flag could
+    /// not be stopped apart.
+    shell_thread: ?std.Thread = null,
+    shell_state: ShellWorker = undefined,
+    shell_running: bool = false,
     session_serial: u64 = 0,
     transcript: []model.Message = &.{},
     cwd: []const u8 = "",
@@ -291,7 +368,9 @@ const Ui = struct {
     drawn_sel: usize = 0,
     /// The slash menu; its rows print under the info bar while open.
     picker: Picker = .{},
-    turn_started_ms: i64 = 0,
+    /// When the running activity (turn, shell job) started: the
+    /// spinner's elapsed seconds.
+    started_ms: i64 = 0,
     input: term.Input = .{},
     decoder: term.KeyDecoder = .{},
     /// Nested AGENTS.md files activated by tool calls (see Turn).
@@ -341,10 +420,18 @@ const Ui = struct {
         self.menu_rows = 0;
     }
 
+    /// Something is running: a turn, a `!command` job, or both. The
+    /// status row, the spinner and the in-place prompt edits follow
+    /// this; `busy` alone stays "a turn runs" (the type-ahead rules,
+    /// the exit defer and `/new` & co. key off it).
+    fn running(self: *const Ui) bool {
+        return self.busy or self.shell_running;
+    }
+
     /// Index of the prompt row within the live block: under the status
-    /// row while busy, the top row when idle.
+    /// row while something runs, the top row when idle.
     fn promptRow(self: *const Ui) usize {
-        return @intFromBool(self.busy);
+        return @intFromBool(self.running());
     }
 
     /// A turn that ends without `text_end` (interrupted, failed): print
@@ -387,8 +474,8 @@ const Ui = struct {
     /// The block below it (prompt row, bar) is left alone; the cursor
     /// comes back to the input.
     fn tickStatus(self: *Ui) !void {
-        if (!self.tty_out or !self.busy or self.live < 2) return;
-        const sec = @divTrunc(self.now() - self.turn_started_ms, 1000);
+        if (!self.tty_out or !self.running() or self.live < 2) return;
+        const sec = @divTrunc(self.now() - self.started_ms, 1000);
         const frame = self.frame % spinner.len;
         if (frame == self.drawn_frame and sec == self.drawn_sec) return;
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
@@ -413,9 +500,9 @@ const Ui = struct {
     }
 
     /// Rewrite the prompt row alone, where the cursor already rests:
-    /// a keystroke while the model works. The bar below is untouched.
+    /// a keystroke while something runs. The bar below is untouched.
     fn drawPromptInPlace(self: *Ui) !void {
-        if (!self.tty_out or !self.busy or self.live < 2) return;
+        if (!self.tty_out or !self.running() or self.live < 2) return;
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         try self.writePrompt(&aw.writer);
@@ -564,8 +651,8 @@ const Ui = struct {
         defer aw.deinit();
         const w = &aw.writer;
         self.menu_rows = 0;
-        if (self.busy) {
-            const sec = @divTrunc(self.now() - self.turn_started_ms, 1000);
+        if (self.running()) {
+            const sec = @divTrunc(self.now() - self.started_ms, 1000);
             try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
                 term.ansi.clear_line,
                 self.paint(term.ansi.dim),
@@ -723,7 +810,10 @@ const Ui = struct {
                 // text changed, so the tick's "nothing new" check must
                 // not swallow it.
                 self.drawn_sec = -1;
-                if (self.live == 2) try self.tickStatus();
+                // With the menu open the status row is still row 0, so
+                // the tick's rewrite is safe there too (the old `== 2`
+                // held a status change back until the menu closed).
+                if (self.live >= 2) try self.tickStatus();
             },
             .persisted => |p| self.turns = p.turns,
             .interrupted => {
@@ -750,6 +840,35 @@ const Ui = struct {
                 try aw.writer.print("{s}\n", .{self.paint(term.ansi.reset)});
                 try term.writeOut(self.io, aw.written());
             },
+            .shell_end => |e| {
+                // The job's output, verbatim and dim, stdout then stderr,
+                // then the status line when the exit was not clean. The
+                // event owns its arena: one free site, here.
+                defer e.arena.deinit();
+                try self.clearLive();
+                if (self.streaming) try self.releaseHeld();
+                const dim = self.paint(term.ansi.dim);
+                const reset = self.paint(term.ansi.reset);
+                var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+                defer aw.deinit();
+                const w = &aw.writer;
+                for ([2][]const u8{ e.stdout, e.stderr }) |stream| {
+                    if (stream.len == 0) continue;
+                    try w.writeAll(dim);
+                    try w.writeAll(stream);
+                    if (stream[stream.len - 1] != '\n') try w.writeByte('\n');
+                    try w.writeAll(reset);
+                }
+                if (e.exit_line.len > 0) {
+                    try w.writeAll(dim);
+                    try w.writeAll(e.exit_line);
+                    try w.writeAll(reset);
+                }
+                try term.writeOut(self.io, aw.written());
+                // The loop repaints the block (status row if a turn
+                // still runs, else the prompt).
+                self.dirty = true;
+            },
         }
     }
 
@@ -769,6 +888,18 @@ const Ui = struct {
             try self.clearLive();
             self.dirty = true;
         }
+        // The shell job has its own flag: its `done` must not read as
+        // the turn's. The event before it already printed the output.
+        if (self.shell_running and self.shell_state.done.load(.acquire)) {
+            self.shell_thread.?.join();
+            self.shell_thread = null;
+            self.shell_running = false;
+            // The interrupt flag it shared with the turn is now stale;
+            // the next submit/shell() clears it (a running turn keeps
+            // it: that turn is being interrupted).
+            try self.clearLive();
+            self.dirty = true;
+        }
     }
 
     // ---- input
@@ -782,6 +913,47 @@ const Ui = struct {
     fn interrupt(self: *Ui) !void {
         self.shared.interrupt.store(true, .release);
         self.status = "interrupting…";
+    }
+
+    /// A line that runs at once on enter. `!command` always (idle or
+    /// while something runs): take the line, echo it like a prompt and
+    /// start the job. A `/` line too, but only while something runs
+    /// (`also_slash`): idle, submit is the way in (an idle
+    /// `/btw` is the next prompt). False when the line is neither, and
+    /// the caller goes on to the submit path. The `!` must be the
+    /// line's first character — `  !ls` is a model prompt (leading
+    /// whitespace should not surprise) — while a `/` is taken after a
+    /// trim, as the busy path always did.
+    fn runNow(self: *Ui, also_slash: bool) !bool {
+        const raw = self.input.buf.items;
+        const is_bang = raw.len > 0 and raw[0] == '!';
+        const is_slash = also_slash and std.mem.trim(u8, raw, " ").len > 0 and std.mem.trim(u8, raw, " ")[0] == '/';
+        if (!is_bang and !is_slash) return false;
+        const owned = try self.input.take(self.ui_alloc);
+        defer self.ui_alloc.free(owned);
+        self.picker.close();
+        try self.clearLive();
+        if (is_slash) {
+            // Sliced from the taken line: the buffer's storage moved
+            // in `take`, so a slice taken before it dangles (seen live
+            // as `/quit` arriving as freed 0xAA bytes and matching no
+            // command, so the UI never quit).
+            const trimmed = std.mem.trim(u8, owned, " ");
+            try self.slash(trimmed);
+            if (self.running()) try self.drawStatus();
+            self.dirty = true;
+            return true;
+        }
+        if (owned.len == 1) {
+            try self.complain("usage: !<command>  — runs it in bash here; the output prints and is not sent to the model");
+            return true;
+        }
+        // The text after `!` goes to bash verbatim (no history
+        // expansion: bash -c does not expand `!`).
+        try self.shell(owned[1..]);
+        try self.drawStatus();
+        self.dirty = true;
+        return true;
     }
 
     fn toggleReasoning(self: *Ui) !void {
@@ -798,7 +970,10 @@ const Ui = struct {
 
     fn onKey(self: *Ui, k: Key) !void {
         const alloc = self.ui_alloc;
-        if (self.busy) {
+        // While something runs: esc interrupts it (both, if both run —
+        // there is one flag), a slash command or a `!command` runs at
+        // once, and anything else is type-ahead.
+        if (self.running()) {
             switch (k) {
                 .esc => if (self.picker.open) self.picker.dismiss() else try self.interrupt(),
                 .ctrl => |c| {
@@ -806,25 +981,16 @@ const Ui = struct {
                     if (c == 'r') try self.toggleReasoning();
                 },
                 .enter => {
-                    // A slash command runs now (/btw, /stop, /help…); any
-                    // other text is type-ahead for the next prompt and
-                    // Enter on it does nothing until the turn ends. With
-                    // the menu open, enter takes the highlighted entry
-                    // (an argument-taking command is completed in place).
+                    // A slash command or a `!command` runs now (/btw,
+                    // /stop, /help, !ls…); any other text is type-ahead
+                    // for the next prompt and Enter on it does nothing
+                    // until the activity ends. With the menu open, enter
+                    // takes the highlighted entry (an argument-taking
+                    // command is completed in place).
                     if (self.picker.open and std.mem.indexOfScalar(u8, self.input.buf.items, ' ') == null) {
                         if (try self.acceptPicker(false)) return;
                     }
-                    const text = std.mem.trim(u8, self.input.buf.items, " ");
-                    if (text.len > 0 and text[0] == '/') {
-                        const owned = try self.input.take(alloc);
-                        defer alloc.free(owned);
-                        self.picker.close();
-                        try self.clearLive();
-                        try self.slash(owned);
-                        try self.drawStatus();
-                        self.dirty = true;
-                        return;
-                    }
+                    if (try self.runNow(true)) return;
                     self.dirty = true;
                 },
                 // Editing keys apply to the type-ahead buffer; the menu
@@ -871,6 +1037,9 @@ const Ui = struct {
                         return;
                     }
                 }
+                // A `!command` runs at once; a `/` line and the rest go
+                // to submit (idle `/btw` is a prompt — see slash).
+                if (try self.runNow(false)) return;
                 const text = try self.input.take(alloc);
                 defer alloc.free(text);
                 self.picker.close();
@@ -947,6 +1116,13 @@ const Ui = struct {
     /// each other are a dependency loop.
     fn submit(self: *Ui, text: []const u8) anyerror!void {
         if (text[0] == '/') return self.slash(text);
+        // `!command`: a shell line for the screen, never a prompt. The
+        // line is the caller's (the input buffer's or the pipe's); the
+        // job gets its own copy.
+        if (text[0] == '!') {
+            if (text.len == 1) return self.complain("usage: !<command>  — runs it in bash here; the output prints and is not sent to the model");
+            return self.shell(text[1..]);
+        }
         // A block of its own, in its own colour: bold cyan, chevron,
         // continuation lines aligned beneath the text. A heading is
         // magenta with a `▌` — the two can no longer be confused.
@@ -955,7 +1131,9 @@ const Ui = struct {
         defer self.ui_alloc.free(block);
         try term.writeOut(self.io, block);
         const prompt = try self.session_alloc.dupe(u8, text);
-        self.shared.interrupt.store(false, .release);
+        // The flag is shared with a running `!command` job: a submit
+        // while one runs must not un-interrupt what esc just stopped.
+        if (!self.shell_running) self.shared.interrupt.store(false, .release);
         self.worker_state = .{ .turn = .{
             .alloc = self.session_alloc,
             .io = self.io,
@@ -977,13 +1155,60 @@ const Ui = struct {
         self.streaming = false;
         self.status = "thinking…";
         self.frame = 0;
-        self.turn_started_ms = self.now();
+        self.started_ms = self.now();
         if (self.tty_out) try self.drawStatus();
         self.worker = std.Thread.spawn(.{}, Worker.main, .{&self.worker_state}) catch |e| {
             self.busy = false;
             try self.line("{s}error: cannot start agent thread: {s}{s}\n", .{ self.paint(term.ansi.red), @errorName(e), self.paint(term.ansi.reset) });
             return;
         };
+    }
+
+    /// Run `command` in bash here (the session cwd, the `bash` tool's
+    /// executor): the line is echoed like a prompt, the job runs on a
+    /// thread while the UI stays live, and its output prints when it
+    /// ends (`.shell_end`). Nothing is persisted and the model never
+    /// sees it. One at a time: a second is refused, because the job
+    /// shares the turn's interrupt flag.
+    fn shell(self: *Ui, command: []const u8) !void {
+        if (self.shell_running) return self.complain("a ! command is already running (esc interrupts)");
+        const echoed = try std.fmt.allocPrint(self.ui_alloc, "!{s}", .{command});
+        defer self.ui_alloc.free(echoed);
+        // Mid-stream, the renderer holds a partial line: flush it, so
+        // the output lands below the text that came before it and the
+        // paragraph continues on a new line after.
+        try self.clearLive();
+        if (self.streaming) try self.releaseHeld();
+        const block = try markdown.userBlock(self.ui_alloc, self.md.style, echoed);
+        defer self.ui_alloc.free(block);
+        try term.writeOut(self.io, block);
+        const owned = try self.gpa.dupe(u8, command);
+        self.shell_state = .{
+            .io = self.io,
+            .cwd = self.cwd,
+            .interrupt = &self.shared.interrupt,
+            .gpa = self.gpa,
+            .command = owned,
+            .shared = &self.shared,
+        };
+        self.shell_thread = std.Thread.spawn(.{}, ShellWorker.main, .{&self.shell_state}) catch |e| {
+            self.gpa.free(owned);
+            return self.line("{s}error: cannot start shell thread: {s}{s}\n", .{ self.paint(term.ansi.red), @errorName(e), self.paint(term.ansi.reset) });
+        };
+        // The flag may be stale from the last interrupt (esc on a turn
+        // or a job that has since ended): a fresh job must not read it
+        // and stop at once. While a turn runs the flag is the turn's —
+        // and if it is set, that turn is already being interrupted.
+        if (!self.busy) self.shared.interrupt.store(false, .release);
+        self.shell_running = true;
+        // While a turn runs, its status keeps the row; else the job is
+        // what the spinner is about.
+        if (!self.busy) {
+            self.status = "bash";
+            self.frame = 0;
+            self.started_ms = self.now();
+            if (self.tty_out) try self.drawStatus();
+        }
     }
 
     fn newSession(self: *Ui) !void {
@@ -1009,7 +1234,7 @@ const Ui = struct {
         if (eql(u8, cmd, "stop")) {
             // Same as esc; a word is easier to find than a key when the
             // screen is moving. Harmless when idle.
-            if (self.busy) try self.interrupt() else try self.line("{s}nothing running{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            if (self.running()) try self.interrupt() else try self.line("{s}nothing running{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
         } else if (eql(u8, cmd, "btw")) {
             const note = std.mem.trim(u8, it.rest(), " ");
             if (note.len == 0) return self.complain("usage: /btw <note>  — reaches the model on its next call, without stopping the turn");
@@ -1149,6 +1374,8 @@ const Ui = struct {
             \\  /conventions  the AGENTS.md files that apply here
             \\  /skills       list skills  ·  /skill <name> toggles one on/off
             \\  /cost         tokens used; ctrl+r shows or hides reasoning
+            \\  !<command>   run it in bash here; the output prints and is not
+            \\               sent to the model; esc interrupts
             \\
             \\  enter submit · alt+enter or ctrl+j newline · ↑/↓ history
             \\  ctrl+a/e start/end · ctrl+u clear · ctrl+k/w kill line/word
@@ -1208,6 +1435,7 @@ pub fn run(o: Options) !u8 {
         .io = o.io,
         .session_alloc = o.session_alloc,
         .ui_alloc = o.ui_alloc,
+        .gpa = o.gpa,
         .cfg = o.cfg,
         .store = o.store,
         .environ = o.environ,
@@ -1274,6 +1502,12 @@ pub fn run(o: Options) !u8 {
         ui.shared.interrupt.store(true, .release);
         ui.worker.?.join();
     };
+    // The `!command` job too: the flag stops its command (the executor
+    // polls it every 100 ms), then join before the frame is invalid.
+    defer if (ui.shell_running) {
+        ui.shared.interrupt.store(true, .release);
+        ui.shell_thread.?.join();
+    };
 
     var events: std.ArrayList(agent.Event) = .empty;
     var keys: std.ArrayList(Key) = .empty;
@@ -1311,14 +1545,14 @@ pub fn run(o: Options) !u8 {
             // one short write and the spinner never fights it. Busy with
             // no block on screen (a tool just ended) or with the menu
             // open: the whole block, here.
-            if (ui.busy) {
+            if (ui.running()) {
                 if (ui.live >= 2 and ui.menu_rows == 0) try ui.drawPromptInPlace() else if (ui.tty_out) try ui.drawStatus();
             } else try ui.drawPrompt();
             ui.dirty = false;
         }
         // The spinner: a tick that changes nothing (same frame, same
         // second) writes nothing at all.
-        if (ui.busy and ui.live > 0 and ui.tty_out) {
+        if (ui.running() and ui.live > 0 and ui.tty_out) {
             const now_ms = ui.now();
             if (now_ms - last_frame_ms >= 80) {
                 ui.frame += 1;
@@ -1326,9 +1560,9 @@ pub fn run(o: Options) !u8 {
                 last_frame_ms = now_ms;
             }
         }
-        if (ui.busy and !ui.raw_in) {
-            // Pipe mode has no poll to pace the loop while a turn runs;
-            // raw mode is paced by the stdin poll above.
+        if (ui.running() and !ui.raw_in) {
+            // Pipe mode has no poll to pace the loop while something
+            // runs; raw mode is paced by the stdin poll above.
             (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(15), .clock = .boot } }).sleep(o.io) catch {};
         }
     }

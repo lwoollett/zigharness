@@ -118,6 +118,20 @@ a `--- old / +++ new` diff for `edit`, the path and content for
 tall as that content, one line or fifty. `NO_COLOR` gives the same
 shape as plain text.
 
+A line starting with `!` runs in bash here — the session's cwd, the
+same executor and process-group handling as the `bash` tool — and its
+output prints dim, stdout then stderr, with a status line only when
+the exit was not clean (`exited with code 3`, `timed out`, `interrupted
+by user`). It is for you, not the model: nothing is added to the
+transcript, nothing is persisted, and `/cost` and the context gauge do
+not move. It runs while a turn is running too (never type-ahead): the
+output lands between the model's deltas and the reply goes on below
+it. One at a time — a second is refused — and `esc` interrupts it
+together with whatever else is running, since there is one interrupt
+flag. The output is capped at 4 MiB (the command is stopped and the
+line says so); the `bash` tool's 64 KB cap is unchanged. `  !ls` with a
+leading space is a prompt, as typed. `!` alone prints the usage.
+
 ```
 ❯ Read note.txt and tell me the secret word
 [tool read]
@@ -128,6 +142,9 @@ The secret word is pinecone.
 
 ❯ ⠋ thinking… (12s)
 ❯ /btw the fixtures are in ../zom
+❯ !ls fixtures
+fixtures/note.txt
+❯ ⠋ bash (2s)
 
 | key | |
 |---|---|
@@ -137,7 +154,8 @@ The secret word is pinecone.
 | `tab` | complete the highlighted slash command (`/` alone opens the menu) |
 | `ctrl+a` `ctrl+e` | start / end of line |
 | `ctrl+u` `ctrl+k` `ctrl+w` | clear line / kill to end / kill word |
-| `esc` / `ctrl+c` / `/stop` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk. `esc` closes the slash menu first if it is open; idle it clears the input |
+| `esc` / `ctrl+c` / `/stop` | interrupt what is running: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk. A `!command` and a turn running together are both interrupted. `esc` closes the slash menu first if it is open; idle it clears the input |
+| `!<command>` | run it in bash here; the output prints and is not sent to the model. Works mid-turn; one at a time |
 | `/btw <note>` | steer the running turn: the note reaches the model on its next call — the current round-trip is persisted first, the note follows it as a user message, and the turn continues. Tool calls the model had queued before the note are skipped and marked as such. When nothing is running the note is simply sent as the next prompt |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
 
