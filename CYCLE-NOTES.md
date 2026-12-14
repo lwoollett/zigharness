@@ -670,3 +670,82 @@ a pty backpressure e2e and an agent-join mock-LLM test in
 binary directly (or at least document the listen-mode masking) — a
 crashing suite must never look green. (b) Cycle 21 (c), cycle 22
 (a)–(e), cycle 23 (a)–(b), cycle 24 (a)–(b) still stand.
+
+## 2026-12-14 (cycle 27) — the prompt row stays under streaming text; `test-direct`; the gate stops skipping
+
+**What**: Operator feedback: typing while a reply streamed felt
+"disabled" and "janky". Cause, from a pty trace of the old binary: on
+every text delta `render(.text)` cleared the live block (status row +
+prompt row) and did not put it back until the stream paused, so the
+`❯` row was absent for the whole reply and keys went unechoed —
+typing looked disabled because the input row was not on screen. The
+jank was the spinner: every 80 ms tick erased and rewrote both rows.
+Now the block is redrawn under the text that just arrived (a delta
+that renders nothing, a held partial line, leaves it untouched), the
+two rows are rewritten independently — the tick touches only the
+status row, a keystroke only the prompt row — and a tick that changes
+neither the frame nor the second writes nothing. Also: `/btw <note>`
+with nothing running is sent as the next prompt instead of being
+refused with "nothing running". Second thread, the gate: `build.zig`
+ran the MCP echo server as a build step and set `ZIGHARNESS_MCP_ECHO`
+on that step, not on the test step, so the four MCP tests silently
+returned since 2026-12-10 (`d602e04`; four days — and the pty test
+from `eb68692` the same day would have too: both read the same
+variable); both helpers now fail when the binary is missing, the test step depends on the install step (both
+binaries are built by `zig build test` on a clean checkout), and
+`zig build test-direct` runs the test binary as a plain child whose
+own `All N tests passed.` and exit code are the gate (cycle 26 (a)).
+
+**Learned**: (1) Correction to cycle 26 (3): the Maker does count a
+runner crash (`crash_count`, and `isSuccess` treats it as failure);
+"failed command" under a green summary was the cached stderr of an
+earlier failed attempt replayed on a cache hit, not a crash being
+reported as success. The masking was real but lived elsewhere: in
+tests that `orelse return` when their fixtures are absent. (2) The
+test binary is not the only thing the pty tests run: they spawn
+`zig-out/bin/zigharness`, so `test-direct` without an edge to the
+install step tests whatever `zig build` last installed. That cost an
+hour: a mutation "passed" 3/3 because the mutated harness was never
+installed; the dump that ended it showed `nothing running — just type
+the message`, a string that existed in no source file on disk. Read
+the artifact's mtime, not the build summary's `compile test success`.
+(3) `zig build test`/`test-direct` cache the run: a green "nothing
+printed" after a mutation is a cache hit, not a pass. Rerun the binary
+by hand for a red proof, and show `compile test success` and the
+install line in the summary. (4) A pty test must wait for idle by
+quiescence (no bytes for 400 ms — an idle UI writes nothing, a turn
+ticks every 80 ms), not by a fixed sleep and not by matching prompt
+bytes: NO_COLOR drops the colour codes and the type-ahead is still in
+the buffer. A settle of 200 ms let `/btw` land while the turn was
+still winding down, as a steer, and the idle path went untested. (5)
+An in-place redraw needs an invariant for where the cursor rests; with
+"on the prompt row whenever the block is up", up/rewrite/down for the
+status row and plain rewrite for the prompt row are both correct by
+construction. (6) `git checkout -- <file>` in a shell chain, with
+uncommitted work, reverted the whole test file mid-session; rebuilt
+from the session's own edits. Never chain a checkout with other
+commands, and no `|| true` on it.
+
+**Tests**: new pty test "keys typed while a reply streams are echoed
+at once; /btw when idle is sent" against a `MockLlm.slow_text` reply
+(chunked, flushed per line, 1.5 s between the two lines): the prompt
+row is back under `line one` before any key, `❯ abc` is echoed while
+`line two` has not arrived, and after quiescence an idle `/btw` is
+echoed without `(queued)`/`nothing running` and the mock's second
+request body carries the note. Red on two mutations, each proven with
+`install zigharness success` in the summary: the old `nothing running`
+refusal (`never saw ❯ the second question`), and dropping the block
+redraw after text (`line two` arrived before the echo). 10/10 direct
+runs green. `zig build test` 70/70, exit 0; `test-direct` exit 0.
+
+**Next-cycle candidates**: (a) The operator's split: a one-line info
+row in the live block — cwd, model, the `/cost` context estimate —
+refreshed only when its content changes, truncated by priority on a
+narrow terminal. Git branch/dirty is a subprocess: its own change, off
+the UI thread, cached, refreshed at turn end, never on the tick. (b)
+An alt-screen layout was considered and declined: it needs a scrollback
+renderer and gives up native scrollback, selection and search. (c)
+`show_reasoning` clears the block and prints without a newline, so the
+prompt is absent while reasoning streams; same shape as this fix.
+(d) Cycle 21 (c), cycle 22 (a)–(e), cycle 23 (a)–(b), cycle 24 (a)–(b)
+still stand.
