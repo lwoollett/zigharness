@@ -5,13 +5,18 @@
 //! "No such file" and recover, not crash the loop.
 const std = @import("std");
 
-pub const max_read_bytes: usize = 64 * 1024;
+/// How much of a file `read` will load before paging. Large enough that
+/// source files and logs are read whole (the output cap below is what
+/// keeps a single result small); the edit/write cap follows it so a file
+/// `read` can show is one `edit` can touch.
+pub const max_read_bytes: usize = 16 * 1024 * 1024;
+/// Ceiling on one tool result fed back to the model; `read` pages within
+/// it and `bash` stops a command that floods it.
 pub const max_output_bytes: usize = 64 * 1024;
-/// Cap on what `edit` may load and what `write` will accept. `read` is
-/// bounded by max_read_bytes, but a model emitting an endless write (or
-/// an edit against a huge file) otherwise gets an unbounded allocation
-/// on a path where failure is invisible to the model.
-pub const max_edit_bytes: usize = 1024 * 1024;
+/// Cap on what `edit` may load and what `write` will accept: the read
+/// cap. A model emitting an endless write otherwise gets an unbounded
+/// allocation on a path where failure is invisible to it.
+pub const max_edit_bytes: usize = max_read_bytes;
 pub const default_bash_timeout_ms: i64 = 60_000;
 
 pub const Result = struct {
@@ -69,19 +74,91 @@ fn workDir(ctx: Context) std.Io.Dir {
     return std.Io.Dir.cwd().openDir(ctx.io, ctx.cwd, .{}) catch std.Io.Dir.cwd();
 }
 
+/// An error name in words the model can act on. Zig's identifier is
+/// kept (it is what the logs and tests say) with the usual cause here.
+pub fn explain(e: anyerror) []const u8 {
+    return switch (e) {
+        error.FileNotFound => "FileNotFound — no such file (relative paths resolve against the session directory)",
+        error.AccessDenied => "AccessDenied — permission denied",
+        error.IsDir => "IsDir — the path is a directory",
+        error.NotDir => "NotDir — a parent component is not a directory",
+        error.NameTooLong => "NameTooLong — the path or a component exceeds the filesystem limit",
+        error.NoSpaceLeft => "NoSpaceLeft — the disk is full",
+        error.ReadOnlyFileSystem => "ReadOnlyFileSystem — the filesystem is mounted read-only",
+        error.PathAlreadyExists => "PathAlreadyExists — it already exists",
+        error.SymLinkLoop => "SymLinkLoop — a symbolic link cycle",
+        error.FileBusy => "FileBusy — the file is locked or in use",
+        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => "fd quota exceeded — too many open files",
+        error.OutOfMemory => "OutOfMemory",
+        else => @errorName(e),
+    };
+}
+
 fn fail(ctx: Context, comptime fmt: []const u8, args: anytype) Result {
     const text = std.fmt.allocPrint(ctx.alloc, fmt, args) catch return .{ .text = "Out of memory.", .failed = true };
     return .{ .text = text, .failed = true };
 }
 
+/// Argument parsing for every tool. A failure carries a reason the model
+/// can act on — WHERE the JSON broke and WHAT is usually wrong there — so
+/// one retry fixes it. (`catch null` here used to collapse every parse
+/// failure, whatever its cause, into "Invalid arguments", which reads as
+/// the model's own mistake and invites blind retries.)
+pub fn ParsedArgs(comptime T: type) type {
+    return union(enum) {
+        ok: T,
+        bad: []const u8,
+        oom: void,
+    };
+}
+
 fn Args(comptime T: type) type {
     return struct {
-        fn parse(ctx: Context, json: []const u8) ?T {
-            return std.json.parseFromSliceLeaky(T, ctx.alloc, json, .{
+        fn parse(ctx: Context, json: []const u8) ParsedArgs(T) {
+            var diag = std.json.Diagnostics{};
+            var scanner = std.json.Scanner.initCompleteInput(ctx.alloc, json);
+            defer scanner.deinit();
+            scanner.enableDiagnostics(&diag);
+            const parsed = std.json.parseFromTokenSourceLeaky(T, ctx.alloc, &scanner, .{
                 .ignore_unknown_fields = true,
-            }) catch null;
+            }) catch |e| {
+                if (e == error.OutOfMemory) return .oom;
+                return .{ .bad = describeParseError(ctx.alloc, @errorName(e), json, diag.getByteOffset()) };
+            };
+            return .{ .ok = parsed };
+        }
+
+        /// `bad` as a failed Result; `oom` as the generic message.
+        fn failResult(ctx: Context, tool: []const u8, p: ParsedArgs(T)) Result {
+            return switch (p) {
+                .bad => |why| fail(ctx, "Invalid arguments for {s}: {s}", .{ tool, why }),
+                .oom => .{ .text = "Out of memory.", .failed = true },
+                .ok => unreachable,
+            };
         }
     };
+}
+
+/// A parse failure in words: the error, the byte it stopped at, the text
+/// around it, and the usual suspect for that error at that spot.
+fn describeParseError(alloc: std.mem.Allocator, err: []const u8, json: []const u8, byte_offset: u64) []const u8 {
+    const at: usize = @intCast(@min(byte_offset, json.len));
+    const ctx_lo = at -| 24;
+    const ctx_hi = @min(at + 16, json.len);
+    const hint: []const u8 = if (std.mem.eql(u8, err, "SyntaxError"))
+        (if (at < json.len and (json[at] == '\n' or json[at] == '\r' or json[at] == '\t'))
+            "a raw control character inside a string — escape newlines as \\n, tabs as \\t, quotes as \\\", backslashes as \\\\"
+        else if (at > 0 and json[at - 1] == '\\')
+            "a stray or incomplete backslash escape in a string"
+        else
+            "malformed JSON — check quotes, commas and brackets")
+    else if (std.mem.eql(u8, err, "MissingField"))
+        "a required field is absent"
+    else if (std.mem.eql(u8, err, "UnexpectedToken"))
+        "a field has the wrong JSON type (string vs number vs object?)"
+    else
+        "see the error name";
+    return std.fmt.allocPrint(alloc, "{s} at byte {d} of the arguments ({s}); text there: <<{s}>>", .{ err, at, hint, json[ctx_lo..ctx_hi] }) catch "unparseable arguments.";
 }
 
 // ---- read.
@@ -93,8 +170,10 @@ const ReadArgs = struct {
 };
 
 pub fn read(ctx: Context, args_json: []const u8) Result {
-    const a = Args(ReadArgs).parse(ctx, args_json) orelse
-        return .{ .text = "Invalid arguments for read.", .failed = true };
+    const a = switch (Args(ReadArgs).parse(ctx, args_json)) {
+        .ok => |v| v,
+        else => |p| return Args(ReadArgs).failResult(ctx, "read", p),
+    };
     if (a.offset < 1) return .{ .text = "offset must be >= 1.", .failed = true };
 
     var dir = workDir(ctx);
@@ -108,12 +187,12 @@ pub fn read(ctx: Context, args_json: []const u8) Result {
     // discarding what was read: `.limited` returns StreamTooLong with every
     // preceding byte gone, which left the model nothing to work with.
     const f = dir.openFile(ctx.io, a.path, .{}) catch |e|
-        return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) });
+        return fail(ctx, "Cannot read {s}: {s}", .{ a.path, explain(e) });
     defer f.close(ctx.io);
     var rbuf: [4096]u8 = undefined;
     var fr = f.reader(ctx.io, &rbuf);
     const data = fr.interface.readAllocShort(ctx.alloc, max_read_bytes + 1) catch |e|
-        return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) });
+        return fail(ctx, "Cannot read {s}: {s}", .{ a.path, explain(e) });
     defer ctx.alloc.free(data);
     const over_limit = data.len > max_read_bytes;
     const text: []const u8 = if (over_limit) data[0..max_read_bytes] else data;
@@ -167,8 +246,10 @@ const BashArgs = struct {
 };
 
 pub fn bash(ctx: Context, args_json: []const u8) Result {
-    const a = Args(BashArgs).parse(ctx, args_json) orelse
-        return .{ .text = "Invalid arguments for bash.", .failed = true };
+    const a = switch (Args(BashArgs).parse(ctx, args_json)) {
+        .ok => |v| v,
+        else => |p| return Args(BashArgs).failResult(ctx, "bash", p),
+    };
     const ms = std.math.clamp(a.timeout orelse default_bash_timeout_ms, 100, 600_000);
 
     var child = std.process.spawn(ctx.io, .{
@@ -180,7 +261,7 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
         // Own process group: an interrupt must take the whole tree, or
         // bash's children keep the pipes open and the read never ends.
         .pgid = 0,
-    }) catch |e| return fail(ctx, "bash failed to start: {s}", .{@errorName(e)});
+    }) catch |e| return fail(ctx, "bash failed to start: {s}", .{explain(e)});
     defer child.kill(ctx.io);
 
     var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
@@ -282,8 +363,10 @@ pub fn spliceEdit(alloc: std.mem.Allocator, data: []const u8, old_text: []const 
 }
 
 pub fn edit(ctx: Context, args_json: []const u8) Result {
-    const a = Args(EditArgs).parse(ctx, args_json) orelse
-        return .{ .text = "Invalid arguments for edit.", .failed = true };
+    const a = switch (Args(EditArgs).parse(ctx, args_json)) {
+        .ok => |v| v,
+        else => |p| return Args(EditArgs).failResult(ctx, "edit", p),
+    };
     if (a.oldText.len == 0) return .{ .text = "oldText must not be empty.", .failed = true };
 
     var dir = workDir(ctx);
@@ -292,7 +375,7 @@ pub fn edit(ctx: Context, args_json: []const u8) Result {
         // .limited is "read up to the limit; more remains -> error":
         // StreamTooLong is how an over-limit file reports itself.
         error.StreamTooLong => return fail(ctx, "Cannot edit {s}: file exceeds the {d}-byte edit limit; rewrite it with bash instead.", .{ a.path, max_edit_bytes }),
-        else => return fail(ctx, "Cannot read {s}: {s}", .{ a.path, @errorName(e) }),
+        else => return fail(ctx, "Cannot read {s}: {s}", .{ a.path, explain(e) }),
     };
     defer ctx.alloc.free(data);
 
@@ -304,7 +387,7 @@ pub fn edit(ctx: Context, args_json: []const u8) Result {
     defer ctx.alloc.free(out);
 
     dir.writeFile(ctx.io, .{ .sub_path = a.path, .data = out }) catch |e|
-        return fail(ctx, "Cannot write {s}: {s}", .{ a.path, @errorName(e) });
+        return fail(ctx, "Cannot write {s}: {s}", .{ a.path, explain(e) });
     return .{ .text = std.fmt.allocPrint(ctx.alloc, "Edited {s}.", .{a.path}) catch "Edited." };
 }
 
@@ -316,8 +399,10 @@ const WriteArgs = struct {
 };
 
 pub fn write(ctx: Context, args_json: []const u8) Result {
-    const a = Args(WriteArgs).parse(ctx, args_json) orelse
-        return .{ .text = "Invalid arguments for write.", .failed = true };
+    const a = switch (Args(WriteArgs).parse(ctx, args_json)) {
+        .ok => |v| v,
+        else => |p| return Args(WriteArgs).failResult(ctx, "write", p),
+    };
     if (a.content.len > max_edit_bytes) return fail(ctx, "write refused: content is {d} bytes, over the {d}-byte limit; write it in pieces or with bash.", .{ a.content.len, max_edit_bytes });
 
     var dir = workDir(ctx);
@@ -327,11 +412,11 @@ pub fn write(ctx: Context, args_json: []const u8) Result {
     if (std.fs.path.dirname(a.path)) |parent| {
         dir.createDirPath(ctx.io, parent) catch |e| switch (e) {
             error.PathAlreadyExists => {},
-            else => return fail(ctx, "Cannot create directory {s}: {s}", .{ parent, @errorName(e) }),
+            else => return fail(ctx, "Cannot create directory {s}: {s}", .{ parent, explain(e) }),
         };
     }
 
     dir.writeFile(ctx.io, .{ .sub_path = a.path, .data = a.content }) catch |e|
-        return fail(ctx, "Cannot write {s}: {s}", .{ a.path, @errorName(e) });
+        return fail(ctx, "Cannot write {s}: {s}", .{ a.path, explain(e) });
     return .{ .text = std.fmt.allocPrint(ctx.alloc, "Wrote {d} bytes to {s}.", .{ a.content.len, a.path }) catch "Wrote." };
 }

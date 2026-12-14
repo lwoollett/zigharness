@@ -499,16 +499,19 @@ test "read: an over-limit file returns its head with a marker instead of refusin
     // content; now the model gets the head, bounded, and an honest way on.
     const r = tools.read(ctx, "{\"path\":\"big.txt\"}");
     try testing.expect(!r.failed);
-    try testing.expect(std.mem.startsWith(u8, r.text, "   1  0123456789abcdef\n"));
-    try testing.expect(std.mem.indexOf(u8, r.text, "file exceeds the 65536-byte read limit") != null);
-    try testing.expect(std.mem.indexOf(u8, r.text, "tail -c +65537 big.txt") != null);
+    // Line 1 first, gutter width aside (it grows with the line count).
+    try testing.expect(std.mem.endsWith(u8, r.text[0..std.mem.indexOfScalar(u8, r.text, '\n').?], "1  0123456789abcdef"));
+    try testing.expect(std.mem.indexOf(u8, r.text, try std.fmt.allocPrint(a, "file exceeds the {d}-byte read limit", .{tools.max_read_bytes})) != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, try std.fmt.allocPrint(a, "tail -c +{d} big.txt", .{tools.max_read_bytes + 1})) != null);
     try testing.expect(r.text.len < tools.max_output_bytes + 1024);
 
     // offset re-reads from byte 0, so it cannot reach past the cap: the
-    // error says so instead of pretending the file ends there.
-    const past = tools.read(ctx, "{\"path\":\"big.txt\",\"offset\":100000}");
+    // error says so instead of pretending the file ends there. (The cap
+    // is big, so ask for a line far beyond what any cap would hold.)
+    const past = tools.read(ctx, "{\"path\":\"big.txt\",\"offset\":100000000}");
     try testing.expect(past.failed);
     try testing.expect(std.mem.indexOf(u8, past.text, "lines read") != null);
+    try testing.expect(std.mem.indexOf(u8, past.text, "tail -c +") != null);
 
     // A file exactly at the cap is whole, no marker.
     const exact = try a.alloc(u8, tools.max_read_bytes);
