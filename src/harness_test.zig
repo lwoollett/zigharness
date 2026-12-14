@@ -1334,6 +1334,52 @@ test "bash: exit code, stdout and stderr; interrupt kills the whole process grou
     try testing.expect(std.mem.indexOf(u8, slow.text, "timed out") != null);
 }
 
+test "runShell: the streams come back apart, with the exit status; the output cap is the context's" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = "." };
+
+    const ok = try tools.runShell(ctx, "echo out; echo err >&2");
+    try testing.expectEqualStrings("out\n", ok.stdout);
+    try testing.expectEqualStrings("err\n", ok.stderr);
+    try testing.expect(ok.stopped == null);
+    try testing.expect(!ok.failed);
+    try testing.expectEqualStrings("exited with code 0", ok.term_text);
+
+    const bad = try tools.runShell(ctx, "echo o; exit 3");
+    try testing.expect(bad.failed);
+    try testing.expectEqualStrings("exited with code 3", bad.term_text);
+
+    // `bash`'s text is what it was: the same executor, formatted for the
+    // model (a regression on the split).
+    const tool = tools.bash(ctx, "{\"command\":\"echo out; echo err >&2; exit 3\"}");
+    try testing.expect(tool.failed);
+    try testing.expectEqualStrings("exit: exited with code 3\n--- stdout ---\nout\n--- stderr ---\nerr\n", tool.text);
+    const clean = tools.bash(ctx, "{\"command\":\"printf hi\"}");
+    try testing.expect(!clean.failed);
+    try testing.expectEqualStrings("exit: exited with code 0\n--- stdout ---\nhi\n", clean.text);
+    // The spawn failure is still a failed result, not an error.
+    const nostart = tools.bash(.{ .alloc = a, .io = io, .cwd = "/no/such/dir" }, "{\"command\":\"echo x\"}");
+    try testing.expect(nostart.failed);
+    try testing.expect(std.mem.startsWith(u8, nostart.text, "bash failed to start"));
+
+    // The cap is the context's: a small one stops a flooding command
+    // with the limit line, and whatever it printed first is kept.
+    const capped = try tools.runShell(.{ .alloc = a, .io = io, .cwd = ".", .max_output_bytes = 4096 }, "echo first; yes | head -c 200000");
+    try testing.expect(capped.failed);
+    try testing.expectEqualStrings("output limit exceeded", capped.stopped.?);
+    try testing.expectEqualStrings("output limit exceeded", capped.term_text);
+    try testing.expect(std.mem.startsWith(u8, capped.stdout, "first\ny\n"));
+    try testing.expect(capped.stdout.len <= 8192);
+
+    // The default cap still stops the model's own tool path.
+    const tool_capped = tools.bash(ctx, "{\"command\":\"yes | head -c 200000\"}");
+    try testing.expect(tool_capped.failed);
+    try testing.expect(std.mem.indexOf(u8, tool_capped.text, "exit: output limit exceeded\n") != null);
+}
+
 // ---- mcp.zig: integration against the built echo server
 
 /// Path of the mcp-echo-server binary, set by build.zig for the test

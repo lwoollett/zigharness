@@ -33,6 +33,11 @@ pub const Context = struct {
     cwd: []const u8,
     /// Polled while a command runs; set to cut it short.
     interrupt: ?*std.atomic.Value(bool) = null,
+    /// Output a `bash` command may produce on either stream before it
+    /// is stopped ("output limit exceeded"). The default is the cap on
+    /// what is fed back to the model; the TUI's `!command` path, whose
+    /// output only goes to the screen, raises it.
+    max_output_bytes: usize = max_output_bytes,
 };
 
 // ---- Tool schemas (JSON Schema for the arguments object).
@@ -314,6 +319,22 @@ pub fn read(ctx: Context, args_json: []const u8) Result {
 
 // ---- bash.
 
+/// A command's outcome in pieces, so a caller can present the streams
+/// its own way. `term_text` is the `exit: …` line's tail: the reason a
+/// command was cut short (`stopped`), else the process's exit status.
+pub const ShellRun = struct {
+    stdout: []const u8,
+    stderr: []const u8,
+    /// Set when the command was cut short: "timed out", "interrupted by
+    /// user", "output limit exceeded".
+    stopped: ?[]const u8,
+    /// `exited with code N`, `signal N`, … (a `Term` formatted), or the
+    /// stop reason when `stopped` is set.
+    term_text: []const u8,
+    /// The command did not finish cleanly: stopped, or a failing status.
+    failed: bool,
+};
+
 const BashArgs = struct {
     command: []const u8,
     timeout: ?i64 = null,
@@ -325,9 +346,37 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
         else => |p| return Args(BashArgs).failResult(ctx, "bash", p),
     };
     const ms = std.math.clamp(a.timeout orelse default_bash_timeout_ms, 100, 600_000);
+    const run = runShellMs(ctx, a.command, ms) catch |e|
+        return fail(ctx, "bash failed to start: {s}", .{explain(e)});
 
-    var child = std.process.spawn(ctx.io, .{
-        .argv = &.{ "bash", "-c", a.command },
+    var aw: std.Io.Writer.Allocating = .init(ctx.alloc);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    w.print("exit: {s}\n", .{run.term_text}) catch {};
+    if (run.stdout.len > 0) {
+        w.writeAll("--- stdout ---\n") catch {};
+        w.writeAll(run.stdout) catch {};
+        if (run.stdout[run.stdout.len - 1] != '\n') w.writeByte('\n') catch {};
+    }
+    if (run.stderr.len > 0) {
+        w.writeAll("--- stderr ---\n") catch {};
+        w.writeAll(run.stderr) catch {};
+        if (run.stderr[run.stderr.len - 1] != '\n') w.writeByte('\n') catch {};
+    }
+    return .{ .text = aw.toOwnedSlice() catch "Out of memory.", .failed = run.failed };
+}
+
+/// Run one shell line in the session cwd — the same executor the `bash`
+/// tool uses, with the tool's default timeout — for a caller that shows
+/// the output itself (the TUI's `!command`). Everything it returns is
+/// allocated from `ctx.alloc`.
+pub fn runShell(ctx: Context, command: []const u8) !ShellRun {
+    return runShellMs(ctx, command, default_bash_timeout_ms);
+}
+
+fn runShellMs(ctx: Context, command: []const u8, ms: i64) !ShellRun {
+    var child = try std.process.spawn(ctx.io, .{
+        .argv = &.{ "bash", "-c", command },
         .cwd = .{ .path = ctx.cwd },
         .stdin = .ignore,
         .stdout = .pipe,
@@ -335,7 +384,7 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
         // Own process group: an interrupt must take the whole tree, or
         // bash's children keep the pipes open and the read never ends.
         .pgid = 0,
-    }) catch |e| return fail(ctx, "bash failed to start: {s}", .{explain(e)});
+    });
     defer child.kill(ctx.io);
 
     var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
@@ -367,7 +416,7 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
             else => break,
         };
         idle_ms = 0;
-        if (mr.reader(0).buffered().len > max_output_bytes or mr.reader(1).buffered().len > max_output_bytes) {
+        if (mr.reader(0).buffered().len > ctx.max_output_bytes or mr.reader(1).buffered().len > ctx.max_output_bytes) {
             stopped = "output limit exceeded";
             break;
         }
@@ -377,32 +426,17 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
     const term = child.wait(ctx.io) catch std.process.Child.Term{ .unknown = 0 };
     const stdout = mr.toOwnedSlice(0) catch "";
     const stderr = mr.toOwnedSlice(1) catch "";
-    defer ctx.alloc.free(stdout);
-    defer ctx.alloc.free(stderr);
+    errdefer ctx.alloc.free(stdout);
+    errdefer ctx.alloc.free(stderr);
 
-    var aw: std.Io.Writer.Allocating = .init(ctx.alloc);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-    w.writeAll("exit: ") catch {};
-    if (stopped) |why| {
-        w.print("{s}", .{why}) catch {};
-    } else {
-        // Term.format, not "{t}": the tag name alone drops the exit code the
-        // model needs to tell success from failure.
-        term.format(w) catch {};
-    }
-    w.writeByte('\n') catch {};
-    if (stdout.len > 0) {
-        w.writeAll("--- stdout ---\n") catch {};
-        w.writeAll(stdout) catch {};
-        if (stdout[stdout.len - 1] != '\n') w.writeByte('\n') catch {};
-    }
-    if (stderr.len > 0) {
-        w.writeAll("--- stderr ---\n") catch {};
-        w.writeAll(stderr) catch {};
-        if (stderr[stderr.len - 1] != '\n') w.writeByte('\n') catch {};
-    }
-    return .{ .text = aw.toOwnedSlice() catch "Out of memory.", .failed = stopped != null or !term.success() };
+    if (stopped) |why| return .{ .stdout = stdout, .stderr = stderr, .stopped = why, .term_text = why, .failed = true };
+    // Term.format, not "{t}": the tag name alone drops the exit code the
+    // model needs to tell success from failure.
+    var tw: std.Io.Writer.Allocating = .init(ctx.alloc);
+    errdefer tw.deinit();
+    try term.format(&tw.writer);
+    const term_text = try tw.toOwnedSlice();
+    return .{ .stdout = stdout, .stderr = stderr, .stopped = null, .term_text = term_text, .failed = !term.success() };
 }
 
 /// SIGKILL the child's whole process group: it was spawned with pgid 0,
