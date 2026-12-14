@@ -24,6 +24,7 @@ pub const ansi = struct {
     pub const bold = "\x1b[1m";
     pub const dim = "\x1b[2m";
     pub const red = "\x1b[31m";
+    pub const yellow = "\x1b[33m";
     pub const magenta = "\x1b[35m";
     /// Erase from the cursor to the end of the line, then return to column 0.
     pub const clear_line = "\r\x1b[K";
@@ -43,6 +44,8 @@ pub const Key = union(enum) {
     alt_enter,
     backspace,
     delete,
+    /// Tab: the slash menu's complete key.
+    tab,
     left,
     right,
     home,
@@ -156,7 +159,11 @@ pub const KeyDecoder = struct {
                 try out.append(alloc, .backspace);
                 return 1;
             },
-            0x01...0x07, 0x09, 0x0b...0x0c, 0x0e...0x1a => {
+            '\t' => {
+                try out.append(alloc, .tab);
+                return 1;
+            },
+            0x01...0x07, 0x0b...0x0c, 0x0e...0x1a => {
                 try out.append(alloc, .{ .ctrl = b[0] + 'a' - 1 });
                 return 1;
             },
@@ -340,6 +347,18 @@ pub fn writeWindowed(w: *std.Io.Writer, buf: []const u8, start_col: usize, max_c
         col += 1;
     }
     return written;
+}
+
+/// The first `max_cols` code points of `buf` (a prefix that fits a
+/// column budget without splitting a code point).
+pub fn cutColumns(buf: []const u8, max_cols: usize) []const u8 {
+    var i: usize = 0;
+    var col: usize = 0;
+    while (i < buf.len and col < max_cols) {
+        i = nextStart(buf, i);
+        col += 1;
+    }
+    return buf[0..i];
 }
 
 // ---- terminal mode ------------------------------------------------------

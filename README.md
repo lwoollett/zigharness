@@ -87,6 +87,17 @@ changes is rewritten: the spinner tick touches the status row alone,
 a keystroke the prompt row alone, and the cursor always returns to
 where you are in the input — never to the chevron.
 
+An info bar sits under the prompt, right-aligned and dim: a ten-cell
+gauge of the context window in use — the same estimate `/cost` reports
+— with `used/window` and the percentage, yellow past 75% and red past
+90%. It is redrawn with the prompt block as the transcript grows.
+
+Typing `/` opens a menu of the slash commands under the bar, filtered
+as you type; `↑`/`↓` move the highlight, `tab` completes the highlighted
+name (`enter` completes the ones that take an argument — `resume`,
+`model`, `skill`, `btw` — and runs the rest), `esc` closes the menu and
+leaves the text. `↑` on an empty line opens it too.
+
 Assistant replies are rendered as markdown when stdout is a terminal:
 headings, fenced and indented code (a dim `│` bar, body verbatim),
 lists, quotes, rules, and inline `code`, **bold** and *italic*.
@@ -122,15 +133,18 @@ The secret word is pinecone.
 |---|---|
 | `enter` | submit |
 | `alt+enter` / `ctrl+j` | newline inside the prompt |
-| `↑` / `↓` | prompt history |
+| `↑` / `↓` | prompt history; with the slash menu open, move its highlight (`↓` off the end closes it) |
+| `tab` | complete the highlighted slash command (`/` alone opens the menu) |
 | `ctrl+a` `ctrl+e` | start / end of line |
 | `ctrl+u` `ctrl+k` `ctrl+w` | clear line / kill to end / kill word |
-| `esc` / `ctrl+c` / `/stop` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk |
+| `esc` / `ctrl+c` / `/stop` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk. `esc` closes the slash menu first if it is open; idle it clears the input |
 | `/btw <note>` | steer the running turn: the note reaches the model on its next call — the current round-trip is persisted first, the note follows it as a user message, and the turn continues. Tool calls the model had queued before the note are skipped and marked as such. When nothing is running the note is simply sent as the next prompt |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
 
-`/new` `/resume N` `/list` `/model [name]` `/cost` `/conventions` `/skills`
-`/skill <name>` `/btw <note>` `/stop` `/help` `/quit`. `/model` alone shows the model; with a
+The slash commands, as the menu lists them: `/new` `/resume N` `/list`
+`/model [name]` `/cost` `/btw <note>` `/stop` `/skills` `/skill <name>`
+`/conventions` `/help` `/quit` (aliases `/exit` `/q` `/agents` complete
+too). `/model` alone shows the model; with a
 name it switches mid-session, applies from the next turn and is stored on
 the session so a resume keeps it. `ctrl+r` shows or hides the model's
 reasoning as it streams.

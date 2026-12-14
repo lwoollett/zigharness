@@ -489,6 +489,128 @@ test "windowing counts code points and follows the cursor" {
     var aw2: std.Io.Writer.Allocating = .init(a);
     _ = try term.writeWindowed(&aw2.writer, "a\nb", 0, 10);
     try testing.expectEqualStrings("a⏎b", aw2.written());
+
+    // A prefix cut on a code point, never mid-sequence.
+    try testing.expectEqualStrings("a·b", term.cutColumns("a\xc2\xb7bc", 3));
+    try testing.expectEqualStrings("a", term.cutColumns("a\xc2\xb7bc", 1));
+    try testing.expectEqualStrings("", term.cutColumns("abc", 0));
+    try testing.expectEqualStrings("abc", term.cutColumns("abc", 99));
+}
+
+test "KeyDecoder: tab is its own key, not ctrl-i" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dec = term.KeyDecoder{};
+    defer dec.deinit(a);
+    var keys: std.ArrayList(term.Key) = .empty;
+    defer freeKeys(a, &keys);
+    try decode(a, &dec, &keys, &.{"a\tb"});
+    try testing.expectEqual(@as(usize, 3), keys.items.len);
+    try testing.expectEqual(term.Key.tab, keys.items[1]);
+}
+
+// ---- tui.zig: the slash menu and the info bar (pure state; the pty
+// tests below drive the real keys)
+
+test "Picker: prefix filter (case-insensitive), ↑/↓ wrap, dismiss stays until the text changes" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = tui.Picker{};
+    defer p.deinit(a);
+
+    try p.filter(a, "");
+    try testing.expect(p.open);
+    try testing.expectEqual(tui.slash_commands.len, p.matches.items.len);
+    try testing.expectEqualStrings("new", p.selected().?.name);
+
+    try p.filter(a, "s");
+    try testing.expectEqual(@as(usize, 3), p.matches.items.len); // stop, skills, skill
+    p.down();
+    try testing.expectEqualStrings("skills", p.selected().?.name);
+    p.down();
+    try testing.expectEqualStrings("skill", p.selected().?.name);
+    p.down();
+    try testing.expectEqualStrings("stop", p.selected().?.name); // wraps
+    p.up();
+    try testing.expectEqualStrings("skill", p.selected().?.name);
+
+    // Narrowing the text keeps the highlight on the entry still matched.
+    try p.filter(a, "sk");
+    try testing.expectEqualStrings("skill", p.selected().?.name);
+    try p.filter(a, "skillx");
+    try testing.expect(!p.open);
+
+    // Dismissed: the same query leaves it closed; a new one reopens.
+    try p.filter(a, "c");
+    try testing.expect(p.open);
+    p.dismiss();
+    try p.filter(a, "c");
+    try testing.expect(!p.open);
+    try p.filter(a, "co");
+    try testing.expect(p.open);
+    try testing.expectEqual(@as(usize, 2), p.matches.items.len); // cost, conventions
+    // A match out of range closes too.
+    try p.filter(a, "resume 7");
+    try testing.expect(!p.open);
+}
+
+test "Picker.isCommand: names and aliases, exact only" {
+    try testing.expect(tui.Picker.isCommand("quit"));
+    try testing.expect(tui.Picker.isCommand("exit"));
+    try testing.expect(tui.Picker.isCommand("q"));
+    try testing.expect(tui.Picker.isCommand("agents"));
+    try testing.expect(tui.Picker.isCommand("BTW"));
+    try testing.expect(!tui.Picker.isCommand("res"));
+    try testing.expect(!tui.Picker.isCommand(""));
+    try testing.expect(!tui.Picker.isCommand("quits"));
+}
+
+test "context bar: a ten-cell gauge, compact counts, warn past 75% and hot past 90%" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try tui.contextBar(&aw.writer, 0, 128_000, .{ .dim = "<d>", .warn = "<w>", .hot = "<h>", .reset = "<r>" });
+    try testing.expectEqualStrings("<d>ctx ▏          0/128k 0%<r>", aw.written());
+
+    // Half full: five solid cells, the sixth empty; the dim colour.
+    var aw2: std.Io.Writer.Allocating = .init(a);
+    try tui.contextBar(&aw2.writer, 64_000, 128_000, .{ .dim = "<d>", .warn = "<w>", .hot = "<h>", .reset = "<r>" });
+    try testing.expectEqualStrings("<d>ctx █████      64k/128k 50%<r>", aw2.written());
+
+    // A partial cell: 0.3 of a cell is the third block.
+    var aw3: std.Io.Writer.Allocating = .init(a);
+    try tui.contextBar(&aw3.writer, 3_840, 128_000, .{});
+    try testing.expectEqualStrings("ctx ▍          3.8k/128k 3%", aw3.written());
+
+    var aw4: std.Io.Writer.Allocating = .init(a);
+    try tui.contextBar(&aw4.writer, 100_000, 128_000, .{ .dim = "<d>", .warn = "<w>", .hot = "<h>", .reset = "<r>" });
+    try testing.expect(std.mem.startsWith(u8, aw4.written(), "<w>ctx ")); // 78%
+    var aw5: std.Io.Writer.Allocating = .init(a);
+    try tui.contextBar(&aw5.writer, 120_000, 128_000, .{ .dim = "<d>", .warn = "<w>", .hot = "<h>", .reset = "<r>" });
+    try testing.expect(std.mem.startsWith(u8, aw5.written(), "<h>ctx ")); // 93%
+    // Over the window: full bar, capped at 100%, never a divide by zero.
+    var aw6: std.Io.Writer.Allocating = .init(a);
+    try tui.contextBar(&aw6.writer, 200_000, 128_000, .{});
+    try testing.expect(std.mem.endsWith(u8, aw6.written(), "██████████ 200k/128k 100%"));
+    var aw7: std.Io.Writer.Allocating = .init(a);
+    try tui.contextBar(&aw7.writer, 5, 0, .{});
+    try testing.expect(std.mem.endsWith(u8, aw7.written(), "5/0 0%"));
+
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("999", tui.shortCount(&buf, 999));
+    try testing.expectEqualStrings("1.0k", tui.shortCount(&buf, 1000));
+    try testing.expectEqualStrings("1.2k", tui.shortCount(&buf, 1234));
+    try testing.expectEqualStrings("3.8k", tui.shortCount(&buf, 3840));
+    try testing.expectEqualStrings("9.9k", tui.shortCount(&buf, 9949));
+    try testing.expectEqualStrings("10k", tui.shortCount(&buf, 9950));
+    try testing.expectEqualStrings("12k", tui.shortCount(&buf, 12_300));
+    try testing.expectEqualStrings("128k", tui.shortCount(&buf, 128_000));
+    try testing.expectEqualStrings("999k", tui.shortCount(&buf, 999_400));
+    try testing.expectEqualStrings("1000k", tui.shortCount(&buf, 999_600));
 }
 
 // ---- tools.zig: the session directory
@@ -1440,6 +1562,32 @@ fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) bool {
     return true;
 }
 
+/// `writeAllFd` on a non-blocking pty master: on EAGAIN the tty's
+/// input side is full because the child is not reading, most likely
+/// because its output side is full — so drain while waiting, or both
+/// ends block on each other. Bounded by the caller's patience.
+fn writeAllDraining(a: std.mem.Allocator, master: std.posix.fd_t, bytes: []const u8, out: *std.ArrayList(u8)) bool {
+    var off: usize = 0;
+    var rounds: usize = 0;
+    while (off < bytes.len) {
+        const n = std.c.write(master, bytes[off..].ptr, bytes.len - off);
+        if (n < 0) {
+            switch (std.posix.errno(@as(isize, -1))) {
+                std.posix.E.AGAIN => {
+                    if (rounds >= 400) return false; // 20 s
+                    rounds += 1;
+                    _ = drainPty(a, master, out, 50);
+                    continue;
+                },
+                else => return false,
+            }
+        }
+        if (n == 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
 /// Read whatever the pty has within `timeout_ms`, accumulating into
 /// `out`. EOF (the child is gone) is reported, not treated as an error.
 fn drainPty(a: std.mem.Allocator, fd: std.posix.fd_t, out: *std.ArrayList(u8), timeout_ms: i32) PtyRead {
@@ -1477,6 +1625,14 @@ test "tui: a pty full of unread output blocks the writer, it does not fail" {
     var slave: c_int = undefined;
     try testing.expectEqual(@as(c_int, 0), openpty(&master, &slave, null, null, null));
     defer _ = std.c.close(master);
+    // The master never blocks on a write: with the child blocked on its
+    // own full output side, a blocked write here is a deadlock. On
+    // EAGAIN the loops below drain and retry.
+    // (the status flags are a packed struct on macOS, an int on Linux)
+    const master_flags: u32 = @bitCast(@as(i32, std.c.fcntl(master, std.posix.F.GETFL, @as(c_int, 0))));
+    var flags: std.posix.O = @bitCast(master_flags);
+    flags.NONBLOCK = true;
+    _ = std.c.fcntl(master, std.posix.F.SETFL, @as(c_int, @bitCast(@as(u32, @bitCast(flags)))));
     const tty = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
 
     var env = procMap(a);
@@ -1528,7 +1684,7 @@ test "tui: a pty full of unread output blocks the writer, it does not fail" {
         }
         _ = drainPty(a, master, &out, 0);
     }
-    if (!writeAllFd(master, "\r")) return error.PtyWriteFailed;
+    if (!writeAllDraining(a, master, "\r", &out)) return error.PtyWriteFailed;
 
     // The submit echo is now writing into a pty nobody drains: it must
     // wait for the reader, then complete as we drain. Ask it to quit
@@ -1540,7 +1696,7 @@ test "tui: a pty full of unread output blocks the writer, it does not fail" {
         const d = drainPty(a, master, &out, 50);
         if (d.eof) break;
         if (!quit_sent and out.items.len > line.len / 2) {
-            if (!writeAllFd(master, "/quit\r")) return error.PtyWriteFailed;
+            if (!writeAllDraining(a, master, "/quit\r", &out)) return error.PtyWriteFailed;
             quit_sent = true;
             continue;
         }
@@ -1548,7 +1704,7 @@ test "tui: a pty full of unread output blocks the writer, it does not fail" {
         // stdout drains; re-send so it cannot be starved (Linux pty
         // buffers are smaller than macOS — cycles 26-28 hung here).
         if (quit_sent and rounds % 20 == 19 and resend < 5) {
-            if (!writeAllFd(master, "/quit\r")) return error.PtyWriteFailed;
+            if (!writeAllDraining(a, master, "/quit\r", &out)) return error.PtyWriteFailed;
             resend += 1;
         }
     } else return error.TestChildDidNotExit;
@@ -1573,6 +1729,8 @@ const PtyTui = struct {
     master: std.posix.fd_t,
     out: std.ArrayList(u8) = .empty,
     home: std.testing.TmpDir,
+    /// `finish` or `abort` ran: the fds and the child are accounted for.
+    done: bool = false,
 
     fn spawn(a: std.mem.Allocator, io: std.Io, base_url: []const u8) !PtyTui {
         const bin = try harnessBin(a);
@@ -1662,6 +1820,8 @@ const PtyTui = struct {
 
     /// Quit and reap; the exit status must be clean.
     fn finish(self: *PtyTui, a: std.mem.Allocator, io: std.Io) !void {
+        // Its own defers clean up on every path; `abort` must not repeat.
+        self.done = true;
         defer _ = std.c.close(self.master);
         defer self.home.cleanup();
         try self.send("/quit\r");
@@ -1686,6 +1846,17 @@ const PtyTui = struct {
             else => return error.TestUnexpectedTerm,
         }
     }
+
+    /// Cleanup for a test that failed before `finish`: kill the child
+    /// (a no-op once reaped) and drop the pty and the home. Safe to
+    /// defer right after `spawn`; `finish` marks itself done.
+    fn abort(self: *PtyTui, io: std.Io) void {
+        if (self.done) return;
+        self.child.kill(io);
+        _ = std.c.close(self.master);
+        self.home.cleanup();
+        self.done = true;
+    }
 };
 
 test "tui: keys typed while a reply streams are echoed at once; /btw when idle is sent" {
@@ -1704,6 +1875,7 @@ test "tui: keys typed while a reply streams are echoed at once; /btw when idle i
     }
 
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
     try tui_pty.send("hello\r");
 
     // The first line is on screen and the stream is then held open for
@@ -1768,6 +1940,7 @@ test "tui: the cursor returns to the input, not the chevron, after a spinner tic
     }
 
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
     try tui_pty.send("hello\r");
     // Mid-reply, with the stream held open for MockLlm.pause_ms: the
     // live block (status row over the prompt row) is on screen.
@@ -1809,6 +1982,110 @@ test "tui: the cursor returns to the input, not the chevron, after a spinner tic
     tui_pty.settle(a, 5);
     try tui_pty.expectQuiet(a, 400);
     try tui_pty.finish(a, io);
+}
+
+test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves in place, tab completes, esc closes" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var mock = try MockLlm.start(io);
+    mock.reply = .slow_text;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
+
+    // The info bar sits under the idle prompt: the context gauge at
+    // zero, the window size, and the cursor parked back on the input.
+    try tui_pty.expect(a, "ctx ▏          0/128k 0%", 10);
+
+    // ↑ on an empty line opens the menu: every command is listed, the
+    // first one highlighted, and the input reads `/`.
+    const before_menu = tui_pty.out.items.len;
+    try tui_pty.send("\x1b[A");
+    try tui_pty.expect(a, "● new ", 20);
+    for (tui.slash_commands) |c| try tui_pty.expect(a, c.name, 5);
+    try tui_pty.expect(a, "❯ /", 5);
+    const menu_at = std.mem.indexOfPos(u8, tui_pty.out.items, before_menu, "● new ").?;
+    // The rows end with the cursor back on the prompt row, after the `/`.
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[menu_at..], "\x1b[4G") != null);
+
+    // ↓ moves the highlight in place: no erase of the block (a full
+    // repaint would start with the cursor stepping down through the
+    // live rows to clear them), just down to the rows, a rewrite, and
+    // back up.
+    const before_down = tui_pty.out.items.len;
+    try tui_pty.send("\x1b[B");
+    try tui_pty.expect(a, "● resume", 20);
+    const down_out = tui_pty.out.items[before_down..];
+    try testing.expect(std.mem.startsWith(u8, down_out, "\x1b[1B\x1b[1B"));
+    try testing.expect(std.mem.indexOf(u8, down_out, "● new ") == null);
+    // The menu is still 12 rows on screen: the cursor comes back up
+    // over the bar and all of them.
+    try testing.expect(std.mem.indexOf(u8, down_out, "\x1b[1A\x1b[1A\x1b[1A\x1b[1A") != null);
+
+    // esc closes the menu and leaves the `/`; ↑ reopens it.
+    try tui_pty.send("\x1b");
+    try tui_pty.expectQuiet(a, 400);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_down..], "● resume") != null);
+    const after_esc = tui_pty.out.items.len;
+    try tui_pty.send("\x1b[A");
+    try tui_pty.expect(a, "● new ", 20);
+
+    // Typing filters: `/co` leaves cost and conventions, cost on top.
+    try tui_pty.send("co");
+    try tui_pty.expect(a, "● cost ", 20);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[after_esc..], "● conventions") == null);
+    // tab completes the highlighted name and closes the menu.
+    try tui_pty.send("\t");
+    try tui_pty.expect(a, "❯ /cost", 20);
+    try tui_pty.expectQuiet(a, 400);
+    // Enter runs it: /cost prints its line and the prompt comes back
+    // with the bar under it.
+    try tui_pty.send("\r");
+    try tui_pty.expect(a, "calls 0 · prompt 0 · completion 0 · total 0 tokens", 40);
+
+    // Enter on a prefix takes the highlighted entry and runs the
+    // completed command: `/li` is `/list`, not "unknown command".
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.send("/new\r");
+    try tui_pty.expect(a, " created", 40); // a fresh session (the startup one is #1)
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.send("/li\r");
+    try tui_pty.expect(a, "  0 turns  ", 40); // the one session, listed
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "unknown command") == null);
+    try tui_pty.expectQuiet(a, 400);
+
+    // A turn with a measured usage: the bar's estimate moves off zero
+    // once the transcript holds the exchange (the block redraw after the
+    // reply carries the new text).
+    try tui_pty.expectQuiet(a, 400);
+    const bar_before = lastBar(tui_pty.out.items);
+    try tui_pty.send("hello\r");
+    try tui_pty.expect(a, "line two", 200);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.send("\x15"); // ctrl-u: clear the type-ahead
+    tui_pty.settle(a, 5);
+    try tui_pty.expectQuiet(a, 400);
+    const bar_after = lastBar(tui_pty.out.items);
+    try testing.expect(!std.mem.eql(u8, bar_before, bar_after));
+    try testing.expect(std.mem.indexOf(u8, bar_after, "/128k ") != null);
+    try tui_pty.finish(a, io);
+}
+
+/// The info bar text as last drawn: the final `ctx …%` run in `out`.
+fn lastBar(out: []const u8) []const u8 {
+    const at = std.mem.lastIndexOf(u8, out, "ctx ").?;
+    const rest = out[at..];
+    const end = std.mem.indexOfScalar(u8, rest, '%') orelse rest.len;
+    return rest[0 .. end + 1];
 }
 
 /// A one-connection-per-request SSE "model": every POST is answered

@@ -27,6 +27,175 @@ const user_color = term.ansi.bold ++ "\x1b[96m";
 /// The tool-call label colour, apart from both user and heading.
 const tool_color = term.ansi.bold ++ "\x1b[33m";
 
+// ---- slash-command picker ------------------------------------------------
+
+/// One entry of the slash menu: the name (without `/`) and a hint.
+pub const Slash = struct { name: []const u8, hint: []const u8 };
+
+/// Width of the menu's name column: the longest command name.
+const name_col = blk: {
+    var n: usize = 0;
+    for (slash_commands) |c| n = @max(n, c.name.len);
+    break :blk n;
+};
+/// Right-padding for a name: `spaces[name_col - name.len]`.
+const spaces: [name_col + 1]u8 = @splat(' ');
+
+/// Every command `Ui.slash` accepts, in menu order. `/help` and `/quit`
+/// are commands too; aliases (`/exit`, `/q`, `/agents`) are not listed
+/// but still complete, since they are accepted.
+pub const slash_commands = [_]Slash{
+    .{ .name = "new", .hint = "start a new session" },
+    .{ .name = "resume", .hint = "switch to session N  (/list shows them)" },
+    .{ .name = "list", .hint = "list saved sessions" },
+    .{ .name = "model", .hint = "show or switch the model" },
+    .{ .name = "cost", .hint = "tokens used, context estimate" },
+    .{ .name = "btw", .hint = "note to the model mid-turn, without stopping it" },
+    .{ .name = "stop", .hint = "interrupt the running turn (same as esc)" },
+    .{ .name = "skills", .hint = "list skills  ·  /skill <name> toggles one" },
+    .{ .name = "skill", .hint = "toggle a skill on/off  (/skills lists them)" },
+    .{ .name = "conventions", .hint = "the AGENTS.md files that apply here" },
+    .{ .name = "help", .hint = "commands and keys" },
+    .{ .name = "quit", .hint = "leave" },
+};
+
+/// A single-line menu over `slash_commands`: the typed text (without
+/// the `/`) filters by prefix, ↑/↓ move the highlight, tab completes
+/// the highlighted name, enter picks it. Pure state, no I/O, so the
+/// behaviour is unit-tested without a pty.
+pub const Picker = struct {
+    /// Entries still matching, as indices into `slash_commands`.
+    matches: std.ArrayList(usize) = .empty,
+    /// Index into `matches`, not into `slash_commands`.
+    sel: usize = 0,
+    open: bool = false,
+    /// The user closed the menu (esc, or ↓ off the end) while the text
+    /// still names a prefix: stay closed until the text changes.
+    dismissed: bool = false,
+    /// The query `filter` last saw; a different one clears `dismissed`.
+    query: [32]u8 = undefined,
+    query_len: usize = 0,
+
+    pub fn deinit(self: *Picker, alloc: std.mem.Allocator) void {
+        self.matches.deinit(alloc);
+    }
+
+    /// Recompute `matches` for `query` (the text after `/` up to the
+    /// first space). Closes when nothing matches; keeps the highlight
+    /// when the selected entry still matches, else selects the first.
+    pub fn filter(self: *Picker, alloc: std.mem.Allocator, query: []const u8) !void {
+        // A new query re-opens a dismissed menu; the same one leaves it.
+        const same = query.len == self.query_len and std.mem.eql(u8, query, self.query[0..self.query_len]);
+        if (same and self.dismissed) return;
+        self.dismissed = false;
+        self.query_len = @min(query.len, self.query.len);
+        @memcpy(self.query[0..self.query_len], query[0..self.query_len]);
+        var keep: ?usize = null;
+        if (self.open and self.sel < self.matches.items.len) keep = self.matches.items[self.sel];
+        self.matches.clearRetainingCapacity();
+        for (slash_commands, 0..) |c, i| {
+            if (std.ascii.startsWithIgnoreCase(c.name, query)) try self.matches.append(alloc, i);
+        }
+        self.sel = 0;
+        if (keep) |k| {
+            for (self.matches.items, 0..) |m, i| if (m == k) {
+                self.sel = i;
+                break;
+            };
+        }
+        self.open = self.matches.items.len > 0;
+    }
+
+    /// True when `query` is a command on its own (so Enter should run
+    /// it rather than open a menu): an exact name match, or an alias.
+    pub fn isCommand(query: []const u8) bool {
+        const aliases = [_][]const u8{ "exit", "q", "agents" };
+        for (slash_commands) |c| if (std.ascii.eqlIgnoreCase(c.name, query)) return true;
+        for (aliases) |x| if (std.ascii.eqlIgnoreCase(x, query)) return true;
+        return false;
+    }
+
+    pub fn selected(self: *const Picker) ?Slash {
+        if (!self.open or self.matches.items.len == 0) return null;
+        return slash_commands[self.matches.items[self.sel]];
+    }
+
+    /// Index into `slash_commands` of the highlighted entry, if any.
+    pub fn selectedIndex(self: *const Picker) ?usize {
+        if (!self.open or self.matches.items.len == 0) return null;
+        return self.matches.items[self.sel];
+    }
+
+    fn move(self: *Picker, delta: i32) void {
+        if (!self.open or self.matches.items.len == 0) return;
+        const n = self.matches.items.len;
+        self.sel = @intCast(@mod(@as(i64, @intCast(self.sel)) + delta, @as(i64, @intCast(n))));
+    }
+
+    pub fn up(self: *Picker) void {
+        self.move(-1);
+    }
+
+    pub fn down(self: *Picker) void {
+        self.move(1);
+    }
+
+    /// Close by user action: stays closed for this query.
+    pub fn dismiss(self: *Picker) void {
+        self.dismissed = true;
+        self.close();
+    }
+
+    pub fn close(self: *Picker) void {
+        self.open = false;
+        self.matches.clearRetainingCapacity();
+        self.sel = 0;
+    }
+};
+
+// ---- info bar --------------------------------------------------------------
+
+/// A compact count: 1234 → `1.2k`, 12000 → `12k`, 123456 → `123k`,
+/// 128000 → `128k`. Below 1000 the number is shown as it is.
+pub fn shortCount(out: []u8, n: usize) []const u8 {
+    if (n < 1000) return std.fmt.bufPrint(out, "{d}", .{n}) catch out[0..0];
+    // One decimal below 10k (3840 → 3.8k), plain thousands above.
+    const tenths = (n + 50) / 100;
+    if (tenths < 100) return std.fmt.bufPrint(out, "{d}.{d}k", .{ tenths / 10, tenths % 10 }) catch out[0..0];
+    const k = (n + 500) / 1000;
+    return std.fmt.bufPrint(out, "{d}k", .{k}) catch out[0..0];
+}
+
+const bar_cells = [_][]const u8{ "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█" };
+
+/// The context-usage segment of the info bar: a 10-cell gauge plus
+/// `used/window` and the percentage. At 128k the bar turns yellow (the
+/// window is the budget: the last-resort trim is close) and at 90% red.
+/// Colour codes are passed in so the caller decides (NO_COLOR → "").
+pub const BarColors = struct { dim: []const u8 = "", warn: []const u8 = "", hot: []const u8 = "", reset: []const u8 = "" };
+
+pub fn contextBar(w: *std.Io.Writer, used: usize, window: usize, c: BarColors) !void {
+    const pct: usize = if (window == 0) 0 else @min(100, used * 100 / window);
+    const fill_f: f64 = if (window == 0) 0 else @min(1.0, @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(window)));
+    const cells = fill_f * 10.0;
+    const full: usize = @intFromFloat(cells);
+    // The cell after the full ones is a partial block when there is a
+    // remainder, the empty `▏` when the bar is empty, else blank.
+    const partial: usize = if (cells == 0) 0 else if (full == 10 or cells == @floor(cells)) 255 else @intFromFloat((cells - @floor(cells)) * 7.99);
+    var a: [16]u8 = undefined;
+    var b: [16]u8 = undefined;
+    const color = if (pct >= 90) c.hot else if (pct >= 75) c.warn else c.dim;
+    try w.print("{s}ctx ", .{color});
+    for (0..10) |i| {
+        if (i < full) {
+            try w.writeAll(bar_cells[7]);
+        } else if (i == full and partial != 255) {
+            try w.writeAll(bar_cells[partial]);
+        } else try w.writeAll(" ");
+    }
+    try w.print(" {s}/{s} {d}%{s}", .{ shortCount(&a, used), shortCount(&b, window), pct, c.reset });
+}
+
 pub const Options = struct {
     /// Arena the agent thread allocates from (transcript, tool results).
     session_alloc: std.mem.Allocator,
@@ -100,8 +269,10 @@ const Ui = struct {
     /// Assistant text is flowing; the live line stays out of its way.
     streaming: bool = false,
     /// Live rows currently on screen (0 = none): the status line while
-    /// busy, plus the prompt line — kept visible while busy so type-ahead
-    /// and /btw can be seen — and the prompt alone when idle.
+    /// busy, the prompt line — kept visible while busy so type-ahead
+    /// and /btw can be seen — and the info bar at the bottom; idle it
+    /// is the prompt plus the info bar. Order top to bottom: status,
+    /// prompt, bar; the cursor rests on the prompt row.
     live: usize = 0,
     status: []const u8 = "thinking…",
     /// The status row as last drawn; a tick that changes neither the
@@ -113,6 +284,13 @@ const Ui = struct {
     /// where the cursor belongs when it is put back after the status row
     /// above it is rewritten. 3 is the position after `❯ `.
     cursor_col: usize = 3,
+    /// Menu rows on screen below the bar (0 = the menu is closed).
+    menu_rows: usize = 0,
+    /// The highlighted entry as last drawn (an index into
+    /// `slash_commands`); a move that lands on it rewrites nothing.
+    drawn_sel: usize = 0,
+    /// The slash menu; its rows print under the info bar while open.
+    picker: Picker = .{},
     turn_started_ms: i64 = 0,
     input: term.Input = .{},
     decoder: term.KeyDecoder = .{},
@@ -144,12 +322,15 @@ const Ui = struct {
 
     // ---- output
 
+    /// Erase the whole live block. The cursor rests on the prompt row
+    /// (row `prompt_row` of the block, counting from the top); step down
+    /// to the last row, then erase upward so the rows above go too.
     fn clearLive(self: *Ui) !void {
         if (self.live == 0) return;
-        // Cursor is on the last live row; erase upward so the rows above
-        // (the status line) go too, then return to the top of the block.
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
+        var below = self.live - 1 - self.promptRow();
+        while (below > 0) : (below -= 1) try aw.writer.writeAll("\x1b[1B");
         try aw.writer.writeAll(term.ansi.clear_line);
         var n = self.live - 1;
         while (n > 0) : (n -= 1) {
@@ -157,6 +338,13 @@ const Ui = struct {
         }
         try term.writeOut(self.io, aw.written());
         self.live = 0;
+        self.menu_rows = 0;
+    }
+
+    /// Index of the prompt row within the live block: under the status
+    /// row while busy, the top row when idle.
+    fn promptRow(self: *const Ui) usize {
+        return @intFromBool(self.busy);
     }
 
     /// A turn that ends without `text_end` (interrupted, failed): print
@@ -181,39 +369,25 @@ const Ui = struct {
 
     /// The busy block: a status row with the prompt row beneath it (the
     /// chevron stays so the user can see what they type while the model
-    /// works). Invariant: with the block on screen the cursor rests on
-    /// the prompt row, its bottom line, so the two rows can be rewritten
-    /// independently — the spinner tick never touches the prompt row,
-    /// and a keystroke never touches the status row. (A whole-block
-    /// repaint on every tick was the flicker that made typing feel
-    /// janky.) A full repaint happens only when the block itself moves:
-    /// a submit, a tool call, text arriving, the turn ending.
+    /// works), and the info bar under that. Invariant: with the block on
+    /// screen the cursor rests on the prompt row, at the input column,
+    /// so the three rows can be rewritten independently — the spinner
+    /// tick never touches the prompt row or the bar, a keystroke never
+    /// touches the status row or the bar, and a bar refresh touches
+    /// neither. (A whole-block repaint on every tick was the flicker
+    /// that made typing feel janky.) A full repaint happens only when
+    /// the block itself moves: a submit, a tool call, text arriving, the
+    /// turn ending.
     fn drawStatus(self: *Ui) !void {
-        if (!self.tty_out) return;
-        if (self.live > 0) try self.clearLive();
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
-        const w = &aw.writer;
-        const sec = @divTrunc(self.now() - self.turn_started_ms, 1000);
-        try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
-            term.ansi.clear_line,
-            self.paint(term.ansi.dim),
-            spinner[self.frame % spinner.len],
-            self.status,
-            sec,
-            self.paint(term.ansi.reset),
-        });
-        self.drawn_frame = self.frame % spinner.len;
-        self.drawn_sec = sec;
-        try self.writePrompt(w);
-        self.live = 2;
-        try term.writeOut(self.io, aw.written());
+        try self.drawBlock();
     }
 
     /// The spinner tick: rewrite the status row alone, and only when its
     /// content would change (a new frame, or the seconds counter moved).
+    /// The block below it (prompt row, bar) is left alone; the cursor
+    /// comes back to the input.
     fn tickStatus(self: *Ui) !void {
-        if (!self.tty_out or self.live != 2) return;
+        if (!self.tty_out or !self.busy or self.live < 2) return;
         const sec = @divTrunc(self.now() - self.turn_started_ms, 1000);
         const frame = self.frame % spinner.len;
         if (frame == self.drawn_frame and sec == self.drawn_sec) return;
@@ -239,27 +413,32 @@ const Ui = struct {
     }
 
     /// Rewrite the prompt row alone, where the cursor already rests:
-    /// a keystroke while the model works.
+    /// a keystroke while the model works. The bar below is untouched.
     fn drawPromptInPlace(self: *Ui) !void {
-        if (!self.tty_out or self.live != 2) return;
+        if (!self.tty_out or !self.busy or self.live < 2) return;
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         try self.writePrompt(&aw.writer);
         try term.writeOut(self.io, aw.written());
     }
 
+    /// The idle block: the prompt row and the bar (plus the menu when
+    /// open). The busy block is `drawStatus`.
     fn drawPrompt(self: *Ui) !void {
+        if (self.live > 0) try self.clearLive();
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         try self.writePrompt(&aw.writer);
         self.live = 1;
+        try self.writeBar(&aw.writer);
+        if (self.picker.open) try self.writePicker(&aw.writer);
         try term.writeOut(self.io, aw.written());
     }
 
     /// The `❯` row with the input and cursor; no trailing newline. The
     /// cursor is left at the input position, and that column is
     /// remembered in `cursor_col` so `parkCursor` can put it back after
-    /// the status row above is rewritten.
+    /// a row above is rewritten.
     fn writePrompt(self: *Ui, w: *std.Io.Writer) !void {
         try w.print("{s}{s}❯ {s}", .{ term.ansi.clear_line, self.paint(user_color), self.paint(term.ansi.reset) });
         const width = term.terminalWidth() orelse 80;
@@ -269,8 +448,64 @@ const Ui = struct {
         const start = if (cur_col >= avail) cur_col - avail + 1 else 0;
         _ = try term.writeWindowed(w, buf, start, avail);
         self.cursor_col = 3 + cur_col - start;
-        var cbuf: [16]u8 = undefined;
-        try w.writeAll(term.ansi.column(self.cursor_col, &cbuf));
+        try self.parkCursor(w);
+    }
+
+    /// The info bar text, right-aligned in the terminal: context usage
+    /// now (the `/cost` estimate), dim, ending in a newline.
+    fn barText(self: *Ui, out: *std.ArrayList(u8)) !void {
+        out.clearRetainingCapacity();
+        var bw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer bw.deinit();
+        const est = self.budget.estimate(self.transcript);
+        try contextBar(&bw.writer, est, self.budget.context_tokens, .{
+            .dim = self.paint(term.ansi.dim),
+            .warn = self.paint(term.ansi.yellow),
+            .hot = self.paint(term.ansi.red),
+            .reset = self.paint(term.ansi.reset),
+        });
+        const width = term.terminalWidth() orelse 80;
+        const text = bw.written();
+        // Columns, not bytes: the gauge cells and colour codes do not
+        // count. Everything printable here is one column wide.
+        var cols: usize = 0;
+        var visible = false;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (text[i] == 0x1b) {
+                while (i < text.len and text[i] != 'm') : (i += 1) {}
+                if (i < text.len) i += 1;
+                continue;
+            }
+            if (text[i] == ' ' and !visible) {
+                i += 1;
+                continue;
+            }
+            visible = true;
+            // One column per code point (block elements are narrow).
+            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+            cols += 1;
+            i += len;
+        }
+        var pad = if (cols < width) width - cols else 0;
+        if (pad > 0) pad -= 1; // a one-column margin from the right edge
+        try out.appendNTimes(self.ui_alloc, ' ', pad);
+        try out.appendSlice(self.ui_alloc, text);
+        try out.append(self.ui_alloc, '\n');
+    }
+
+    /// Write the bar row (a full line ending in newline), then return
+    /// the cursor to the prompt row's input column: the bar sits below
+    /// the prompt, and the cursor must rest on the prompt.
+    fn writeBar(self: *Ui, w: *std.Io.Writer) !void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.ui_alloc);
+        try self.barText(&text);
+        try w.writeAll(term.ansi.clear_line);
+        try w.writeAll(text.items);
+        self.live += 1;
+        try w.writeAll("\x1b[1A");
+        try self.parkCursor(w);
     }
 
     /// Put the cursor back at the input position on the row it is on.
@@ -281,6 +516,137 @@ const Ui = struct {
     fn parkCursor(self: *Ui, w: *std.Io.Writer) !void {
         var cbuf: [16]u8 = undefined;
         try w.writeAll(term.ansi.column(self.cursor_col, &cbuf));
+    }
+
+    /// The slash menu, one row per match, the highlighted one bright
+    /// and marked. Rows are appended to the live block under the bar;
+    /// `live` is advanced here and the cursor is put back on the prompt
+    /// row (`menu_rows + 1` rows up).
+    fn writePicker(self: *Ui, w: *std.Io.Writer) !void {
+        const width = term.terminalWidth() orelse 80;
+        for (self.picker.matches.items, 0..) |idx, i| {
+            const c = slash_commands[idx];
+            const on = i == self.picker.sel;
+            // `  ● resume     switch to session N` — the names line up
+            // in one column; the hint is cut (with `…`) if the row
+            // would run past the terminal, on a code point boundary.
+            const lead = 2 + 2 + name_col + 2;
+            const cut = term.cutColumns(c.hint, if (width > lead + 1) width - lead - 1 else 0);
+            try w.writeAll(term.ansi.clear_line);
+            try w.print("  {s}{s}{s}{s}{s}{s}{s}  {s}{s}\n", .{
+                self.paint(term.ansi.dim),
+                if (on) "● " else "  ",
+                if (on) self.paint(term.ansi.bold) else self.paint(term.ansi.dim),
+                c.name,
+                if (on) self.paint(term.ansi.reset) else "",
+                self.paint(term.ansi.dim),
+                spaces[0 .. name_col - c.name.len],
+                cut,
+                if (cut.len < c.hint.len) "…" else "",
+            });
+            try w.writeAll(self.paint(term.ansi.reset));
+        }
+        self.menu_rows = self.picker.matches.items.len;
+        self.drawn_sel = self.picker.selectedIndex() orelse 0;
+        self.live += self.menu_rows;
+        var k: usize = 0;
+        while (k < self.menu_rows + 1) : (k += 1) try w.writeAll("\x1b[1A");
+        try self.parkCursor(w);
+    }
+
+    /// The whole live block, from the top: status row (busy only),
+    /// prompt row, bar, menu. Used when the block's shape changes (the
+    /// menu opens, closes, gains or loses rows; a submit; text arriving).
+    fn drawBlock(self: *Ui) !void {
+        if (!self.tty_out) return;
+        if (self.live > 0) try self.clearLive();
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        self.menu_rows = 0;
+        if (self.busy) {
+            const sec = @divTrunc(self.now() - self.turn_started_ms, 1000);
+            try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
+                term.ansi.clear_line,
+                self.paint(term.ansi.dim),
+                spinner[self.frame % spinner.len],
+                self.status,
+                sec,
+                self.paint(term.ansi.reset),
+            });
+            self.drawn_frame = self.frame % spinner.len;
+            self.drawn_sec = sec;
+            self.live = 1;
+        }
+        try self.writePrompt(w);
+        self.live += 1;
+        try self.writeBar(w);
+        if (self.picker.open) try self.writePicker(w);
+        try term.writeOut(self.io, aw.written());
+    }
+
+    /// Rewrite only the menu rows: the selection moved and the rows are
+    /// the same. The cursor is on the prompt row; the first menu row is
+    /// two rows down (the bar, then the menu). `writePicker` rewrites
+    /// the rows from there and brings the cursor back up.
+    fn drawPickerInPlace(self: *Ui) !void {
+        if (!self.tty_out or !self.picker.open or self.menu_rows == 0) return;
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        try w.writeAll("\x1b[1B\x1b[1B"); // prompt row → bar → first menu row
+        self.live -= self.menu_rows;
+        try self.writePicker(w);
+        try term.writeOut(self.io, aw.written());
+    }
+
+    /// Bring the menu in line with the input after a key: open on `/`,
+    /// filter on `/prefix`, close otherwise. Returns true when the
+    /// screen was already updated — the text is unchanged (↑/↓), so the
+    /// rows are too, and only the highlight is rewritten in place
+    /// (compared with `drawn_sel`, the highlight as last painted) — and
+    /// no block redraw is needed; any other change (open, close, more
+    /// or fewer rows) marks the block dirty for the loop's repaint.
+    fn syncPicker(self: *Ui) !bool {
+        const text = self.input.buf.items;
+        const want = text.len > 0 and text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null;
+        const q = if (want) text[1..] else "";
+        const was_open = self.picker.open;
+        // Same text as last time (↑/↓): the rows cannot have changed.
+        const same_query = was_open and std.mem.eql(u8, q, self.picker.query[0..self.picker.query_len]);
+        if (want) try self.picker.filter(self.ui_alloc, q) else self.picker.close();
+        if (!self.picker.open) {
+            if (was_open) self.dirty = true;
+            return false;
+        }
+        if (same_query) {
+            const now_sel = self.picker.selectedIndex() orelse 0;
+            if (now_sel != self.drawn_sel) try self.drawPickerInPlace();
+            return true;
+        }
+        self.dirty = true;
+        return false;
+    }
+
+    /// Accept the highlighted entry: the name is completed into the
+    /// buffer. For a command that takes an argument a space follows and
+    /// editing goes on; for one that does not, tab stops there and
+    /// enter returns false so the caller submits the completed line
+    /// (`/li` + enter runs `/list`, not an unknown `/li`). Tab never
+    /// runs anything.
+    fn acceptPicker(self: *Ui, tab: bool) !bool {
+        const c = self.picker.selected() orelse return false;
+        const takes_arg = std.mem.eql(u8, c.name, "resume") or std.mem.eql(u8, c.name, "model") or
+            std.mem.eql(u8, c.name, "skill") or std.mem.eql(u8, c.name, "btw");
+        const text = self.input.buf.items;
+        if (std.mem.indexOfScalar(u8, text, ' ') != null) return false; // already has an argument
+        self.input.clear();
+        try self.input.insert(self.ui_alloc, "/");
+        try self.input.insert(self.ui_alloc, c.name);
+        if (takes_arg) try self.input.insert(self.ui_alloc, " ");
+        self.picker.close();
+        self.dirty = true;
+        return tab or takes_arg; // else the caller submits the completed line
     }
 
     // ---- events from the agent thread
@@ -434,7 +800,7 @@ const Ui = struct {
         const alloc = self.ui_alloc;
         if (self.busy) {
             switch (k) {
-                .esc => try self.interrupt(),
+                .esc => if (self.picker.open) self.picker.dismiss() else try self.interrupt(),
                 .ctrl => |c| {
                     if (c == 'c') try self.interrupt();
                     if (c == 'r') try self.toggleReasoning();
@@ -442,11 +808,17 @@ const Ui = struct {
                 .enter => {
                     // A slash command runs now (/btw, /stop, /help…); any
                     // other text is type-ahead for the next prompt and
-                    // Enter on it does nothing until the turn ends.
+                    // Enter on it does nothing until the turn ends. With
+                    // the menu open, enter takes the highlighted entry
+                    // (an argument-taking command is completed in place).
+                    if (self.picker.open and std.mem.indexOfScalar(u8, self.input.buf.items, ' ') == null) {
+                        if (try self.acceptPicker(false)) return;
+                    }
                     const text = std.mem.trim(u8, self.input.buf.items, " ");
                     if (text.len > 0 and text[0] == '/') {
                         const owned = try self.input.take(alloc);
                         defer alloc.free(owned);
+                        self.picker.close();
                         try self.clearLive();
                         try self.slash(owned);
                         try self.drawStatus();
@@ -455,13 +827,24 @@ const Ui = struct {
                     }
                     self.dirty = true;
                 },
-                // Editing keys apply to the type-ahead buffer.
+                // Editing keys apply to the type-ahead buffer; the menu
+                // works the same as when idle.
                 .backspace => self.input.backspace(),
                 .delete => self.input.delete(),
                 .left => self.input.left(),
                 .right => self.input.right(),
                 .home => self.input.cursor = 0,
                 .end => self.input.cursor = self.input.buf.items.len,
+                .up => if (self.picker.open) self.picker.up() else if (self.input.buf.items.len > 0 and self.input.buf.items[0] == '/') {
+                    self.picker.dismissed = false;
+                },
+                .down => if (self.picker.open) {
+                    if (self.picker.sel + 1 == self.picker.matches.items.len and self.input.buf.items.len <= 1) self.picker.dismiss() else self.picker.down();
+                },
+                .tab => if (self.picker.open) {
+                    _ = try self.acceptPicker(true);
+                    return;
+                },
                 .char => |c| try self.insertChar(c), // type-ahead for the next prompt
                 .paste => |p| {
                     defer alloc.free(p);
@@ -469,7 +852,7 @@ const Ui = struct {
                 },
                 else => {},
             }
-            self.dirty = true;
+            if (!(try self.syncPicker())) self.dirty = true;
             return;
         }
         switch (k) {
@@ -479,21 +862,58 @@ const Ui = struct {
                 try self.input.insert(alloc, p);
             },
             .enter => {
+                // With the menu open, enter takes the highlighted entry:
+                // a command that needs an argument is completed in place
+                // (resume, model, skill, btw), anything else runs now.
+                if (self.picker.open and std.mem.indexOfScalar(u8, self.input.buf.items, ' ') == null) {
+                    if (try self.acceptPicker(false)) {
+                        self.dirty = true;
+                        return;
+                    }
+                }
                 const text = try self.input.take(alloc);
                 defer alloc.free(text);
+                self.picker.close();
                 try self.clearLive();
                 if (text.len > 0) try self.submit(text);
             },
             .alt_enter => try self.input.insert(alloc, "\n"),
+            .tab => {
+                if (self.picker.open) {
+                    _ = try self.acceptPicker(true);
+                    return;
+                }
+            },
             .backspace => self.input.backspace(),
             .delete => self.input.delete(),
             .left => self.input.left(),
             .right => self.input.right(),
             .home => self.input.cursor = 0,
             .end => self.input.cursor = self.input.buf.items.len,
-            .up => try self.input.historyUp(alloc),
-            .down => self.input.historyDown(),
-            .esc => self.input.clear(),
+            // ↑/↓ drive the menu while it is open; otherwise history, and
+            // ↑ on an empty line opens the menu (no draft to lose).
+            .up => {
+                if (self.picker.open) {
+                    self.picker.up();
+                } else if (self.input.buf.items.len == 0 and self.tty_out) {
+                    // The `/` opens the menu (syncPicker, below).
+                    try self.input.insert(alloc, "/");
+                } else if (self.input.buf.items.len > 0 and self.input.buf.items[0] == '/') {
+                    // A dismissed menu reopens on an explicit ↑.
+                    self.picker.dismissed = false;
+                } else try self.input.historyUp(alloc);
+            },
+            .down => {
+                if (self.picker.open) {
+                    if (self.picker.sel + 1 == self.picker.matches.items.len and self.input.buf.items.len <= 1) {
+                        self.picker.dismiss(); // off the end: close, leaving the `/`
+                    } else self.picker.down();
+                } else self.input.historyDown();
+            },
+            // esc closes the menu first; the input stays.
+            .esc => {
+                if (self.picker.open) self.picker.dismiss() else self.input.clear();
+            },
             .ctrl => |c| switch (c) {
                 'a' => self.input.cursor = 0,
                 'e' => self.input.cursor = self.input.buf.items.len,
@@ -516,7 +936,7 @@ const Ui = struct {
             },
             .pgup, .pgdn, .unknown => {},
         }
-        self.dirty = true;
+        if (!(try self.syncPicker())) self.dirty = true;
     }
 
     // ---- turns and sessions
@@ -885,13 +1305,14 @@ pub fn run(o: Options) !u8 {
         }
 
         if (ui.raw_in and ui.dirty) {
-            // Idle: the prompt row. Busy with the block on screen: the
-            // prompt row alone, in place — the status row above it is
-            // left alone, so a keystroke costs one short write and the
-            // spinner never fights it. Busy with no block on screen (a
-            // tool just ended, say): the whole block, here.
+            // Idle: the block (prompt, bar, menu). Busy with the block on
+            // screen and no menu: the prompt row alone, in place — the
+            // status row and bar are left alone, so a keystroke costs
+            // one short write and the spinner never fights it. Busy with
+            // no block on screen (a tool just ended) or with the menu
+            // open: the whole block, here.
             if (ui.busy) {
-                if (ui.live == 2) try ui.drawPromptInPlace() else if (ui.tty_out) try ui.drawStatus();
+                if (ui.live >= 2 and ui.menu_rows == 0) try ui.drawPromptInPlace() else if (ui.tty_out) try ui.drawStatus();
             } else try ui.drawPrompt();
             ui.dirty = false;
         }
