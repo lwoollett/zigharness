@@ -516,3 +516,53 @@ session; a `resume` picker (list + choose) would need new UI surface.
  habitual launch accumulates empty sessions; `/new`-on-start vs.
 resume-last is a product decision worth a note. (c) Cycle 22 (a)–(e)
 and cycle 21 (a)–(c) still stand.
+
+## 2026-12-14 (cycle 24) — NOTES (b) closed: `edit` refusals were a missing `path`; the error now names the field
+
+**What**: A tool call whose JSON is missing a required key now fails
+with `required field(s) absent: path` (all absent fields, schema order)
+instead of std.json's `a required field is absent`. The names come from
+the same test std.json applies when it raises `MissingField`
+(`field_attrs.defaultValue(field_type)`), so they agree with the parser
+by construction; a small scanner (`hasTopLevelKey`) checks top-level
+keys only, so a value that merely contains the word `path` cannot mask
+a missing `path` key. The byte offset and the other hints are
+unchanged.
+
+**Learned**: (1) **NOTES (b) is closed — there was no harness defect.**
+The investigation finally had ground truth: the raw `arguments` string
+of the failing call, read from the live session's store (`show 33794`).
+It is valid JSON that simply lacks `path`. Of 56 tool calls in that
+session every arguments string parsed, and exactly one lacked `path` —
+the one that failed. The model (the agent running this cycle) composed
+the payload text-first and dropped the required key. (2) The "parallel
+`edit` block" theory from cycle 22 (Learned 6) and FEEDBACK §3 is dead:
+four `edit,edit` blocks — eight edits — all succeeded, and the failure
+was in a single-call block. The earlier refusals had the same cause as
+this one, misread as a tool bug. (3) Key order is not a signal: 12 of
+13 edits put `path` first or second and succeeded; the two that put it
+last or dropped it both led with `newText`. (4) Two `edit` refusals
+during this cycle were *also* correct — one lacked `path` (again), one
+had the wrong indentation in `oldText`; `read`-then-`edit` fixed each.
+(5) `std.meta.fields` is a compile error in 0.17; use
+`@typeInfo(T).@"struct".{field_names,field_types,field_attrs}`.
+(6) A probe needs the real entry point: `parseFromSliceLeaky` on the
+stored bytes in a scratch file reported `MissingField` for the wrong
+reason (the probe's own struct differed), which is why the finding was
+confirmed through `show` + a JSON re-parse of the transcript instead.
+
+**Tests**: `harness_test.zig` +1 (`parse errors name the missing
+field…`, six cases: the live payload; `{}` naming three fields in
+order; a value containing `\"path\"` not masking the key; defaulted
+fields like `offset` never reported; a non-MissingField error keeping
+its own hint; byte offset still present). `zig build test` exit 0 (64),
+`zig fmt --check .` clean. End to end against the built binary with an
+SSE stub issuing the exact stored payload: the TUI shows
+`required field(s) absent: path`; the decoy payload too.
+
+**Next-cycle candidates**: (a) The model drops `path` when it writes
+`newText`/`oldText` first; the tool schemas could list `path` first and
+the system prompt could ask for that order — cheap, but measure before
+and after. (b) `hasTopLevelKey` assumes flat objects (every tool is);
+a nested-args tool would need a real parser. (c) Cycle 23 (a)–(b),
+cycle 22 (a)–(e) and cycle 21 (a)–(c) still stand.
