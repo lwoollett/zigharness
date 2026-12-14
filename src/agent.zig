@@ -494,6 +494,9 @@ pub const Event = union(enum) {
     persisted: struct { turns: i64 },
     /// Cut short by `Turn.interrupt` between steps; the session is resumable.
     interrupted: void,
+    /// A `/btw` note was folded into the running turn; the model reads it
+    /// on its next call. Emitted once per seam, however many notes.
+    steered: void,
     /// The turn ended in an error; the session is resumable.
     failed: []const u8,
     /// Nested AGENTS.md files a file tool just activated; they apply from
@@ -533,10 +536,45 @@ pub const Turn = struct {
     /// Live MCP server connections; empty when none are configured.
     mcp_servers: *const McpServers = &.{},
     tools_ctx: tools.Context,
-    max_turns: usize = 25,
+    /// Model round-trips per prompt. A runaway guard, not a budget: a
+    /// careful change on an unfamiliar file spends 20–30 (read, check an
+    /// API, edit, build, read the error, edit again, gate, commit), so
+    /// 25 — the old default — ended small jobs. `improve` runs the same
+    /// loop and was raised to 60 first; the default now matches.
+    max_turns: usize = 60,
     /// Set by a UI between steps to cut the turn short.
     interrupt: ?*std.atomic.Value(bool) = null,
+    /// Messages the user typed while the turn ran (`/btw`). Drained at
+    /// every interrupt seam: the round-trip is persisted, the message
+    /// joins the transcript as a user turn, and the SAME turn continues
+    /// with the model having read it — steering, not stopping.
+    steer: ?*SteerQueue = null,
     sink: Sink,
+};
+
+/// User messages queued for the running turn. Thread-safe: the UI
+/// pushes under the lock, the agent drains under the lock.
+pub const SteerQueue = struct {
+    mutex: zom.Mutex = .{},
+    items: std.ArrayList([]const u8) = .empty,
+
+    /// The UI hands over ownership of `msg` (session-allocated).
+    pub fn push(self: *SteerQueue, alloc: std.mem.Allocator, msg: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.items.append(alloc, msg);
+    }
+
+    /// Take everything queued so far (caller owns the slice; the strings
+    /// were session-allocated by the UI and stay valid for the session).
+    pub fn drain(self: *SteerQueue, alloc: std.mem.Allocator) []const []const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.items.items.len == 0) return &.{};
+        const out = alloc.dupe([]const u8, self.items.items) catch return &.{};
+        self.items.clearRetainingCapacity();
+        return out;
+    }
 };
 
 /// Drive one user prompt to completion: append it, then loop LLM → tools
@@ -558,7 +596,9 @@ pub fn runTurn(t: Turn) !void {
 
     var round: usize = 0;
     while (round < t.max_turns) : (round += 1) {
-        if (isInterrupted(&t)) {
+        if (try takeSteered(&t, &turn_messages)) {
+            // The user's message is in; the model reads it on this call.
+        } else if (isInterrupted(&t)) {
             try persist(&t, turn_messages.items);
             try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
             return;
@@ -608,18 +648,27 @@ pub fn runTurn(t: Turn) !void {
         try turn_messages.append(alloc, t.transcript.*[t.transcript.*.len - 1]);
 
         if (reply.tool_calls.len == 0) {
+            // A note that arrived during this call would otherwise be
+            // orphaned (the turn ends with it still queued): persist the
+            // reply, fold the note in, and let the model answer it.
+            if (try takeSteered(&t, &turn_messages)) {
+                try t.sink.emit(t.sink.ctx, .{ .status = "thinking…" });
+                continue;
+            }
             try persist(&t, turn_messages.items);
             return;
         }
 
         for (reply.tool_calls, 0..) |call, i| {
-            if (isInterrupted(&t)) {
+            const stop = isInterrupted(&t);
+            const steered = !stop and steerPending(&t);
+            if (stop or steered) {
                 // Answer the calls we never ran so the stored transcript
                 // stays API-valid: every tool_call id needs a result.
                 for (reply.tool_calls[i..]) |rest| {
                     const m = model.Message{
                         .role = .tool,
-                        .content = "[interrupted by user]",
+                        .content = if (steered) "[skipped: the user added a note before this ran]" else "[interrupted by user]",
                         .tool_call_id = rest.id,
                         .tool_name = rest.name,
                     };
@@ -627,6 +676,13 @@ pub fn runTurn(t: Turn) !void {
                     try turn_messages.append(alloc, m);
                 }
                 try persist(&t, turn_messages.items);
+                turn_messages.clearRetainingCapacity();
+                if (steered) {
+                    // The note lands after the results above; the loop
+                    // continues and the model reads it on the next call.
+                    try t.sink.emit(t.sink.ctx, .{ .steered = {} });
+                    break;
+                }
                 try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
                 return;
             }
@@ -664,11 +720,50 @@ pub fn runTurn(t: Turn) !void {
             try turn_messages.append(alloc, m);
         }
 
-        try persist(&t, turn_messages.items);
+        if (turn_messages.items.len > 0) try persist(&t, turn_messages.items);
         turn_messages.clearRetainingCapacity();
     }
-    try t.sink.emit(t.sink.ctx, .{ .failed = "MaxTurns" });
+    const msg = try std.fmt.allocPrint(t.alloc, "MaxTurns: {d} model calls in one prompt — session {d} is resumable; reply \"continue\"", .{ t.max_turns, t.session_serial });
+    try t.sink.emit(t.sink.ctx, .{ .failed = msg });
     return error.MaxTurns;
+}
+
+/// True when the user queued a note for this turn: the pending
+/// round-trip is persisted, each note becomes a user message, and the
+/// loop continues so the model reads it. Empty notes are ignored.
+pub fn takeSteered(t: *const Turn, turn_messages: *std.ArrayList(model.Message)) !bool {
+    const q = t.steer orelse return false;
+    const notes = q.drain(t.alloc);
+    if (notes.len == 0) return false;
+    if (turn_messages.items.len > 0) {
+        try persist(t, turn_messages.items);
+        turn_messages.clearRetainingCapacity();
+    }
+    var folded: usize = 0;
+    for (notes) |n| {
+        // Whitespace-only notes are not messages (the TUI refuses them
+        // too; the seam does not rely on that).
+        const note = std.mem.trim(u8, n, " \t\r\n");
+        if (note.len == 0) continue;
+        const m = model.Message{ .role = .user, .content = note };
+        try appendMessage(t.transcript, t.alloc, m);
+        try turn_messages.append(t.alloc, m);
+        folded += 1;
+    }
+    // A round-trip was persisted above if one was pending; that is fine
+    // either way (it would have been persisted at the round's end). Only
+    // claim "steered" if something actually joined the transcript.
+    if (folded == 0) return false;
+    try t.sink.emit(t.sink.ctx, .{ .steered = {} });
+    return true;
+}
+
+/// Whether a note is waiting (without taking it).
+pub fn steerPending(t: *const Turn) bool {
+    const q = t.steer orelse return false;
+    q.mutex.lock();
+    defer q.mutex.unlock();
+    return q.items.items.len > 0;
 }
 
 /// One model call with the interrupt and context-length handling. On
@@ -783,6 +878,10 @@ fn appendMessage(t: *[]model.Message, alloc: std.mem.Allocator, m: model.Message
     @memcpy(next[0..old.len], old);
     next[old.len] = m;
     t.* = next;
+}
+
+pub fn serializeMessagesForTest(alloc: std.mem.Allocator, msgs: []const model.Message) ![]u8 {
+    return serializeMessages(alloc, msgs);
 }
 
 fn serializeMessages(alloc: std.mem.Allocator, msgs: []const model.Message) ![]u8 {

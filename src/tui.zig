@@ -90,8 +90,10 @@ const Ui = struct {
     busy: bool = false,
     /// Assistant text is flowing; the live line stays out of its way.
     streaming: bool = false,
-    /// A status/prompt line is currently on screen.
-    live: bool = false,
+    /// Live rows currently on screen (0 = none): the status line while
+    /// busy, plus the prompt line — kept visible while busy so type-ahead
+    /// and /btw can be seen — and the prompt alone when idle.
+    live: usize = 0,
     status: []const u8 = "thinking…",
     frame: usize = 0,
     turn_started_ms: i64 = 0,
@@ -106,6 +108,8 @@ const Ui = struct {
     show_reasoning: bool = false,
     /// Reasoning text was printed on the current line; the answer needs a newline first.
     reasoning_shown: bool = false,
+    /// Notes queued for the running turn (/btw); handed to each Turn.
+    steer: agent.SteerQueue = .{},
     quit: bool = false,
     dirty: bool = false,
 
@@ -121,9 +125,18 @@ const Ui = struct {
     // ---- output
 
     fn clearLive(self: *Ui) !void {
-        if (!self.live) return;
-        try term.writeOut(self.io, term.ansi.clear_line);
-        self.live = false;
+        if (self.live == 0) return;
+        // Cursor is on the last live row; erase upward so the rows above
+        // (the status line) go too, then return to the top of the block.
+        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
+        defer aw.deinit();
+        try aw.writer.writeAll(term.ansi.clear_line);
+        var n = self.live - 1;
+        while (n > 0) : (n -= 1) {
+            try aw.writer.writeAll("\x1b[1A" ++ term.ansi.clear_line);
+        }
+        try term.writeOut(self.io, aw.written());
+        self.live = 0;
     }
 
     /// A fixed line that scrolls into the transcript.
@@ -135,10 +148,15 @@ const Ui = struct {
         try term.writeOut(self.io, aw.written());
     }
 
+    /// The busy block: status row, then the prompt row beneath it (the
+    /// chevron stays so the user can see what they type while the model
+    /// works). Redraws in place: up to the top of the block, rewrite both.
     fn drawStatus(self: *Ui) !void {
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
-        try aw.writer.print("{s}{s}{s} {s} ({d}s){s}", .{
+        const w = &aw.writer;
+        if (self.live == 2) try w.writeAll("\x1b[1A");
+        try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
             term.ansi.clear_line,
             self.paint(term.ansi.dim),
             spinner[self.frame % spinner.len],
@@ -146,14 +164,21 @@ const Ui = struct {
             @divTrunc(self.now() - self.turn_started_ms, 1000),
             self.paint(term.ansi.reset),
         });
+        try self.writePrompt(w);
+        self.live = 2;
         try term.writeOut(self.io, aw.written());
-        self.live = true;
     }
 
     fn drawPrompt(self: *Ui) !void {
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
-        const w = &aw.writer;
+        try self.writePrompt(&aw.writer);
+        self.live = 1;
+        try term.writeOut(self.io, aw.written());
+    }
+
+    /// The `❯` row with the input and cursor; no trailing newline.
+    fn writePrompt(self: *Ui, w: *std.Io.Writer) !void {
         try w.print("{s}{s}❯ {s}", .{ term.ansi.clear_line, self.paint(term.ansi.bold ++ term.ansi.magenta), self.paint(term.ansi.reset) });
         const width = term.terminalWidth() orelse 80;
         const avail = if (width > 3) width - 3 else 1;
@@ -163,8 +188,6 @@ const Ui = struct {
         _ = try term.writeWindowed(w, buf, start, avail);
         var cbuf: [16]u8 = undefined;
         try w.writeAll(term.ansi.column(3 + cur_col - start, &cbuf));
-        try term.writeOut(self.io, aw.written());
-        self.live = true;
     }
 
     // ---- events from the agent thread
@@ -219,6 +242,11 @@ const Ui = struct {
                 self.streaming = false;
                 try self.line("{s}⨯ interrupted{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             },
+            .steered => {
+                try self.clearLive();
+                self.streaming = false;
+                try self.line("{s}↳ note folded into this turn{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            },
             .failed => |name| {
                 try self.clearLive();
                 self.streaming = false;
@@ -249,6 +277,7 @@ const Ui = struct {
             self.worker = null;
             self.busy = false;
             self.streaming = false;
+            try self.clearLive();
             self.dirty = true;
         }
     }
@@ -287,6 +316,29 @@ const Ui = struct {
                     if (c == 'c') try self.interrupt();
                     if (c == 'r') try self.toggleReasoning();
                 },
+                .enter => {
+                    // A slash command runs now (/btw, /stop, /help…); any
+                    // other text is type-ahead for the next prompt and
+                    // Enter on it does nothing until the turn ends.
+                    const text = std.mem.trim(u8, self.input.buf.items, " ");
+                    if (text.len > 0 and text[0] == '/') {
+                        const owned = try self.input.take(alloc);
+                        defer alloc.free(owned);
+                        try self.clearLive();
+                        try self.slash(owned);
+                        try self.drawStatus();
+                        self.dirty = true;
+                        return;
+                    }
+                    self.dirty = true;
+                },
+                // Editing keys apply to the type-ahead buffer.
+                .backspace => self.input.backspace(),
+                .delete => self.input.delete(),
+                .left => self.input.left(),
+                .right => self.input.right(),
+                .home => self.input.cursor = 0,
+                .end => self.input.cursor = self.input.buf.items.len,
                 .char => |c| try self.insertChar(c), // type-ahead for the next prompt
                 .paste => |p| {
                     defer alloc.free(p);
@@ -294,6 +346,7 @@ const Ui = struct {
                 },
                 else => {},
             }
+            self.dirty = true;
             return;
         }
         switch (k) {
@@ -364,6 +417,7 @@ const Ui = struct {
             .mcp_servers = &self.servers,
             .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
             .interrupt = &self.shared.interrupt,
+            .steer = &self.steer,
             .sink = .{ .ctx = &self.shared, .emit = Shared.emit },
         } };
         self.busy = true;
@@ -399,7 +453,22 @@ const Ui = struct {
         var it = std.mem.tokenizeScalar(u8, text[1..], ' ');
         const cmd = it.next() orelse "";
         const eql = std.mem.eql;
-        if (eql(u8, cmd, "quit") or eql(u8, cmd, "exit") or eql(u8, cmd, "q")) {
+        if (eql(u8, cmd, "stop")) {
+            // Same as esc; a word is easier to find than a key when the
+            // screen is moving. Harmless when idle.
+            if (self.busy) try self.interrupt() else try self.line("{s}nothing running{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+        } else if (eql(u8, cmd, "btw")) {
+            const note = std.mem.trim(u8, it.rest(), " ");
+            if (note.len == 0) return self.complain("usage: /btw <note>  — reaches the model on its next call, without stopping the turn");
+            if (!self.busy) return self.complain("nothing running — just type the message");
+            // Echoed like a prompt so the transcript shows where it landed;
+            // the string outlives the input buffer (session arena).
+            const owned = try self.session_alloc.dupe(u8, note);
+            try self.steer.push(self.session_alloc, owned);
+            try self.clearLive();
+            try self.line("{s}❯ {s}{s}  {s}(queued for this turn){s}\n", .{ self.paint(term.ansi.bold ++ term.ansi.magenta), note, self.paint(term.ansi.reset), self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            if (self.tty_out) try self.drawStatus();
+        } else if (eql(u8, cmd, "quit") or eql(u8, cmd, "exit") or eql(u8, cmd, "q")) {
             self.quit = true;
         } else if (eql(u8, cmd, "help")) {
             try self.help();
@@ -517,6 +586,8 @@ const Ui = struct {
             \\  /new         start a new session
             \\  /resume N    switch to session N   /list to see them
             \\  /model [name]  show or switch the model
+            \\  /stop        interrupt the running turn (same as esc)
+            \\  /btw <note>  reach the model on its next call, without stopping
             \\  /quit        leave
             \\  /conventions  the AGENTS.md files that apply here
             \\  /skills       list skills  ·  /skill <name> toggles one on/off
@@ -644,11 +715,16 @@ pub fn run(o: Options) !u8 {
             if (text.len > 0) try ui.submit(text);
         }
 
-        if (ui.raw_in and !ui.busy and ui.dirty) {
-            try ui.drawPrompt();
+        if (ui.raw_in and ui.dirty) {
+            // Idle: the prompt row. Busy: the status+prompt block, so
+            // type-ahead is visible (skipped mid-stream; the text would
+            // fight the redraw).
+            if (ui.busy) {
+                if (ui.tty_out and !ui.streaming) try ui.drawStatus();
+            } else try ui.drawPrompt();
             ui.dirty = false;
         }
-        if (ui.busy and !ui.streaming and ui.live and ui.tty_out) {
+        if (ui.busy and !ui.streaming and ui.live > 0 and ui.tty_out) {
             const now_ms = ui.now();
             if (now_ms - last_frame_ms >= 80) {
                 ui.frame += 1;

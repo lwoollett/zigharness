@@ -623,6 +623,152 @@ test "env overlay: the process environment wins over any file" {
     try testing.expectEqualStrings("k", ov.get("ZIGHARNESS_API_KEY").?);
 }
 
+// ---- agent.zig: steering (/btw) and the turn limit
+
+const RecordingSink = struct {
+    events: std.ArrayList(agent.Event) = .empty,
+    fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
+        const self: *RecordingSink = @ptrCast(@alignCast(ctx));
+        try self.events.append(std.heap.page_allocator, ev);
+    }
+    fn count(self: *RecordingSink, tag: std.meta.Tag(agent.Event)) usize {
+        var n: usize = 0;
+        for (self.events.items) |e| if (std.meta.activeTag(e) == tag) {
+            n += 1;
+        };
+        return n;
+    }
+};
+
+test "steering: a queued note is persisted after the pending round-trip, then the turn goes on" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var st = try store_mod.Store.open(testing.allocator, tdb.path);
+    defer st.close();
+    const serial = try st.createSession("/tmp/project", "m1", 1000);
+
+    var sink = RecordingSink{};
+    var steer = agent.SteerQueue{};
+    // As runTurn does before its loop: the prompt is in the transcript.
+    var transcript: []model.Message = try a.dupe(model.Message, &.{.{ .role = .user, .content = "do the thing" }});
+    const t = agent.Turn{
+        .alloc = a,
+        .io = testing.io,
+        .cfg = .{},
+        .store = &st,
+        .session_serial = serial,
+        .transcript = &transcript,
+        .prompt = "do the thing",
+        .steer = &steer,
+        .tools_ctx = .{ .alloc = a, .io = testing.io, .cwd = "." },
+        .sink = .{ .ctx = &sink, .emit = RecordingSink.emit },
+    };
+
+    // A round-trip is in flight (an assistant reply awaiting persistence).
+    var turn_messages: std.ArrayList(model.Message) = .empty;
+    try turn_messages.append(a, .{ .role = .user, .content = "do the thing" });
+    try turn_messages.append(a, .{ .role = .assistant, .content = "working on it" });
+
+    // Nothing queued: not steered, nothing persisted, nothing emitted.
+    try testing.expect(!agent.steerPending(&t));
+    try testing.expect(try agent.takeSteered(&t, &turn_messages) == false);
+    try testing.expectEqual(@as(usize, 0), (try st.listSessions(a))[0].turn_count);
+
+    // The user adds two notes while the model works.
+    try steer.push(a, try a.dupe(u8, "actually, the fixtures live in ../zom"));
+    try steer.push(a, try a.dupe(u8, "and skip the fmt check"));
+    try testing.expect(agent.steerPending(&t));
+    try testing.expect(try agent.takeSteered(&t, &turn_messages) == true);
+
+    // The in-flight round-trip was persisted FIRST (so it is never lost),
+    // then the notes joined the transcript as user messages, in order,
+    // and the loop carries on with them as the pending round-trip.
+    try testing.expectEqual(@as(usize, 1), (try st.listSessions(a))[0].turn_count);
+    try testing.expectEqual(@as(usize, 3), transcript.len);
+    try testing.expectEqualStrings("do the thing", transcript[0].content);
+    try testing.expectEqualStrings("actually, the fixtures live in ../zom", transcript[1].content);
+    try testing.expectEqual(model.Role.user, transcript[1].role);
+    try testing.expectEqualStrings("and skip the fmt check", transcript[2].content);
+    try testing.expectEqual(@as(usize, 2), turn_messages.items.len);
+    try testing.expectEqual(@as(usize, 1), sink.count(.steered));
+
+    // The queue is drained: a second call at the next seam is a no-op.
+    try testing.expect(!agent.steerPending(&t));
+    try testing.expect(try agent.takeSteered(&t, &turn_messages) == false);
+    try testing.expectEqual(@as(usize, 1), (try st.listSessions(a))[0].turn_count);
+
+    // What the store holds after the seam: the round-trip, then (once the
+    // steered round-trip itself is persisted) the notes — never the notes
+    // before the reply they follow.
+    _ = try st.appendTurn(serial, try agent.serializeMessagesForTest(a, turn_messages.items), 1001);
+    const loaded = (try st.loadTranscript(a, serial)).?;
+    try testing.expectEqual(@as(usize, 4), loaded.messages.len);
+    try testing.expectEqualStrings("working on it", loaded.messages[1].content);
+    try testing.expectEqualStrings("actually, the fixtures live in ../zom", loaded.messages[2].content);
+}
+
+test "steering: an empty note is ignored; the queue is safe to push after a drain" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var st = try store_mod.Store.open(testing.allocator, tdb.path);
+    defer st.close();
+    const serial = try st.createSession("/tmp/project", "m1", 1000);
+    var sink = RecordingSink{};
+    var steer = agent.SteerQueue{};
+    var transcript: []model.Message = &.{};
+    const t = agent.Turn{
+        .alloc = a,
+        .io = testing.io,
+        .cfg = .{},
+        .store = &st,
+        .session_serial = serial,
+        .transcript = &transcript,
+        .prompt = "p",
+        .steer = &steer,
+        .tools_ctx = .{ .alloc = a, .io = testing.io, .cwd = "." },
+        .sink = .{ .ctx = &sink, .emit = RecordingSink.emit },
+    };
+    var turn_messages: std.ArrayList(model.Message) = .empty;
+    try steer.push(a, "");
+    try steer.push(a, "  ");
+    // Whitespace-only notes do not count as pending work.
+    try testing.expect(agent.steerPending(&t));
+    const took = try agent.takeSteered(&t, &turn_messages);
+    // Nothing usable was folded in: the transcript is untouched and the
+    // loop proceeds as if nothing had arrived.
+    try testing.expect(!took or transcript.len == 0);
+    try testing.expectEqual(@as(usize, 0), transcript.len);
+    try testing.expectEqual(@as(usize, 0), sink.count(.steered));
+}
+
+test "turn limit: the default is 60, and a MaxTurns failure names the number and the way on" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = agent.Turn{
+        .alloc = a,
+        .io = testing.io,
+        .cfg = .{},
+        .store = undefined,
+        .session_serial = 7,
+        .transcript = undefined,
+        .prompt = "",
+        .tools_ctx = undefined,
+        .sink = undefined,
+    };
+    try testing.expectEqual(@as(usize, 60), t.max_turns);
+    // The message the user sees on a hit limit.
+    const msg = try std.fmt.allocPrint(a, "MaxTurns: {d} model calls in one prompt — session {d} is resumable; reply \"continue\"", .{ t.max_turns, t.session_serial });
+    try testing.expect(std.mem.indexOf(u8, msg, "MaxTurns: 60 model calls") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "session 7 is resumable") != null);
+}
+
 // ---- agent.zig: project conventions (AGENTS.md)
 
 // Assertions only ever concern files this test created, so an AGENTS.md

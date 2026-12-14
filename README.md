@@ -29,6 +29,14 @@ is rebuilt from the stored turns on every start.
 - MCP tools — servers from `ZIGHARNESS_MCP` join every turn as
   `<server>__<tool>`, dispatched to the server's `tools/call`
 
+Limits, so a refusal is never a surprise: `read`, `edit` and `write` work
+up to 16 MiB per file (`read` pages within it by line; over it, the
+result says so and names a `tail -c` that works); one tool result is at
+most 64 KB, with a marker saying where it was cut and how to continue; a
+turn is at most 60 model calls — a runaway guard, not a budget — and
+hitting it leaves the session resumable (`reply "continue"`). A tool
+error names the cause and, where there is one, the fix.
+
 ## Install
 
 Requires zig 0.17.1+ and a clone of this repo (the `zom` dependency
@@ -61,8 +69,11 @@ export ZIGHARNESS_API_KEY=... ZIGHARNESS_MODEL=moonshotai/kimi-k3.1-pro
 ### The TUI
 
 Text prints into the normal terminal — scrollback, selection, copy and
-search all work — and only the live line is redrawn: the `❯` prompt when
-idle, a spinner with elapsed time while the model thinks.
+search all work — and only the live lines are redrawn: the `❯` prompt
+when idle; while the model works, a spinner with elapsed time and the
+`❯` prompt beneath it. The prompt stays there so you can keep typing:
+slash commands run at once, anything else is held as type-ahead for the
+next prompt.
 
 ```
 ❯ Read note.txt and tell me the secret word
@@ -70,7 +81,7 @@ idle, a spinner with elapsed time while the model thinks.
 The secret word is **pinecone**.
 
 ❯ ⠋ thinking… (12s)
-```
+❯ /btw the fixtures are in ../zom
 
 | key | |
 |---|---|
@@ -79,11 +90,12 @@ The secret word is **pinecone**.
 | `↑` / `↓` | prompt history |
 | `ctrl+a` `ctrl+e` | start / end of line |
 | `ctrl+u` `ctrl+k` `ctrl+w` | clear line / kill to end / kill word |
-| `esc` / `ctrl+c` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk |
+| `esc` / `ctrl+c` / `/stop` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk |
+| `/btw <note>` | steer the running turn: the note reaches the model on its next call — the current round-trip is persisted first, the note follows it as a user message, and the turn continues. Tool calls the model had queued before the note are skipped and marked as such |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
 
 `/new` `/resume N` `/list` `/model [name]` `/cost` `/conventions` `/skills`
-`/skill <name>` `/help` `/quit`. `/model` alone shows the model; with a
+`/skill <name>` `/btw <note>` `/stop` `/help` `/quit`. `/model` alone shows the model; with a
 name it switches mid-session, applies from the next turn and is stored on
 the session so a resume keeps it. `ctrl+r` shows or hides the model's
 reasoning as it streams.

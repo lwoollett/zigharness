@@ -227,7 +227,8 @@ pub fn main(init: std.process.Init) !u8 {
         .budget = &budget,
         .mcp_servers = &mcp_servers,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
-        .max_turns = if (is_improve) 60 else 25,
+        // `improve` and ordinary turns share the default (see Turn).
+        .max_turns = 60,
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch {
         // The sink already reported the failure; just fail the exit.
@@ -260,6 +261,7 @@ const CliSink = struct {
             .status => |s| std.debug.print("llm: {s}\n", .{s}),
             .persisted => {},
             .interrupted => try writeOut(self.io, "[interrupted]\n"),
+            .steered => {}, // the one-shot commands have no /btw
             .conventions => |paths| {
                 for (paths) |p| try writeOut(self.io, fmtLine(&buf, "[conventions] {s}\n", .{p}));
             },
