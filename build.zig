@@ -15,12 +15,18 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        // Release binaries are stripped: ~25 MB with debug_info -> ~18
+        // MB, and the harness has no crash-analysis workflow needing
+        // symbols. (.small auto-strips.)
+        .strip = optimize == .fast,
         .imports = &.{.{ .name = "zom", .module = zom_mod }},
     });
     const exe = b.addExecutable(.{
         .name = "zigharness",
         .root_module = exe_mod,
     });
+    // Release artifacts are stripped: 25 MB with debug_info -> ~18 MB,
+    // and the harness has no crash-analysis workflow that needs symbols.
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
