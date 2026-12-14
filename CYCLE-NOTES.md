@@ -616,3 +616,57 @@ calls; with blocks now tall, consider not drawing it when a tool is
 mid-flight. (c) `toolDisplay` for `edit` could colour the `-`/`+` lines
 red/green under colour. (d) Cycle 24 (a)–(b), cycle 23 (a)–(b), cycle
 22 (a)–(e), cycle 21 (a)–(c) still stand.
+
+## 2026-12-14 (cycle 26) — install.sh runs the installed binary once
+
+**What**: Landed cycle 21's candidate (a) / NOTES (a). After the
+rename-install, `install.sh` now runs `"$BIN_DIR/zigharness" list
+>/dev/null` under the script's `set -e`, so an installed binary that
+will not start terminates the installer instead of being announced as
+"installed" (the exact failure of cycle 21: macOS killed the
+re-installed copy on every exec, and `install.sh` printed a path and
+exited 0). README's install section documents the run-once.
+
+This entry is a reconstruction: the cycle died composing it. Mid-edit
+of the append — cut at the words "printed a path a" — the harness
+printed `error: WriteFailed` and segfaulted, and the unflushed session,
+draft included, was lost from the store. Diagnosed and fixed after, as
+plain commits (`eb68692`, `d874829`): O_NONBLOCK set on stdin is a
+flag of the open file description 0/1/2 share, so every render raced
+the terminal — a render big enough to fill the pty buffer hit EAGAIN,
+and the error return unwound `tui.run` while the agent thread was
+still writing events into its dead frame and round-trips into the
+closing store. `term.NonBlocking` is gone (stdin is poll-gated, the
+tty stays blocking), `run` interrupts and joins the worker on ANY
+exit, and both are pinned by regression tests. Re-gating then exposed
+`mcp`'s server reaper calling `std.os.linux.waitpid` — a Linux
+syscall number, SIGSYS on macOS — which had been crashing the test
+runner at the first MCP teardown all along.
+
+**Learned**: (1) `fcntl(0, F_SETFL, O_NONBLOCK)` is not scoped to
+fd 0: a shell dups one tty description to 0/1/2, so stdout writes went
+non-blocking too; provable in five lines with openpty + dup2. (2) The
+segfault was the stranded worker, not the write error: an error return
+from the TUI loop used to skip the post-loop join — the same exit path
+must own the join, not just the happy path. (3) `zig build test` can
+print `failed command` and still exit 0 with "69/69 passed": the
+listen-mode runner's reported results win over the process exit, so
+the gate masked a crashing runner for days. Running the test binary
+directly is the honest check — that is how the SIGSYS surfaced. (4) A
+pty test must wait for the banner before feeding input (pre-raw-mode
+input is eaten by the canonical line discipline: echo, BEL, 4096-byte
+lines) and must close its own slave fd, or the master never EOFs. (5)
+An undrained macOS pty accepts only a few KB, so a non-blocking stdout
+fails on the first sizable render.
+
+**Tests**: the cycle's own change is script-only (no unit surface);
+`zig build test` exit 0 (67 at commit time — unknowingly then, through
+the masking of Learned (3)). The follow-up commits carry the new pins:
+a pty backpressure e2e and an agent-join mock-LLM test in
+`harness_test.zig` (69 total; both red on the pre-fix code — exit 1 +
+`WriteFailed`, and an unpersisted round-trip).
+
+**Next-cycle candidates**: (a) The gate itself: also run the test
+binary directly (or at least document the listen-mode masking) — a
+crashing suite must never look green. (b) Cycle 21 (c), cycle 22
+(a)–(e), cycle 23 (a)–(b), cycle 24 (a)–(b) still stand.
