@@ -365,3 +365,49 @@ let a long cycle be steered from a script. (d) The `max_output_bytes`
 file pages 64 KB at a time — a byte-offset start (FEEDBACK §5) is the
 real fix and is still new surface. (e) `workDir`'s silent cwd fallback
 (cycle 19 (a)) still stands.
+
+## 2026-12-14 (cycle 21) — install.sh: the reinstalled binary was killed on exec
+
+**What**: `install.sh` now installs by rename (copy to `$dst.new.$$`,
+chmod, `mv -f`) instead of `cp` over the existing path. With the old
+`cp`, a re-install produced a binary macOS refused to run: 40/40 execs
+died with SIGKILL before `main`, crash report `EXC_CRASH / SIGKILL
+(Code Signature Invalid)`, termination `CODESIGNING / Taskgated Invalid
+Signature`. Same bytes as the working build (identical SHA-256, same
+xattrs, `codesign -v` passes on the broken copy) — the only difference
+was that the kernel's signature cache was keyed to the inode `cp` had
+truncated and rewritten. A fresh inode (new path, or rename) is fine.
+
+**Learned**: (1) "The installed binary does nothing" is a *very*
+different bug from "the binary crashes": no stderr, no output, exit
+137. The diagnostic was `~/Library/Logs/DiagnosticReports/*.ips`,
+which names the signal and the codesigning reason in its first JSON
+object — read that before touching the code. (2) Several false leads
+cost more than the fix: `strings` found *no* known strings in either
+binary (Mach-O + `strings` on this box is just not a probe — never use
+it to prove a build contains a change), `cmp` on the two files was
+itself killed (exit 137, misread as memory), and `HOME=$(mktemp -d)`
+on the same line made `~` point into the temp dir so the binary "was
+not found". Behavioral verification (run the thing) beat every static
+check here. (3) A ReleaseFast build was only implicated because
+`install.sh` builds ReleaseFast; the debug `zig-out` passing while the
+installed copy died was a build-mode red herring — the installed copy
+was simply a different inode. (4) The harness `edit` tool refused a
+single-line, unique `oldText` this cycle too ("Invalid arguments for
+edit"), so FEEDBACK §3's "multi-line" framing is wrong — the common
+factor is still unidentified; every edit in this session went through
+Python. Candidate for the harness that runs this agent.
+
+**Tests**: installed copy: 10/10 execs exit 0 (was 0/10). pty smoke on
+`~/.local/bin/zigharness` with the slow SSE stub: `/btw` accepted
+mid-turn, "note folded into this turn", model answered again, `/stop`
+idle harmless; stored transcript `user / assistant / user(note) /
+assistant`. `sh -n install.sh` parses. `zig build test` exit 0 (48),
+`zig fmt --check .` clean. `.env` preserved (14:16 mtime).
+
+**Next-cycle candidates**: (a) `install.sh` prints the installed path
+but never verifies the binary runs; one `"$BIN_DIR/zigharness" list
+>/dev/null` after install would have surfaced this in the installer
+instead of in the user's terminal. (b) FEEDBACK §3: the harness `edit`
+refusal is not multi-line-specific (single-line refusal seen in cycle
+21); needs the harness's own repro. (c) Cycle 20 (a)–(e) still stand.
