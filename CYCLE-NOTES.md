@@ -566,3 +566,53 @@ the system prompt could ask for that order — cheap, but measure before
 and after. (b) `hasTopLevelKey` assumes flat objects (every tool is);
 a nested-args tool would need a real parser. (c) Cycle 23 (a)–(b),
 cycle 22 (a)–(e) and cycle 21 (a)–(c) still stand.
+
+## 2026-12-14 (cycle 25) — prompts go cyan; tool calls render as code blocks
+
+**What**: The user's prompt and a markdown heading were the same
+colour (bold magenta; only `❯` vs `▌` told them apart), and a tool call
+was one dim line of truncated JSON (`[tool bash] {"command":"cd …` cut
+at 120 bytes). Now: the prompt is **bright cyan** — echoed prompt, the
+live input chevron and the `/btw` echo alike, via one `user_color`
+constant — and a heading stays magenta. A tool call is a **yellow**
+label above a code block drawn exactly like a markdown fence (dim `│`
+bar, body verbatim) and exactly as tall as its content. The body is
+what the call does, not its JSON: `agent.toolDisplay` extracts the
+command for `bash` (all heredoc lines, plus `# timeout Ns`), the path
+and `offset · limit` for `read`, a `--- old / +++ new` diff for `edit`,
+path + content for `write`, and `key: value` lines for `trim`/MCP tools;
+numbers are accepted as numbers or strings. The one-shot `run` gets the
+same block with the default (unstyled) shape. New `markdown.codeBlock`
+and `markdown.userBlock` primitives; `Style` gains `user` and `tool`.
+
+**Learned**: (1) The event carried only `brief(args)` — a 120-byte JSON
+prefix — so the UI could never have shown the real command. The fix is
+at the seam: the agent emits `display` (formatted, verbatim) alongside
+`summary`; the UI still owns presentation. (2) `timeout`/`offset`/
+`limit` arrive as JSON *numbers*, and a string-only lookup silently
+dropped them — the unit test caught it before the eye did. (3) A
+trailing `\n` in `oldText` rendered as a spurious blank line in the
+diff; one trailing newline is dropped, a genuinely blank last line is
+kept (pinned by test). (4) In the pty, `\n` is ctrl+j (newline inside
+the prompt), not submit — a driver must send `\r`. (5) A stub that
+emits tool calls runs REAL tools in the real cwd: the smoke's fake
+`write` created `notes.txt` in the repo (caught, removed). Run such
+smokes from a temp dir. (6) The one-shot `[tool x] failed: …` line had
+no trailing newline, gluing the next label on — fixed while here.
+
+**Tests**: `harness_test.zig` +1 (`toolDisplay`: bash heredoc + numeric
+timeout, read with and without a window, the edit diff incl. the
+trailing-newline rule, write, an MCP tool with number + object values,
+unparseable args); `markdown.zig` +2 (`codeBlock` one/many/empty/
+styled; `userBlock` single, multi-line continuation, styled). `zig
+build test` exit 0 (67), `zig fmt --check .` clean. pty smoke with a
+5-call stub: colours as described, `NO_COLOR` plain; piped `run` shows
+the same block and each failure on its own line.
+
+**Next-cycle candidates**: (a) Tool *output* is still only the first
+line (now 400 bytes); a collapsible or `tail`-style result block is
+new surface. (b) The `⠋ thinking…` live line redraws between tool
+calls; with blocks now tall, consider not drawing it when a tool is
+mid-flight. (c) `toolDisplay` for `edit` could colour the `-`/`+` lines
+red/green under colour. (d) Cycle 24 (a)–(b), cycle 23 (a)–(b), cycle
+22 (a)–(e), cycle 21 (a)–(c) still stand.
