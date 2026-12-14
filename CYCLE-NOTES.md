@@ -855,3 +855,75 @@ rows-only rewrite would keep the keystroke cost down there too.
 (b) The bar's estimate is the `/cost` one — an estimate; a measured
 usage from the last call could be shown beside it. (c) Cycle 28 (a)–(c)
 still stand.
+
+## 2026-12-15 (cycle 30) — `!command`: a shell line for the screen, mid-turn too
+
+**What**: Operator request (plan in `bash_plan.md`, three decisions):
+a line starting with `!` runs in bash here — the session cwd, the
+`bash` tool's executor (`tools.runShell`, committed first with its
+own tests) — and its output prints dim, stdout then stderr, with a
+status line only when the exit was not clean. Local only: nothing
+enters the transcript, nothing is persisted, `/cost` and the gauge do
+not move. It runs while a turn is running too (never type-ahead); the
+output lands between the model's deltas and the reply continues below
+it. One at a time, because the job shares the turn's one interrupt
+flag: esc stops both. A display cap of 4 MiB replaces the tool's
+64 KB one for this path (the command is stopped; the line says so).
+The job runs on its own thread with its own arena (the session arena
+is already shared by two threads); the result travels as
+`Event.shell_end` carrying that arena, freed at the one render site.
+`Ui.running()` (turn or job) now gates the status row, the spinner
+and the pipe-mode pacing; `busy` stays "a turn runs". `/help` and the
+README describe it.
+
+**Learned**: (1) A dangling slice passed the suite and failed by
+hand: `runNow` sliced the trimmed line out of the input buffer
+*before* `take`, which may move the storage, so `/quit` while busy
+arrived as freed `0xAA` bytes, matched no command, and the UI never
+quit. The existing tests finish only when idle; the new quit-while-
+busy test caught it — a 30 s spinner, then `/quit/quit/quit/quit` in
+the prompt. Rule: take the owned line first, slice that. (2) While
+moving the busy-branch slash dispatch into `runNow` I dropped it
+entirely for a moment — `/btw`, `/stop`, `/quit` while busy became
+type-ahead — and no existing test noticed, because every busy test
+either tests `/btw` from idle or finishes idle. Coverage follows the
+keys the author thought to press. (3) Cycle 29 (2) repeated one layer
+deeper: `finish` set `done` up front, so a failure *inside* `finish`
+leaked the child (two orphans, by `ps`). `done` now moves only once
+the child is reaped; `errdefer abort` covers the inside. (4) A trace
+script that SIGKILLs at its own deadline reports "exited" for a
+process it killed: the first quit trace was green and the TUI was
+still running. Measure the exit, do not assume it from a closed pty.
+(5) The stream loop polls the interrupt flag between lines, so a
+turn holding a silent model call ends "interrupted" only at the next
+chunk — the held chunk may still print first. Documented in the test
+and README rather than papered over. (6) `zig build` prints the
+*previous* failed run's `failed command: … --listen=-` line from the
+cache even when the re-run passed; `test-direct` is the honest exit.
+
+**Tests**: three pty tests: idle (`!echo hi` clean and silent,
+stdout+stderr+`exited with code 3`, `!` usage, `  !echo` is a prompt,
+one model call, no `echo hi` in its body, `/cost` `calls 1`);
+mid-turn (`side` lands between `line one` and `line two`, no `bash`
+label over the turn's status, esc stops the job within ~1 s and the
+turn ends `⨯ interrupted`, no `sleep` survives, a fresh `!` runs at
+once); one-at-a-time, the 4 MiB cap (line count between the cap and
+cap + 1 MiB), and quit-while-running (exit 0 within 5 s, no `sleep`
+left). `PtyTui.expectPos` searches from an offset (recurring text,
+and the echo line holds the output word). `zig build test` exit 0,
+`test-direct` exit 0, `All 80 tests passed.`; no orphans after the
+suite.
+
+**Next-cycle candidates**: (a) `!command` output is buffered until
+the job ends; a streaming display (pipe to the screen as it arrives)
+would serve `!tail -f` — the plan's option (ii), deferred. (b) A
+`!timeout`-style flag for lines that need longer than the 60 s
+inactivity timeout. (c) `.tool_start` does not `finish()` the markdown
+stream: a model that emits text and a tool call in one message splits
+its paragraph around the tool block (pre-existing, same class as the
+mid-stream fix here). (d) `session_alloc` is a plain arena shared by
+the UI thread and the turn's worker; wrap it in
+`std.heap.ThreadSafeAllocator` as its own commit with a test. (e)
+The `!` echo/output colours were not pinned in the pty tests
+(NO_COLOR); a colour-terminal trace could confirm them. (f) Cycle 29
+(a)–(c) still stand.
