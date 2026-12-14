@@ -23,6 +23,7 @@ const tui = @import("tui.zig");
 const mcp = @import("mcp.zig");
 
 const writeOut = term.writeOut;
+const markdown = @import("markdown.zig");
 
 const usage =
     \\zigharness — minimal coding agent on zom
@@ -185,6 +186,11 @@ pub fn main(init: std.process.Init) !u8 {
     var active: std.ArrayList([]const u8) = .empty;
     var budget = agent.ContextBudget{ .context_tokens = cfg.context_tokens, .trim_mode = if (cfg.compact) .threshold else .last_resort };
     var sink = CliSink{ .io = io, .session = session_serial, .show_reasoning = envSet(&env, "ZIGHARNESS_REASONING") };
+    // The reply is rendered as markdown when stdout is a terminal, and
+    // passes through as the model wrote it when it is piped.
+    var md = markdown.Stream.init(init.gpa, .{});
+    defer md.deinit();
+    if (try std.Io.File.stdout().isTty(io)) sink.md = &md;
 
     // MCP: connect for this turn, report notes through the sink, close at exit.
     var mcp_notes: std.ArrayList([]const u8) = .empty;
@@ -242,10 +248,36 @@ const CliSink = struct {
     io: std.Io,
     session: u64,
     show_reasoning: bool = false,
+    /// Markdown renderer for the reply in flight. Piped output gets no
+    /// colour, so this only shapes blocks (fence bars, list markers).
+    md: ?*markdown.Stream = null,
 
     fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
         const self: *CliSink = @ptrCast(@alignCast(ctx));
         var buf: [512]u8 = undefined;
+        if (self.md) |md| switch (ev) {
+            .text => |t| {
+                const out = try md.feed(t);
+                defer md.alloc.free(out);
+                try writeOut(self.io, out);
+                return;
+            },
+            .text_end => {
+                const out = try md.finish();
+                defer md.alloc.free(out);
+                try writeOut(self.io, out);
+                return;
+            },
+            // The turn ends without `text_end` (interrupted, failed):
+            // whatever the renderer holds still prints, then the event's
+            // own line follows on a fresh line.
+            .interrupted, .failed => {
+                const out = try md.finish();
+                defer md.alloc.free(out);
+                try writeOut(self.io, out);
+            },
+            else => {},
+        };
         switch (ev) {
             .prompt => |p| {
                 try writeOut(self.io, "> ");

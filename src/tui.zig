@@ -14,6 +14,7 @@ const store_mod = @import("store.zig");
 const agent = @import("agent.zig");
 const term = @import("term.zig");
 const mcp = @import("mcp.zig");
+const markdown = @import("markdown.zig");
 
 const Key = term.Key;
 const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
@@ -108,6 +109,9 @@ const Ui = struct {
     show_reasoning: bool = false,
     /// Reasoning text was printed on the current line; the answer needs a newline first.
     reasoning_shown: bool = false,
+    /// Markdown renderer for the assistant message in flight; a line is
+    /// held until complete so a heading is styled before it prints.
+    md: markdown.Stream,
     /// Notes queued for the running turn (/btw); handed to each Turn.
     steer: agent.SteerQueue = .{},
     quit: bool = false,
@@ -137,6 +141,17 @@ const Ui = struct {
         }
         try term.writeOut(self.io, aw.written());
         self.live = 0;
+    }
+
+    /// A turn that ends without `text_end` (interrupted, failed): print
+    /// whatever the renderer is holding and reset it, so the next message
+    /// neither inherits a partial line nor opens inside a stale fence.
+    fn releaseHeld(self: *Ui) !void {
+        const out = try self.md.finish();
+        defer self.ui_alloc.free(out);
+        if (out.len > 0) try term.writeOut(self.io, out);
+        self.streaming = false;
+        self.reasoning_shown = false;
     }
 
     /// A fixed line that scrolls into the transcript.
@@ -202,10 +217,23 @@ const Ui = struct {
                     self.reasoning_shown = false;
                 }
                 self.streaming = true;
-                try term.writeOut(self.io, t);
+                // Rendered line by line; an empty result means the
+                // delta ended inside a line, which is held until more
+                // arrives or the message ends.
+                const out = try self.md.feed(t);
+                defer self.ui_alloc.free(out);
+                if (out.len > 0) try term.writeOut(self.io, out);
             },
             .text_end => {
-                if (self.streaming) try term.writeOut(self.io, "\n");
+                // Every rendered line ends in its own newline; release
+                // the held partial line rather than adding a blank one.
+                const out = try self.md.finish();
+                defer self.ui_alloc.free(out);
+                if (out.len > 0) {
+                    try term.writeOut(self.io, out);
+                } else if (self.reasoning_shown) {
+                    try term.writeOut(self.io, "\n");
+                }
                 self.streaming = false;
                 self.reasoning_shown = false;
             },
@@ -239,7 +267,7 @@ const Ui = struct {
             .persisted => |p| self.turns = p.turns,
             .interrupted => {
                 try self.clearLive();
-                self.streaming = false;
+                try self.releaseHeld();
                 try self.line("{s}⨯ interrupted{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             },
             .steered => {
@@ -249,7 +277,7 @@ const Ui = struct {
             },
             .failed => |name| {
                 try self.clearLive();
-                self.streaming = false;
+                try self.releaseHeld();
                 try self.line("{s}error: {s} — session {d} is resumable{s}\n", .{ self.paint(term.ansi.red), name, self.session_serial, self.paint(term.ansi.reset) });
             },
             .conventions => |paths| {
@@ -661,10 +689,22 @@ pub fn run(o: Options) !u8 {
         .budget = .{ .context_tokens = o.context_tokens, .trim_mode = o.trim_mode },
         .servers = servers,
         .shared = .{ .alloc = o.session_alloc },
+        .md = markdown.Stream.init(o.ui_alloc, .{}),
     };
     ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;
+    // Markdown palette: only when the rest of the UI is coloured.
+    if (ui.colors) ui.md.style = .{
+        .heading = term.ansi.bold ++ term.ansi.magenta,
+        .bold = term.ansi.bold,
+        .italic = "\x1b[3m",
+        .code = "\x1b[36m",
+        .quote = "\x1b[2;37m",
+        .dim = term.ansi.dim,
+        .reset = term.ansi.reset,
+    };
     defer ui.input.deinit(o.ui_alloc);
     defer ui.decoder.deinit(o.ui_alloc);
+    defer ui.md.deinit();
 
     var raw = term.RawMode{};
     var nb = term.NonBlocking{};

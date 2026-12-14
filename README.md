@@ -78,10 +78,19 @@ when idle; while the model works, a spinner with elapsed time and the
 slash commands run at once, anything else is held as type-ahead for the
 next prompt.
 
+Assistant replies are rendered as markdown when stdout is a terminal:
+headings, fenced and indented code (a dim `│` bar, body verbatim),
+lists, quotes, rules, and inline `code`, **bold** and *italic*.
+Anything it does not recognise passes through as text. A reply is
+rendered line by line as it streams, so a heading is styled before it
+prints; a line still arriving when the turn is interrupted is printed
+as-is and an open code block is closed. Piped output is the model's
+text verbatim.
+
 ```
 ❯ Read note.txt and tell me the secret word
 [tool read] {"path":"note.txt"}
-The secret word is **pinecone**.
+The secret word is pinecone.
 
 ❯ ⠋ thinking… (12s)
 ❯ /btw the fixtures are in ../zom
@@ -241,6 +250,7 @@ shown is never repeated.
 ```
 src/main.zig      CLI entry: tui / run / resume / improve / list / show
 src/tui.zig       inline UI: worker thread, event rendering, slash commands
+src/markdown.zig  markdown → ANSI, line at a time (TUI and tty one-shots)
 src/term.zig      terminal primitives: raw mode, key decoder, line editor
 src/agent.zig     the loop, UI-agnostic: events in, persistence out
 src/llm.zig       SSE chat-completions client (std.http, TLS), stream assembly
