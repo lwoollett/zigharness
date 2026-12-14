@@ -40,6 +40,10 @@ install_bin() {
 install_bin zig-out/bin/zigharness "$BIN_DIR/zigharness"
 if [ -f zig-out/bin/mcp-echo-server ]; then install_bin zig-out/bin/mcp-echo-server "$DATA_DIR/mcp-echo-server"; fi
 
+# Run the installed binary once: a bad install (macOS signature cache, wrong
+# arch) must fail here, not on the user's first launch.
+"$BIN_DIR/zigharness" list >/dev/null
+
 # Example env on first install only (never overwrite a real key).
 if [ ! -f "$DATA_DIR/.env" ]; then
   cat > "$DATA_DIR/.env" <<ENVEOF

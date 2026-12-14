@@ -52,7 +52,9 @@ zom checkout — or edit `build.zig.zon` to point elsewhere).
 
 Installs `zigharness` into `~/.local/bin`, writes a starter
 `~/.zigharness/.env` (set `ZIGHARNESS_API_KEY`), and keeps state in
-`~/.zigharness/harness.db`.
+`~/.zigharness/harness.db`. The installer runs the installed binary once
+(`list`) and fails if it does not start, so a broken install is caught
+before the first launch.
 
 ## Usage
 
