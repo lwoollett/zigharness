@@ -291,3 +291,77 @@ misfiring on text containing the `**` or `{` of a nearby line.
 (d) `install.sh` and the README clone over ssh (`git@github.com:`), which
 needs uploaded keys; an https URL works for everyone and the push remote
 can still be ssh.
+
+## 2026-12-14 (cycle 20) — feedback round: steering, the turn limit, honest errors
+
+**What**: acted on `FEEDBACK.md` in full, in two commits. (1) `Turn.max_turns`
+25 → 60 (the `improve` path already ran at 60; `main.zig` now uses one
+number), and the `MaxTurns` failure says `MaxTurns: 60 model calls in one
+prompt — session N is resumable; reply "continue"` instead of the bare
+word. (2) The TUI keeps the `❯` prompt on screen while busy, under the
+status line, so type-ahead is visible and editable (editing keys now
+work on the type-ahead buffer; before, backspace was swallowed too).
+`/stop` is the esc interrupt under a name. `/btw <note>` is steering: a
+`SteerQueue` in `Turn` that the loop drains at three seams — loop top,
+between tool calls (pending calls answered `[skipped: the user added a
+note before this ran]` so the transcript stays API-valid), and the
+final-reply exit — persisting the pending round-trip FIRST, then folding
+the note in as a user message, then continuing the same turn. (3) The
+shared `Args.parse` (`catch null` → "Invalid arguments") now keeps the
+JSON error, its byte offset, the text there, and a hint ("a raw control
+character inside a string — escape newlines as \n…"). (4) `explain()`
+maps Zig error names to their cause ("FileNotFound — no such file
+(relative paths resolve against the session directory)"). (5) `read`'s
+cap 64 KB → 16 MiB; `max_edit_bytes` now follows it. README documents
+all three limits, the two-row live block, and both commands.
+
+**Learned**: (1) §3's diagnosis in FEEDBACK.md was wrong in an
+interesting way: a probe with the real multi-line payload parsed fine.
+The rejections were the *model's* payloads (a raw newline in a JSON
+string: `SyntaxError` at byte 31). The tool was correct to refuse; its
+sin was discarding the one fact — the byte — that would have fixed the
+payload in one retry. Meanwhile the harness this agent runs under
+refused the same valid edit five times with the identical message, so
+the bug is live in some `edit` somewhere; zigharness's own now cannot
+do it. (2) A probe-to-file is the only way to see anything in this test
+setup — but `src/tests.zig` must reference the probe file *inside* its
+`test { }` block, and the file must live under `src/` (an import from
+`.zig-cache/` is "outside module path"). (3) The 4 MiB
+`default_max_value_len` in std.json applies to the `Reader` path only;
+`initCompleteInput` parses a 5 MiB string, so a 16 MiB `write` is
+coherent with a 16 MiB `read` (verified before committing to the number).
+(4) The smoke test found two real bugs the unit tests could not: Enter
+was unhandled in the busy branch (so `/btw` could never fire from the
+keyboard), and a note arriving during a *final* (no-tools) round-trip
+was orphaned — the loop returned before any seam drained the queue. The
+second is the "steering at the last seam" case; it now persists the
+reply, folds the note, and continues. (5) `std.json.Diagnostics` +
+`enableDiagnostics` is the whole API for "where did it break"; the
+`catch null` had hidden it for every tool at once. (6) Python-heredoc
+edits of Zig source: a Zig multiline literal `\\` in the source must be
+written raw (`r'''…'''`) or the match fails silently in `count()`.
+
+**Tests**: `zig build test` exit 0 (48 tests, three new: steering
+persists the pending round-trip first, folds notes in order, emits
+`.steered` once, drains, is a no-op on the second seam, and the stored
+transcript reads reply → note; whitespace-only notes are ignored and
+the seam reports not-steered; `max_turns` default is 60 and the
+failure names the number). A pty smoke with a slow SSE stub (3 s hold)
+proved the keyboard path end to end: `/btw` accepted mid-turn, "note
+folded into this turn" printed, the model answered again, and the
+stored transcript was `user / assistant / user(note) / assistant`.
+`/stop` while idle is harmless. `zig fmt --check .` clean; cross-compile
+gates (x86_64-linux-gnu, x86_64-macos, aarch64-linux-gnu) exit 0.
+
+**Next-cycle candidates**: (a) `/btw` during a *tool-calling* round has
+unit coverage at the seam but no pty smoke (the stub never emits tool
+calls); a stub that returns one `bash` call would close it. (b) A
+steered note is echoed as `❯ …  (queued for this turn)` and then
+"note folded" — two lines for one event; fold the second into the first
+once the timing is trusted. (c) `main.zig`'s one-shot commands have no
+`/btw`; a `--btw` flag or reading stdin mid-run for `improve` would
+let a long cycle be steered from a script. (d) The `max_output_bytes`
+64 KB cap now sits far below the 16 MiB read cap; a `read` of a 10 MiB
+file pages 64 KB at a time — a byte-offset start (FEEDBACK §5) is the
+real fix and is still new surface. (e) `workDir`'s silent cwd fallback
+(cycle 19 (a)) still stands.
