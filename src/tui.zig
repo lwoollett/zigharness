@@ -431,7 +431,18 @@ const Ui = struct {
         } else if (eql(u8, cmd, "cost")) {
             try self.cost();
         } else if (eql(u8, cmd, "model")) {
-            try self.line("{s}\n", .{self.cfg.model});
+            const arg = it.next() orelse return self.line("{s}\n", .{self.cfg.model});
+            if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
+            if (eql(u8, arg, self.cfg.model)) {
+                try self.line("{s}model {s} (unchanged){s}\n", .{ self.paint(term.ansi.dim), arg, self.paint(term.ansi.reset) });
+                return;
+            }
+            // Outlives this call: the agent thread reads cfg.model from
+            // the next Turn onward, so it cannot live in the input buffer.
+            const name = try self.ui_alloc.dupe(u8, arg);
+            self.cfg.model = name;
+            try self.store.setSessionModel(self.session_serial, name);
+            try self.line("{s}model {s}{s}\n", .{ self.paint(term.ansi.bold), name, self.paint(term.ansi.reset) });
         } else {
             try self.complain("unknown command; /help lists them");
         }
@@ -505,7 +516,8 @@ const Ui = struct {
         try self.line(
             \\  /new         start a new session
             \\  /resume N    switch to session N   /list to see them
-            \\  /model       show the model        /quit to leave
+            \\  /model [name]  show or switch the model
+            \\  /quit        leave
             \\  /conventions  the AGENTS.md files that apply here
             \\  /skills       list skills  ·  /skill <name> toggles one on/off
             \\  /cost         tokens used; ctrl+r shows or hides reasoning

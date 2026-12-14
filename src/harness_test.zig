@@ -223,6 +223,25 @@ test "session round-trips through zom; strings outlive the transaction" {
     try testing.expect((try st2.loadTranscript(a, 99999)) == null);
 }
 
+test "setSessionModel switches mid-session and survives resume" {
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var st = try store_mod.Store.open(testing.allocator, tdb.path);
+    defer st.close();
+    const serial = try st.createSession("/tmp/project", "m1", 1000);
+    try st.setSessionModel(serial, "m2");
+    const loaded = (try st.loadTranscript(a, serial)).?;
+    try testing.expectEqualStrings("m2", loaded.model);
+    // Same-name set is a no-op; unknown serial errors, not corrupts.
+    try st.setSessionModel(serial, "m2");
+    try testing.expectEqualStrings("m2", (try st.loadTranscript(a, serial)).?.model);
+    try testing.expectError(error.NoSession, st.setSessionModel(99999, "m3"));
+}
+
 test "two sessions list newest-first and each keeps its own turns" {
     var tdb = try TestDb.init();
     defer tdb.deinit();

@@ -68,8 +68,10 @@ The secret word is **pinecone**.
 | `esc` / `ctrl+c` | interrupt the running turn: a running command's whole process group is killed within ~100ms, a silent model call at the next chunk |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
 
-`/new` `/resume N` `/list` `/model` `/cost` `/conventions` `/skills`
-`/skill <name>` `/help` `/quit`. `ctrl+r` shows or hides the model's
+`/new` `/resume N` `/list` `/model [name]` `/cost` `/conventions` `/skills`
+`/skill <name>` `/help` `/quit`. `/model` alone shows the model; with a
+name it switches mid-session, applies from the next turn and is stored on
+the session so a resume keeps it. `ctrl+r` shows or hides the model's
 reasoning as it streams.
 
 With stdin not a tty the TUI degrades to line-driven mode, one prompt per
@@ -194,6 +196,9 @@ repoint `PATH` or `HOME`.
 
 A session remembers the model it was created with and keeps it on resume
 unless `ZIGHARNESS_MODEL` is set in the process environment for that run.
+`/model <name>` switches the live session's model; the new name is stored
+on the session, so it also survives resume. An explicit `ZIGHARNESS_MODEL`
+in the environment still wins on resume, since it may be pinned by scripts.
 Relative paths in `read`/`edit`/`write`/`bash` resolve against the
 session's directory, wherever you resume it from.
 

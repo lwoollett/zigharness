@@ -133,6 +133,22 @@ pub const Store = struct {
         messages: []model.Message,
     };
 
+    /// Change a session's model mid-flight (`/model <name>`). Applies to
+    /// the next turn and survives resume. A no-op when the stored name
+    /// already matches; error.NoSession for an unknown serial.
+    pub fn setSessionModel(self: *Store, session_serial: u64, model_name: []const u8) !void {
+        var tx = try self.session.begin(.read_write);
+        defer tx.deinit();
+        const s = (try tx.getRoot(model.Session, try rootName(tx.arena(), session_serial))) orelse return error.NoSession;
+        if (std.mem.eql(u8, try tx.get(s, .model), model_name)) return;
+        try tx.set(s, .model, model_name);
+        const result = try tx.commit();
+        switch (result) {
+            .committed => {},
+            .conflict => return error.CommitConflict,
+        }
+    }
+
     /// Serial of the most recent session, if any.
     pub fn lastSession(self: *Store) !?u64 {
         var tx = try self.session.begin(.read_only);
