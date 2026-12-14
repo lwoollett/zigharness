@@ -475,3 +475,44 @@ need a deadline shorter than the stall to poll the flag. (d) The
 renderer has no coverage of nested lists, tables, links or setext
 headings; they pass through as text, which is the intended floor.
 (e) Cycle 21 (a)–(c) and cycle 20 (a)–(e) still stand.
+
+## 2026-12-14 (cycle 23) — no args opens the TUI; bare `resume` reopens the last session
+
+**What**: `zigharness` with no arguments used to print the usage, like
+`--help`; it now opens the TUI on a new session, the same as `tui`.
+`zigharness resume` with no text — previously a usage error — now opens
+the TUI on the most recent session (`lastSession()`), or on a new one
+when there is none. `resume "prompt"` and `resume N "prompt"` keep
+their one-shot meaning. `tui`'s launch block moved into `launchTui`,
+shared by the three entry points, and its argument parsing into
+`tuiResumeTarget`, which is unit-tested. Usage text and README updated.
+
+**Learned**: (1) The bare-command case is easy to get subtly wrong: the
+original condition was `argv.len == 0 or -h or --help`, so removing the
+empty case from it (rather than reordering) is what keeps `-h` as the
+only non-TUI zero-arg-free path. (2) `tui junk` and `tui resume junk`
+have always silently started a *new* session; keeping that exactly was
+worth a test row each, since a "smarter" parse could quietly turn a
+typo into the wrong resumed session. (3) Session serials are zom object
+ids and jump (2, 1026, 2050…) — `lastSession()` reads the `last` root,
+which correctly tracks the newest rather than the largest; a smoke that
+only checked "a session was resumed" would have passed even if it had
+picked the wrong one. (4) Editing a fenced README code block by
+replacing the whole block dropped an unrelated line (`improve`); diff
+the docs after a block rewrite.
+
+**Tests**: `main.zig` +1 (`tuiResumeTarget`: `tui N`, `tui resume N`,
+bare, non-number, bare `resume`, `resume x`, extra args). `zig build
+test` exit 0 (63), `zig fmt --check .` clean. End-to-end against the
+built binary with an isolated `HOME`, pipe-driven: no args → new
+session; bare `resume` with no sessions → new session, listed; with two
+sessions → lands on the newest; `tui`, `tui N`, `tui resume N`,
+`tui junk`, `tui 999` (exit 1), `--help`, unknown command — all as
+before.
+
+**Next-cycle candidates**: (a) Bare `resume` reopens the latest
+session; a `resume` picker (list + choose) would need new UI surface.
+(b) With no args the TUI starts a *new* session every time, so a
+ habitual launch accumulates empty sessions; `/new`-on-start vs.
+resume-last is a product decision worth a note. (c) Cycle 22 (a)–(e)
+and cycle 21 (a)–(c) still stand.
