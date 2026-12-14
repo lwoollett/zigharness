@@ -411,3 +411,67 @@ but never verifies the binary runs; one `"$BIN_DIR/zigharness" list
 instead of in the user's terminal. (b) FEEDBACK §3: the harness `edit`
 refusal is not multi-line-specific (single-line refusal seen in cycle
 21); needs the harness's own repro. (c) Cycle 20 (a)–(e) still stand.
+
+## 2026-12-14 (cycle 22) — replies render as markdown; a cut turn releases the held line
+
+**What**: `src/markdown.zig` (new) renders assistant text as markdown
+on a terminal — headings (`▌` bar, bold magenta), fenced and indented
+code (dim `│` bar, body verbatim and colour-only), lists, quotes,
+rules, inline `code`/`**bold**`/`*italic*`. `Stream` is line-at-a-time
+for deltas: a partial line is held until its newline, so a heading is
+styled before it prints. The TUI uses it always (palette only under
+`ui.colors`); the one-shot commands use it when stdout is a tty and
+pass the model's bytes through verbatim when piped. It is a renderer
+for chat text, not CommonMark: unknown syntax passes through. The
+renderer and its wiring were found uncommitted in the tree from an
+earlier session (16:20–16:33, committed around by `e47878b`); nothing
+in the notes had asked for it. This cycle reviewed it, fixed three
+defects and shipped it rather than leave it to rot or drop it.
+
+**Learned**: (1) Two of the defects were in the *seam*, not the
+renderer: `feed`/`finish` is a stateful pair and the sinks only called
+`finish` on `text_end`, but `callModel` emits no `text_end` when a
+stream is interrupted or fails — so the held partial line was printed
+nowhere (the user saw text in the transcript that the screen never
+showed) and an open fence leaked into the next message. Any
+"begin/stream/end" renderer needs an explicit *abort* path on every
+event that can end the output. (2) `emit` trimmed every line with
+`std.mem.trim`, which flattened code-block indentation — the body of a
+fence is verbatim and must only lose a CR. (3) `finish` closed an open
+fence with a bare reset; it now emits the closing bar so a cut block
+does not look like it runs on. (4) The pty transcripts of old and new
+binaries had *identical line structure* around the end of a reply, so
+the blank line before the prompt is not new — compare against a
+worktree build of HEAD before believing a rendering change caused a
+spacing difference. (5) A `/stop` cannot land during a silent stall:
+`tick` runs only between reads, so the interrupt waits for the next
+chunk or the stall timeout. Pre-existing; a smoke that needs a
+mid-stream `/stop` must keep the stub streaming slowly. (6) The harness
+`edit` tool refused two `edit` calls issued in parallel in one block
+("Invalid arguments"), and the same two payloads applied one at a time
+went through — a candidate trigger for NOTES (b), not yet proven.
+
+**Tests**: `markdown.zig` 11 unit tests (4 new: fenced body keeps its
+indentation and a trailing-space fence still closes; `finish` releases
+a mid-fence partial line and closes the bar; an empty `finish` between
+paragraphs adds no gap; CRLF input). `zig build test` exit 0 (62),
+`zig fmt --check .` clean. pty smokes against SSE stubs: rendered reply
+(heading styled, `**1**` literal inside the fence, list markers dim);
+piped `run` byte-identical to the model's text; `/stop` mid-fence —
+held line printed as a fence line, bar closed, `⨯ interrupted` on its
+own line, next turn rendered as a paragraph (old binary: raw partial
+line, `tail11⨯ interrupted` glued together); one-shot on a tty with a
+stall — held line released before the `[harness] turn failed` line.
+Compared old vs new with a `git worktree` build of `e47878b`.
+
+**Next-cycle candidates**: (a) Piped one-shot: `[harness] turn failed`
+is appended to partial text with no newline (`## Plan[harness] …`) —
+the CLI sink has no "text streamed" flag; a one-line fix if wanted.
+(b) `NO_COLOR` is honoured by the TUI palette but a tty one-shot always
+gets the fence bars and `▌`/`┃` glyphs; a `--plain` or `NO_COLOR` check
+in `main.zig` would make that consistent. (c) `/stop` during a silent
+stall waits for the stall timeout (Learned 5) — the read loop would
+need a deadline shorter than the stall to poll the flag. (d) The
+renderer has no coverage of nested lists, tables, links or setext
+headings; they pass through as text, which is the intended floor.
+(e) Cycle 21 (a)–(c) and cycle 20 (a)–(e) still stand.
