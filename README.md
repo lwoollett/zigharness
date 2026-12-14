@@ -29,6 +29,20 @@ is rebuilt from the stored turns on every start.
 - MCP tools — servers from `ZIGHARNESS_MCP` join every turn as
   `<server>__<tool>`, dispatched to the server's `tools/call`
 
+## Install
+
+Requires zig 0.17.1+ and a clone of this repo (the `zom` dependency
+resolves via a relative `../zom` path, so the clone must sit beside a
+zom checkout — or edit `build.zig.zon` to point elsewhere).
+
+    git clone git@github.com:lwoollett/zigharness.git ~/repos/zigharness
+    cd ~/repos/zigharness
+    ./install.sh
+
+Installs `zigharness` into `~/.local/bin`, writes a starter
+`~/.zigharness/.env` (set `ZIGHARNESS_API_KEY`), and keeps state in
+`~/.zigharness/harness.db`.
+
 ## Usage
 
 ```sh
