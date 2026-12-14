@@ -241,3 +241,53 @@ gate ever starts caring. (c) Keep future cycles focused on small fixes
 or regressions observed live rather than adding features without an
 explicit candidate.
 
+
+## 2026-12-14 (cycle 19) — `read` returns a window of an over-limit file
+
+**What**: `read` used `readFileAlloc(.limited(64 KB))`, and `.limited`
+means "over the cap → StreamTooLong with every preceding byte discarded"
+(std docs). So any file over 64 KB came back as a bare "File exceeds read
+limit." — no content, even with `limit: 5`. The tool now reads one byte
+past the cap itself, keeps the head, and ends it with a marker naming the
+cap and a working way on (`tail -c +65537 <path>`). Because `offset`
+re-reads from byte 0, it can never reach past the cap: the past-the-end
+error and the marker both say so instead of hinting at an offset that
+would fail. Two adjacent gaps closed in the same loop: a single line over
+a quarter of the output budget is cut with `…[line truncated]` (before,
+the 64 KB output cap was enforced only *between* lines, so minified JS
+blew through it unbounded), and the between-lines cut now names the
+offset to continue from. A directory reads as `<path> is a directory.`
+rather than a bare `IsDir`. No schema change; no new surface.
+
+**Learned**: (1) The first draft's marker said "use offset 3857" — a hint
+that could never work, since offset re-reads from byte 0. A probe test
+that wrote `read`'s output to a file (cycle 13's trick) caught it before
+the regression test did; the test then pinned the *correct* hint.
+(2) The probe itself was invisible at first: `const _p = @import(...)`
+at file scope in `src/tests.zig` never compiles the imported file's
+`test` blocks — only a `_ = @import(...)` *inside* the `test { }` block
+does. 45 tests ran, not 46, and nothing said so. (3) The `edit` tool
+refused several multi-line replacements here as "Invalid arguments" —
+treated as a tool bug to note, worked around with a Python splice.
+(4) Zig 0.17: `createDir` takes `File.Permissions` (`.default_dir`), not
+an options struct; `Dir.readFile` deliberately opens directories on
+POSIX (`allow_directory = true`), so `error.IsDir` arrives at read time
+on macOS but at open on Windows — hence the `statFile` check up front.
+
+**Tests**: `zig build test` exit 0 (44 tests, two new: over-limit head +
+marker + exact-at-cap; long-line cut + wide-file pagination where the
+hinted offset is parsed and followed + directory message). `zig fmt
+--check .` clean. Cross-compile gates (x86_64-linux-gnu, x86_64-macos,
+aarch64-linux-gnu) all exit 0. Working tree clean after both commits.
+
+**Next-cycle candidates**: (a) `workDir` (tools.zig) silently falls back
+to the process cwd when the session directory is gone — a deleted or
+unmounted checkout makes `bash` run in the wrong place without a word;
+cycle 13's Learned (2) flagged this and it still stands. (b) Dead code in
+llm.zig: `zomDebugClock` has no callers and `mapBodyError` none either.
+(c) The `edit` tool's own multi-line `oldText` rejections during this
+cycle — reproduce before touching anything; may be the uniqueness check
+misfiring on text containing the `**` or `{` of a nearby line.
+(d) `install.sh` and the README clone over ssh (`git@github.com:`), which
+needs uploaded keys; an https URL works for everyone and the push remote
+can still be ssh.
