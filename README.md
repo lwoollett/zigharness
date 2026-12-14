@@ -61,13 +61,17 @@ zig build
 export ZIGHARNESS_BASE_URL=https://integrate.api.nvidia.com/v1
 export ZIGHARNESS_API_KEY=... ZIGHARNESS_MODEL=moonshotai/kimi-k3.1-pro
 
+./zig-out/bin/zigharness               # interactive session (same as `tui`)
 ./zig-out/bin/zigharness tui          # interactive session
 ./zig-out/bin/zigharness tui 7        # resume session 7
+./zig-out/bin/zigharness resume       # back into the TUI on the last session
 ./zig-out/bin/zigharness run "..."    # one turn, exit
 ./zig-out/bin/zigharness improve      # a self-improvement cycle on this repo
 ./zig-out/bin/zigharness list
 ./zig-out/bin/zigharness show 7
 ```
+
+With no command at all, `zigharness` opens the TUI on a new session. `resume` with no text opens it on the most recent session instead (a new one if there is none); with text it is still the one-shot "continue the last session". `-h` / `--help` prints the usage.
 
 ### The TUI
 
@@ -248,7 +252,7 @@ shown is never repeated.
 ## Layout
 
 ```
-src/main.zig      CLI entry: tui / run / resume / improve / list / show
+src/main.zig      CLI entry: tui / run / resume / improve / list / show; no args = tui
 src/tui.zig       inline UI: worker thread, event rendering, slash commands
 src/markdown.zig  markdown → ANSI, line at a time (TUI and tty one-shots)
 src/term.zig      terminal primitives: raw mode, key decoder, line editor

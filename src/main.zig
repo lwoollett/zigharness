@@ -1,8 +1,9 @@
 //! zigharness — a minimal coding-agent harness on zom.
 //!
+//!   zigharness                     interactive session (same as `tui`)
 //!   zigharness tui [N]           interactive session (N = resume)
 //!   zigharness run "prompt"        new session, one turn, exit
-//!   zigharness resume "prompt"     continue the last session
+//!   zigharness resume "prompt"     continue the last session (no prompt: the TUI)
 //!   zigharness resume N "prompt"   continue session N
 //!   zigharness improve [hint]      self-improvement cycle on this repo
 //!   zigharness list                list sessions
@@ -29,8 +30,9 @@ const usage =
     \\zigharness — minimal coding agent on zom
     \\
     \\  tui [N]               interactive session (N = resume a session)
+    \\  (no command)          same as tui
     \\  run "prompt"          start a session and run one turn
-    \\  resume "prompt"       continue the last session
+    \\  resume "prompt"       continue the last session (no prompt: the TUI)
     \\  resume N "prompt"     continue session N
     \\  improve [hint]        run a self-improvement cycle on this repo
     \\  list                  list sessions
@@ -45,45 +47,22 @@ pub fn main(init: std.process.Init) !u8 {
     var env = env_mod.load(arena_alloc, io, init.environ_map);
 
     const argv = (try init.minimal.args.toSlice(arena_alloc))[1..];
-    if (argv.len == 0 or std.mem.eql(u8, argv[0], "-h") or std.mem.eql(u8, argv[0], "--help")) {
+    if (argv.len > 0 and (std.mem.eql(u8, argv[0], "-h") or std.mem.eql(u8, argv[0], "--help"))) {
         try writeOut(io, usage);
         return 0;
     }
+    // No command: straight into the TUI, a new session.
+    if (argv.len == 0) return launchTui(init, &env, null);
 
     const cmd = argv[0];
     if (std.mem.eql(u8, cmd, "tui") and argv.len <= 3) {
-        var resume_target: ?u64 = null;
-        if (argv.len == 2) {
-            resume_target = std.fmt.parseInt(u64, argv[1], 10) catch null;
-        } else if (argv.len == 3 and std.mem.eql(u8, argv[1], "resume")) {
-            resume_target = std.fmt.parseInt(u64, argv[2], 10) catch null;
-        }
-        const cfg = loadConfig(&env);
+        return launchTui(init, &env, tuiResumeTarget(argv[1..]));
+    }
+    // `resume` with no text: back into the TUI on the latest session.
+    if (std.mem.eql(u8, cmd, "resume") and argv.len == 1) {
         var st = try openStore(init);
         defer st.close();
-        var ui_arena = std.heap.ArenaAllocator.init(init.gpa);
-        defer ui_arena.deinit();
-        // MCP servers: parsed once, connected inside tui.run.
-        const mcp_cfgs: []mcp.ServerConfig = if (env.get("ZIGHARNESS_MCP")) |spec|
-            env_mod.parseMcpServers(arena_alloc, spec) catch &.{}
-        else
-            &.{};
-        return tui.run(.{
-            .session_alloc = arena_alloc,
-            .ui_alloc = ui_arena.allocator(),
-            .io = io,
-            .cfg = .{ .base_url = cfg.base_url, .api_key = cfg.api_key, .model = cfg.model, .stall_timeout_ms = cfg.stall_timeout_ms },
-            .store = &st,
-            .environ = init.environ_map,
-            .context_tokens = cfg.context_tokens,
-            .trim_mode = if (cfg.compact) .threshold else .last_resort,
-            .mcp_cfgs = mcp_cfgs,
-            // Only the process environment counts as deliberate: a model
-            // that merely sits in a .env is a default, so a resumed session
-            // keeps the model it was created with.
-            .model_explicit = init.environ_map.get("ZIGHARNESS_MODEL") != null,
-            .resume_session = resume_target,
-        });
+        return launchTui(init, &env, try st.lastSession());
     }
     if (std.mem.eql(u8, cmd, "list")) {
         var st = try openStore(init);
@@ -309,6 +288,46 @@ const CliSink = struct {
     }
 };
 
+/// Args after `tui`: `N`, or `resume N`. A non-number (or anything
+/// else) starts a new session, as before.
+fn tuiResumeTarget(args: []const []const u8) ?u64 {
+    if (args.len == 1) return std.fmt.parseInt(u64, args[0], 10) catch null;
+    if (args.len == 2 and std.mem.eql(u8, args[0], "resume")) return std.fmt.parseInt(u64, args[1], 10) catch null;
+    return null;
+}
+
+/// The interactive TUI on a new session, or on session `resume_target`.
+fn launchTui(init: std.process.Init, env: *const env_mod.Overlay, resume_target: ?u64) !u8 {
+    const arena_alloc = init.arena.allocator();
+    const io = init.io;
+    const cfg = loadConfig(env);
+    var st = try openStore(init);
+    defer st.close();
+    var ui_arena = std.heap.ArenaAllocator.init(init.gpa);
+    defer ui_arena.deinit();
+    // MCP servers: parsed once, connected inside tui.run.
+    const mcp_cfgs: []mcp.ServerConfig = if (env.get("ZIGHARNESS_MCP")) |spec|
+        env_mod.parseMcpServers(arena_alloc, spec) catch &.{}
+    else
+        &.{};
+    return tui.run(.{
+        .session_alloc = arena_alloc,
+        .ui_alloc = ui_arena.allocator(),
+        .io = io,
+        .cfg = .{ .base_url = cfg.base_url, .api_key = cfg.api_key, .model = cfg.model, .stall_timeout_ms = cfg.stall_timeout_ms },
+        .store = &st,
+        .environ = init.environ_map,
+        .context_tokens = cfg.context_tokens,
+        .trim_mode = if (cfg.compact) .threshold else .last_resort,
+        .mcp_cfgs = mcp_cfgs,
+        // Only the process environment counts as deliberate: a model
+        // that merely sits in a .env is a default, so a resumed session
+        // keeps the model it was created with.
+        .model_explicit = init.environ_map.get("ZIGHARNESS_MODEL") != null,
+        .resume_session = resume_target,
+    });
+}
+
 fn openStore(init: std.process.Init) !store_mod.Store {
     const home = init.environ_map.get("HOME") orelse return error.NoHome;
     const dir = try std.fmt.allocPrint(init.arena.allocator(), "{s}/.zigharness", .{home});
@@ -437,6 +456,17 @@ test "resolveSelfRepo: ZIGHARNESS_SELF_REPO overrides; a bogus one is an error" 
     var ov3 = env_mod.Overlay{ .process = &proc3 };
     const via_env = try resolveSelfRepo(io, a, &ov3);
     try testing.expect(isRepoRoot(io, via_env));
+}
+
+test "tuiResumeTarget: `tui N` and `tui resume N`; bare, junk and extra args start fresh" {
+    try testing.expectEqual(@as(?u64, 7), tuiResumeTarget(&.{"7"}));
+    try testing.expectEqual(@as(?u64, 7), tuiResumeTarget(&.{ "resume", "7" }));
+    try testing.expectEqual(@as(?u64, null), tuiResumeTarget(&.{}));
+    // Not a session number: never silently the wrong session.
+    try testing.expectEqual(@as(?u64, null), tuiResumeTarget(&.{"soon"}));
+    try testing.expectEqual(@as(?u64, null), tuiResumeTarget(&.{"resume"}));
+    try testing.expectEqual(@as(?u64, null), tuiResumeTarget(&.{ "resume", "x" }));
+    try testing.expectEqual(@as(?u64, null), tuiResumeTarget(&.{ "new", "7" }));
 }
 
 test "improvePrompt: protocol, date and hint" {
