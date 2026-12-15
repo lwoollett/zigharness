@@ -1030,3 +1030,82 @@ outside the user colour (only `❯ ` is coloured) while the echoed
 block colours both — intentional, but one colour for the whole row
 would be more consistent. (d) Cycle 31 (a), cycle 30 (a)–(f), cycle 29
 (a)–(c) still stand.
+
+## 2026-12-15 (cycle 33) — the block descends by newline: at the bottom margin the next draw lands on the right row
+
+**What**: The live report — a long reply whose last lines were eaten,
+a stale `⠴ thinking…` left above the prompt at the end, and keystrokes
+landing one row off once the reply had scrolled — had three causes in
+`tui.zig`, all the same wrong assumption about where the cursor is.
+(1) `clearLive` and `writeBar` stepped down with `CUD` (`ESC[1B`), a
+no-op on the terminal's last row: with the prompt on that row the bar
+was erased over the prompt, its newline scrolled the screen, and from
+then on every tick, keystroke and redraw was a row off — the status
+row wrote over the reply's last line on every delta. Both now step
+down with a newline, which moves exactly one row whether it scrolls or
+not, and the rows climbed back with `CUU` match it; `writePicker` steps
+down the same way. (2) A text delta that ended inside a line (held by
+the renderer) cleared the block and did not redraw it: the prompt and
+the bar were a bare blank row until the next event. `drawStatus` now
+runs after every delta. (3) At turn end `busy` was cleared before
+`clearLive`, so `promptRow` already said the prompt was the top row and
+the erase climbed from the wrong row — over the reply's last line — and
+stopped one short, leaving the stale status. The flag flips after the
+erase now, for the turn and for the shell job. The `writePickerInPlace`
+test's `\x1b[1B\x1b[1B` prefix (a byte pattern standing in for "in
+place, no clear") was replaced by the property: two-row descent, no
+erase-then-climb before the rows are rewritten.
+
+**Learned**: (1) A regression test must be shown to fail, and the way
+to do that for a terminal bug is a screen replay of the real binary:
+the pre-fix binary on the same mock session (14 three-line deltas, a
+key typed every six lines) loses `r 20`, `r 23`, … `r 41` and keeps the
+status row at both 24 and 10 rows; the fixed binary shows `r 22`–`r 41`
+consecutive with the prompt directly under `r 41`. (2) Deltas of an
+odd line count: with two lines per delta the block only ever visited
+alternate rows, and the bottom row was never hit. (3) Replay the whole
+capture through the model first, then instrument: the per-redraw
+detector was wrong for a while (the prompt's `CHA` park is mid-draw —
+the bar follows; a block ends at the `CHA` after `CUU`s; the bar's
+trailing newline means the bar is never *seen* on the last row at a
+park, it scrolls first), and a lost `i = j - 1` fed every tick's `CUU`
+twice, which looked exactly like the bug. A second `Screen` fed the
+same tokens in one call was the control that found it. (4) Counting
+feed sites with a bitmap beats reasoning about five `continue` paths.
+(5) No ctrl key but `c` and `r` reaches the type-ahead buffer while
+busy (`onKey`'s busy branch): ctrl-u, w, k, a, e do nothing mid-turn;
+backspace does, and the test clears type-ahead with it. (6) The user asked to keep the `max_turns` removal that was in
+the tree (commit `689b5cb`): a turn ends on a reply without tool calls,
+a failed tool, or the interrupt; the README says so.
+
+**Tests**: `harness_test.zig` +1: "the prompt row is the prompt at
+every redraw of a long reply, at the bottom margin included; turn end
+leaves no stale status" — 42 lines in fourteen 3-line deltas at 150 ms,
+keys typed between deltas (`r 20`, then `ab`; `r 32`, then `cde`),
+backspaced clean before the end so the turn ends idle; the capture is
+replayed through `Screen`, and at every block-end park the cursor row
+reads `❯`, the bar is directly under it and the status directly above
+(blocks in the screen's last three rows included, which is the
+bottom-margin geometry), every clear ends on the status row, and the
+idle screen shows `r 41` intact with the prompt directly under it,
+the bar under that and no `thinking` above. On the pre-fix `tui.zig`
+the first seven parks pass — the reply has not reached the bottom yet
+— and the eighth, the first with the block at the bottom margin, fails:
+the cursor rests on the status row, one above the prompt, where `CUD`
+stayed put. The menu test's ↓ assertion now checks
+the in-place property. `zig build test` exit 0, `test-direct` exit 0,
+`All 82 tests passed.`; the cap's own test went with the cap
+(`689b5cb`, gated on its own tree before the TUI commit).
+
+**Next-cycle candidates**: (a) `onKey` while busy: bind ctrl-u (and
+ctrl-w/k/a/e, which the idle path has) to the type-ahead buffer — the
+editing keys already work there, and "clear the line" doing nothing
+mid-turn is surprising. (b) The replay detector in the new test
+duplicates a tokenizer and park/clear recognition that `PtyTui` will
+want as soon as cycle 32 (a) is done; fold it in rather than copy it
+a third time. (c) `writeBar`'s trailing newline scrolls when the bar is
+on the last row, so the block as drawn is never the block as parked;
+the replay is right about it, but an explicit `cursor_row` (cycle 32
+(b)) would make the geometry checkable in the Ui itself rather than
+only in a test. (d) Cycle 32 (a)–(d), cycle 31 (a), cycle 30 (a)–(f),
+cycle 29 (a)–(c) still stand.
