@@ -505,10 +505,6 @@ fn streamOnce(
     return acc.finish(alloc);
 }
 
-fn mapBodyError(_: std.http.Reader.BodyError) Error {
-    return error.ReadFailed;
-}
-
 /// Ends a stream that has gone silent. The client has no read timeout
 /// and the kernel's SO_RCVTIMEO makes Io.Threaded panic on EAGAIN, so
 /// the watchdog shuts the socket down, which wakes the blocked read with
