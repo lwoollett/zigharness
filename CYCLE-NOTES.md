@@ -1181,3 +1181,53 @@ morning's truly lost prompts: persisting the user message at submit
 (not only at round-trip end) would make a mid-first-call kill
 resumable. (f) Cycle 33 (a)–(d), 32 (a)–(d), 31 (a), 30 (a)–(f), 29
 (a)–(c) still stand.
+
+## 2026-12-16 (cycle 35) — a stale `thinking (Ns)` per turn: `text_end` wrote the last line over the prompt before the block was cleared
+
+**What**: The user pasted their screen after a short session, and it
+showed cycle 34's candidate (d) in full: a frozen `⠸ thinking… (117s)`
+above every reply, stacked one per turn, a last one above the idle
+prompt — and a one-line reply ("Pushed.") gone altogether. The pty
+replays of the obvious flows (text, a screen-filling reply, a narrated
+tool call) at the user's 49×214 were all clean, which was the clue: the
+real model ends its content WITHOUT a trailing newline, and every mock
+in the suite ends WITH one. So at `text_end` the renderer was still
+holding the last line and released it there — with the live block
+(status, prompt, bar) on screen and the cursor parked on the prompt
+row. The line landed over the prompt, its newline stepped onto the bar,
+and the `clearLive` that followed (the turn's end) erased three rows
+from one row too low: the status row was never erased and scrolled
+into history as the stale `thinking (Ns)`, the reply's last line sat
+under it, and the next prompt was drawn a row off — over a one-line
+reply. Fix (`d72964f`): `.text_end` clears the block before writing
+the released line, as `.text` always did. The other `releaseHeld`
+callers (`.interrupted`, `.failed`, `.shell_end`) already clear first.
+
+**Learned**: (1) A pty replay that passes is only evidence for the flow
+it drives; the one property the real stream had that the mocks lacked
+— no trailing newline — was the whole bug. Mocks should share the real
+shape, or the suite proves nothing about it. (2) The screen is the
+ground truth: the pasted transcript, read top to bottom, said exactly
+where the stale row was relative to the text (above it, with text
+continuing above that), which narrows the search to "a status row that
+was never erased", not "one drawn in the wrong place". (3) The test
+suite's `Screen` is now `ScreenOf(rows, cols)` and `PtyTui.spawnSized`
+spawns at a given geometry; a repro must match the user's terminal
+before it can rule anything out (cycle 34's lesson, now cheap).
+
+**Tests**: `harness_test.zig` +1: "a reply that ends without a newline
+leaves no stale thinking row; its last line survives above the prompt"
+— mock reply `no_trailing_newline` (line one, then `pushed ok` with no
+`\n`), 49×214; before the fix the idle screen held `⠼ thinking… (0s)`
+where `pushed ok` belonged. `zig build test`, `test-direct`: `All 84
+tests passed`, exit 0.
+
+**Next-cycle candidates**: (a) The other side of the same coin: a
+reply whose last delta is a partial line followed by a TOOL call
+(`text_end` then `tool_start`) now clears twice — harmless, but the
+`.text`/`.text_end` pair could share one `clearLive`. (b) Cycle 34
+(a)–(f) still stand, in particular (a) the stack-lifetime `.status`
+strings and (b) `ZIGHARNESS_DEBUG` ignored in TUI mode. (c) Ghostty
+1.4.0 is installed here and has a `write_screen_file` action; a
+real-terminal replay of a captured pty stream would catch what the
+`Screen` model forgives — worth one experiment.
