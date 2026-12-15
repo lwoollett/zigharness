@@ -1109,3 +1109,75 @@ the replay is right about it, but an explicit `cursor_row` (cycle 32
 (b)) would make the geometry checkable in the Ui itself rather than
 only in a test. (d) Cycle 32 (a)–(d), cycle 31 (a), cycle 30 (a)–(f),
 cycle 29 (a)–(c) still stand.
+
+## 2026-12-15 (cycle 34) — "crashing during thinking" was the spinner dying at the first tool call
+
+**What**: A live report — "seems to be crashing during thinking", three
+times in one day, turns lost from the store — turned out to be no crash
+and no hang. `sample`/`lldb` on the wedged process: main thread alive in
+its 15 ms stdin poll, agent and watchdog threads already gone, the turn
+persisted, the UI idle and healthy. The zom store's `finished_ms` values
+(timeline decoded with a standalone `zig run` tool over the store
+modules) proved the "lost" prompts had died unpersisted in the FIRST
+model call while later turns ran to completion. The repro that matched
+the user exactly: a pty at their terminal size, 49×214 — the ticks
+stopped at the first `[tool bash]` render. Root cause: `.tool_start`
+cleared the live block (`live = 0`) and never redrew it, and the
+`.status` handler — the one that says `thinking…` before every model
+call — only rewrites when `live >= 2`. After the first tool event the
+spinner was dead for the rest of the turn: ticks wrote nothing (guard
+`live < 2`), the "thinking…" before each retry landed nowhere, and the
+screen sat on stale pixels that `clearLive`'s bottom-margin erase had
+missed — which reads as a hang and gets the process killed, losing the
+in-flight turn. Fix (`d80085d`): `.tool_start` redraws the block under
+the tool output (as `.text` always did), and `.status` does a full
+`drawStatus` when the block is off-screen, so every model call restores
+the indicator.
+
+**Learned**: (1) The screen is a claim, not the truth: a frozen
+spinner is the UI's model desyncing from what it drew, and "the process
+is wedged" must be proven with `sample` — the CPU column and the thread
+list alone already separate hang (blocked threads, no CPU) from
+invisible-idle (all waits, no CPU, no threads). (2) `term.stdout_buf`
+plus `Io.File.Writer` field dumps in lldb prove whether bytes were
+written and how many; `TIOCOUTQ` on the tty proves whether the kernel
+delivered them — with `0` on both, the bytes reached the emulator and
+the app is healthy. (3) Two dead ends worth remembering: no EINTR
+signal storm (stop-on-signal in lldb disproved it), and the five
+`Io.Threaded.condWait` workers are an idle pool, not a deadlock. (4) The
+`frame variable` DWARF path on the live `tui.run` frame reads `busy`,
+`worker_state.done`, `worker`, `live`, `status` directly — the fastest
+"is the app or the display lying" check this repo has. (5) Match the
+user's terminal geometry in a repro before theorizing: 30×100 ticked
+fine for 211 s; 49×214 froze in 16 s — the row math only breaks at
+their margin. (6) Bisect costs one build: pre-cycle-33 `tui.zig` also
+froze at 2 s, which killed the "cycle 33 regression" theory in minutes.
+
+**Tests**: `harness_test.zig` +1: "the spinner survives a tool call —
+the block redraws under the output and the ticks continue" — the mock
+answers every request with a `bash sleep 0.15` call so the turn loops
+call → run → call; after the tool output, ≥2 distinct elapsed seconds
+must appear (before the fix: zero status writes after the first tool
+event). `zig build test`, `test-direct`, and the raw binary: `All 83
+tests passed`, exit 0. Live: the 49×214 pty repro against the real
+model — 99 consecutive tick seconds through a multi-tool turn, turn
+completed and persisted, where the pre-fix build stopped at 16 s.
+
+**Next-cycle candidates**: (a) `.status` events carry stack-lifetime
+strings: `llm.zig`'s retry path `bufPrint`s into a stack buffer and
+the TUI stores the slice in `self.status` — a later tick printed 20 NUL
+bytes (use-after-stack-free; the status row must dupe or the emitter
+must own it). (b) `main.zig` builds the TUI's `llm.Config` without
+`.debug`: `ZIGHARNESS_DEBUG` is silently ignored in TUI mode (pipe mode
+honors it) — it cost real time tonight. (c) The masked gate is live
+again: `zig build test` printed `failed command` and still exited 0
+("All 83 tests passed"); the raw binary is the honest gate and the
+22:23 `.ips` (an `unwrapNull` inside the info-bar/menu test) is
+intermittent and unexplained. (d) The stacked stale rows on the user's
+screen (a frozen `thinking (Ns)` per turn) should be rechecked live
+now the block is tracked again; cycle 33 (c) — `writeBar`'s trailing
+newline scrolling at the last row — is the same family. (e) The
+morning's truly lost prompts: persisting the user message at submit
+(not only at round-trip end) would make a mid-first-call kill
+resumable. (f) Cycle 33 (a)–(d), 32 (a)–(d), 31 (a), 30 (a)–(f), 29
+(a)–(c) still stand.
