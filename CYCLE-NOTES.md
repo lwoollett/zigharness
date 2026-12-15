@@ -967,3 +967,66 @@ all black points at a palette remapped by a leftover OSC 4 (fix:
 bold from `user_color` are the two smallest fixes, each one line plus
 the two tests pinning `\x1b[1;96m`. (b) Cycle 30 (a)–(f), cycle 29
 (a)–(c) still stand.
+
+## 2026-12-15 (cycle 32) — the prompt row is drawn, not erased: the bar and the menu go under it
+
+**What**: Follow-up to cycle 31. The operator still could not see
+the chevron or the text being typed, and this time the cause was in
+the repo, not the terminal. Cycle 29's info bar erased the prompt row
+it was meant to sit under: `writePrompt` parks the cursor with a
+column-absolute `ESC[nG` (the row does not change), and `writeBar`
+then began with `clear_line` (`\r ESC[K`) on that very row, painted
+the bar over the chevron and the input, and only then moved up. The
+same wrong assumption was in `writePicker`: the menu rows were
+cleared from the prompt row down, so the `/` menu covered the prompt
+and the bar. Byte for byte the old stream even looked right —
+`❯ /` was written before each erase — which is why 80 pty tests
+passed on a screen that showed nothing. Now `writeBar` steps down one
+row before clearing and comes back up two (`ESC[1B … \n ESC[1A
+ESC[1A ESC[nG`), and `writePicker` steps down two (prompt, bar, then
+the rows) and returns `menu_rows + 2` rows up; `drawPickerInPlace`
+no longer adds its own step-down. The invariant every caller relied
+on is unchanged: after a draw the cursor rests on the prompt row at
+the input column.
+
+**Learned**: (1) A byte-pattern assertion on a terminal stream
+proves the bytes, not the screen. The pty trace read correctly and
+the screen was blank; replaying the same capture through a VT model
+(pyte, then a 60-line Zig `Screen`) showed row 2 holding only the
+bar. When the question is "what does the user see", render it. (2)
+The colour red herring cost a cycle: "black text" was literally true
+(the row was erased to the background) and the palette probe was
+irrelevant. Ask for a screenshot or a screen replay before a theme
+investigation. (3) A regression test must be shown to fail: with the
+`writeBar` fix reverted the new test goes red at the idle prompt,
+and with the `writePicker` fix reverted at the menu assertion —
+checked both ways before committing. (4) An assertion written from
+memory of the format (`endsWith "thinking… ("`) failed on a correct
+screen; print the rows, then assert on what is there, by content and
+relative position rather than fixed offsets (the reply scrolls
+between the user block and the busy block). (5) `testing.allocator`
+plus a helper that returns owned strings is a leak per call; the
+house arena pattern exists for this.
+
+**Tests**: `harness_test.zig` +2: `Screen` (CR, LF, `ESC[K`,
+`ESC[nA/B/G`, SGR skipped, UTF-8 one cell per code point) and
+"the prompt row stays on screen": idle prompt `❯` above the bar with
+the cursor at the input, `❯ hi` after typing, `❯ /` with the menu
+under the bar, and after a submit the echoed block, the status row,
+the bare `❯` and the bar, cursor on the prompt. Both new tests fail
+on the pre-fix code. `zig build test` exit 0, `test-direct` exit 0,
+`All 82 tests passed.`, no leaks; pyte replay of idle, menu,
+filter, esc, busy, type-ahead and turn end all clean.
+
+**Next-cycle candidates**: (a) Fold `Screen` into `PtyTui` so every
+pty test can assert on the screen instead of byte offsets, and retire
+the byte-pattern assertions that encode cursor choreography (the
+`writePickerInPlace` prefix check still passes but no longer means
+what its comment says). (b) `drawBlock`/`writeBar`/`writePicker` each
+re-derive "where is the cursor" from conventions; an explicit
+`cursor_row` next to `cursor_col` would let every erase assert its
+row instead of trusting it. (c) The typed text on the live prompt is
+outside the user colour (only `❯ ` is coloured) while the echoed
+block colours both — intentional, but one colour for the whole row
+would be more consistent. (d) Cycle 31 (a), cycle 30 (a)–(f), cycle 29
+(a)–(c) still stand.
