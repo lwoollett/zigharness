@@ -32,9 +32,9 @@ is rebuilt from the stored turns on every start.
 Limits, so a refusal is never a surprise: `read`, `edit` and `write` work
 up to 16 MiB per file (`read` pages within it by line; over it, the
 result says so and names a `tail -c` that works); one tool result is at
-most 64 KB, with a marker saying where it was cut and how to continue; a
-turn is at most 60 model calls — a runaway guard, not a budget — and
-hitting it leaves the session resumable (`reply "continue"`). Tool output
+most 64 KB, with a marker saying where it was cut and how to continue. A
+turn has no cap on model calls: it runs until the reply calls no tools, a
+tool fails, or you interrupt it (esc). Tool output
 must be text, so bytes that are not valid UTF-8 are replaced with U+FFFD
 before they become message content — JSON string content cannot carry
 them, and the API would reject the whole request. A tool

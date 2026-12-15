@@ -549,13 +549,8 @@ pub const Turn = struct {
     /// Live MCP server connections; empty when none are configured.
     mcp_servers: *const McpServers = &.{},
     tools_ctx: tools.Context,
-    /// Model round-trips per prompt. A runaway guard, not a budget: a
-    /// careful change on an unfamiliar file spends 20–30 (read, check an
-    /// API, edit, build, read the error, edit again, gate, commit), so
-    /// 25 — the old default — ended small jobs. `improve` runs the same
-    /// loop and was raised to 60 first; the default now matches.
-    max_turns: usize = 60,
-    /// Set by a UI between steps to cut the turn short.
+    /// Set by a UI between steps to cut the turn short. This is the only
+    /// way a turn ends early: there is no cap on model round-trips.
     interrupt: ?*std.atomic.Value(bool) = null,
     /// Messages the user typed while the turn ran (`/btw`). Drained at
     /// every interrupt seam: the round-trip is persisted, the message
@@ -591,9 +586,11 @@ pub const SteerQueue = struct {
 };
 
 /// Drive one user prompt to completion: append it, then loop LLM → tools
-/// until a reply has no tool calls, `max_turns` is hit, or `interrupt` is
-/// set between steps. Each round-trip is persisted before the next LLM
-/// call, so a failure mid-loop leaves a session that resumes.
+/// until a reply has no tool calls, a tool fails, or `interrupt` is set
+/// between steps. There is no cap on the loop: a turn runs as long as the
+/// model keeps calling tools, and the user's interrupt is the stop. Each
+/// round-trip is persisted before the next LLM call, so a failure mid-loop
+/// leaves a session that resumes.
 pub fn runTurn(t: Turn) !void {
     const alloc = t.alloc;
     // Tools poll the interrupt flag while they run.
@@ -607,8 +604,7 @@ pub fn runTurn(t: Turn) !void {
     defer turn_messages.deinit(alloc);
     try turn_messages.append(alloc, .{ .role = .user, .content = t.prompt });
 
-    var round: usize = 0;
-    while (round < t.max_turns) : (round += 1) {
+    while (true) {
         if (try takeSteered(&t, &turn_messages)) {
             // The user's message is in; the model reads it on this call.
         } else if (isInterrupted(&t)) {
@@ -736,9 +732,6 @@ pub fn runTurn(t: Turn) !void {
         if (turn_messages.items.len > 0) try persist(&t, turn_messages.items);
         turn_messages.clearRetainingCapacity();
     }
-    const msg = try std.fmt.allocPrint(t.alloc, "MaxTurns: {d} model calls in one prompt — session {d} is resumable; reply \"continue\"", .{ t.max_turns, t.session_serial });
-    try t.sink.emit(t.sink.ctx, .{ .failed = msg });
-    return error.MaxTurns;
 }
 
 /// True when the user queued a note for this turn: the pending

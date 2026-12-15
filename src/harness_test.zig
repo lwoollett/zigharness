@@ -987,28 +987,6 @@ test "toolDisplay: the human-readable content, not the JSON envelope; newlines i
     try testing.expectEqualStrings("{nope", agent.toolDisplay(a, "bash", "{nope"));
 }
 
-test "turn limit: the default is 60, and a MaxTurns failure names the number and the way on" {
-    var arena = testArena();
-    defer arena.deinit();
-    const a = arena.allocator();
-    const t = agent.Turn{
-        .alloc = a,
-        .io = testing.io,
-        .cfg = .{},
-        .store = undefined,
-        .session_serial = 7,
-        .transcript = undefined,
-        .prompt = "",
-        .tools_ctx = undefined,
-        .sink = undefined,
-    };
-    try testing.expectEqual(@as(usize, 60), t.max_turns);
-    // The message the user sees on a hit limit.
-    const msg = try std.fmt.allocPrint(a, "MaxTurns: {d} model calls in one prompt — session {d} is resumable; reply \"continue\"", .{ t.max_turns, t.session_serial });
-    try testing.expect(std.mem.indexOf(u8, msg, "MaxTurns: 60 model calls") != null);
-    try testing.expect(std.mem.indexOf(u8, msg, "session 7 is resumable") != null);
-}
-
 // ---- agent.zig: project conventions (AGENTS.md)
 
 // Assertions only ever concern files this test created, so an AGENTS.md
