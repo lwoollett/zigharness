@@ -1757,6 +1757,13 @@ const PtyTui = struct {
     done: bool = false,
 
     fn spawn(a: std.mem.Allocator, io: std.Io, base_url: []const u8) !PtyTui {
+        return spawnSized(a, io, base_url, 24, 80);
+    }
+
+    /// `spawn` at a given geometry. The size matters: the live block's
+    /// row arithmetic only goes wrong at some margins (cycles 33, 34),
+    /// so a repro must match the user's terminal.
+    fn spawnSized(a: std.mem.Allocator, io: std.Io, base_url: []const u8, row: u16, col: u16) !PtyTui {
         const bin = try harnessBin(a);
         var home = std.testing.tmpDir(.{});
         errdefer home.cleanup();
@@ -1764,11 +1771,11 @@ const PtyTui = struct {
 
         var master: c_int = undefined;
         var slave: c_int = undefined;
-        // A 24x80 pty, set before the child starts: with no size the pty
+        // The size is set before the child starts: with no size the pty
         // reports 0x0, the TUI falls back to 80 columns by luck rather
-        // than by measurement, and the Screen below (24x80) would replay
-        // a stream that was laid out for a different height.
-        const ws = std.posix.winsize{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+        // than by measurement, and the Screen replaying the stream would
+        // be laid out for a different height.
+        const ws = std.posix.winsize{ .row = row, .col = col, .xpixel = 0, .ypixel = 0 };
         try testing.expectEqual(@as(c_int, 0), openpty(&master, &slave, null, null, &ws));
         errdefer _ = std.c.close(master);
         const tty = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
@@ -2090,6 +2097,60 @@ test "tui: the spinner survives a tool call — the block redraws under the outp
     try tui_pty.finish(a, io);
 }
 
+test "tui: a reply that ends without a newline leaves no stale thinking row; its last line survives above the prompt" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    // The user's screen after a live session (cycle 34, candidate d):
+    // every turn left a frozen `⠸ thinking… (117s)` above its reply,
+    // stacked, and a one-line reply ("Pushed.") was gone altogether.
+    // The real model ends its content WITHOUT a trailing newline, so
+    // at `text_end` the renderer is still holding the last line and
+    // releases it there — with the live block (status, prompt, bar)
+    // still on screen and the cursor parked on the prompt row. The
+    // line landed on the prompt row, and the clear that followed
+    // erased three rows from one row too low: the status row stayed,
+    // the reply's last line sat under it, and the next prompt was
+    // drawn a row off. Every mock here ends in `\n`, so the path
+    // never ran under test until this one.
+    var mock = try MockLlm.start(io);
+    mock.reply = .no_trailing_newline;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawnSized(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}), 49, 214);
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
+    try tui_pty.send("go\r");
+    try tui_pty.expect(a, "line one", 100);
+    try tui_pty.expect(a, "pushed ok", 100);
+    try tui_pty.expectQuiet(a, 400);
+    const idle_at = tui_pty.out.items.len;
+    try tui_pty.finish(a, io);
+
+    // Replay and read the screen the user is left with.
+    var screen = ScreenOf(49, 214).init();
+    screen.feed(tui_pty.out.items[0..idle_at]);
+    // The status row was erased, not scrolled into history.
+    for (0..49) |r| {
+        const text = try screen.line(a, r);
+        try testing.expect(std.mem.indexOf(u8, text, "thinking") == null);
+    }
+    // The reply is whole and in order, directly above the prompt, with
+    // no blank row between and nothing overwritten.
+    const one = try screen.rowOf(a, "line one");
+    const two = try screen.rowOf(a, "pushed ok");
+    try testing.expectEqual(one + 1, two);
+    try testing.expect(std.mem.startsWith(u8, try screen.line(a, two + 1), "❯"));
+    try testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, try screen.line(a, two + 2), " "), "ctx"));
+    try testing.expectEqual(two + 1, screen.y);
+}
+
 test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves in place, tab completes, esc closes" {
     var arena = testArena();
     defer arena.deinit();
@@ -2395,167 +2456,176 @@ fn lastBar(out: []const u8) []const u8 {
 /// and the typed text were never visible, and every test passed. This
 /// replays a capture (CR, LF, `ESC[K`, `ESC[nA/B/G`; SGR and other
 /// escapes are skipped) onto a grid so a test can read the screen.
-const Screen = struct {
-    rows: [24][80]u21,
-    x: usize = 0,
-    y: usize = 0,
+/// A terminal screen that replays the TUI's byte stream. Sized: the
+/// pty tests that read the bottom margin must replay at the pty's own
+/// geometry (a 24-row screen scrolling a 49-row stream loses the rows
+/// the bug lands on). `Screen` is the usual 24x80.
+fn ScreenOf(comptime n_rows: usize, comptime n_cols: usize) type {
+    return struct {
+        const Self = @This();
+        rows: [n_rows][n_cols]u21,
+        x: usize = 0,
+        y: usize = 0,
 
-    fn init() Screen {
-        return .{ .rows = @splat(@splat(' ')) };
-    }
+        fn init() Self {
+            return .{ .rows = @splat(@splat(' ')) };
+        }
 
-    /// True for a CSI token (`ESC[` through its final byte). A text token
-    /// is one letter too — `AGENTS` ends in `A`, then `G` — so "ends with
-    /// `A`" alone does not make a row-up.
-    fn isCsi(tok: []const u8) bool {
-        return tok.len >= 3 and tok[0] == 0x1b and tok[1] == '[';
-    }
+        /// True for a CSI token (`ESC[` through its final byte). A text token
+        /// is one letter too — `AGENTS` ends in `A`, then `G` — so "ends with
+        /// `A`" alone does not make a row-up.
+        fn isCsi(tok: []const u8) bool {
+            return tok.len >= 3 and tok[0] == 0x1b and tok[1] == '[';
+        }
 
-    /// Split a capture into tokens a test can step through: each CSI
-    /// sequence is one token, every other byte is one token (so the
-    /// letter `A` of a word is not mistaken for a row-up, and `\r`
-    /// followed by `ESC[K` — the erase a redraw starts with — is two
-    /// tokens). A trailing partial sequence is dropped.
-    fn tokens(self: *const Screen, a: std.mem.Allocator, bytes: []const u8) !std.ArrayList([]const u8) {
-        _ = self;
-        var out: std.ArrayList([]const u8) = .empty;
-        var i: usize = 0;
-        while (i < bytes.len) {
-            if (bytes[i] == 0x1b) {
-                if (i + 1 >= bytes.len) break;
-                if (bytes[i + 1] != '[') {
-                    try out.append(a, bytes[i .. i + 2]);
-                    i += 2;
+        /// Split a capture into tokens a test can step through: each CSI
+        /// sequence is one token, every other byte is one token (so the
+        /// letter `A` of a word is not mistaken for a row-up, and `\r`
+        /// followed by `ESC[K` — the erase a redraw starts with — is two
+        /// tokens). A trailing partial sequence is dropped.
+        fn tokens(self: *const Self, a: std.mem.Allocator, bytes: []const u8) !std.ArrayList([]const u8) {
+            _ = self;
+            var out: std.ArrayList([]const u8) = .empty;
+            var i: usize = 0;
+            while (i < bytes.len) {
+                if (bytes[i] == 0x1b) {
+                    if (i + 1 >= bytes.len) break;
+                    if (bytes[i + 1] != '[') {
+                        try out.append(a, bytes[i .. i + 2]);
+                        i += 2;
+                        continue;
+                    }
+                    // The scan starts after the `[`: `[` is itself in the
+                    // final-byte range, so starting at it would end the
+                    // sequence at `ESC[` and print the rest as text.
+                    var j = i + 2;
+                    while (j < bytes.len and !(bytes[j] >= 0x40 and bytes[j] <= 0x7e)) : (j += 1) {}
+                    if (j >= bytes.len) break;
+                    try out.append(a, bytes[i .. j + 1]);
+                    i = j + 1;
                     continue;
                 }
-                // The scan starts after the `[`: `[` is itself in the
-                // final-byte range, so starting at it would end the
-                // sequence at `ESC[` and print the rest as text.
-                var j = i + 2;
-                while (j < bytes.len and !(bytes[j] >= 0x40 and bytes[j] <= 0x7e)) : (j += 1) {}
-                if (j >= bytes.len) break;
-                try out.append(a, bytes[i .. j + 1]);
-                i = j + 1;
-                continue;
+                // A UTF-8 character is one token: `feed` drops a partial
+                // sequence, so the bytes of `❯` fed one at a time never
+                // reach the screen.
+                const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
+                const end = @min(i + len, bytes.len);
+                if (std.unicode.utf8ValidateSlice(bytes[i..end])) {
+                    try out.append(a, bytes[i..end]);
+                    i = end;
+                } else {
+                    try out.append(a, bytes[i .. i + 1]);
+                    i += 1;
+                }
             }
-            // A UTF-8 character is one token: `feed` drops a partial
-            // sequence, so the bytes of `❯` fed one at a time never
-            // reach the screen.
-            const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
-            const end = @min(i + len, bytes.len);
-            if (std.unicode.utf8ValidateSlice(bytes[i..end])) {
-                try out.append(a, bytes[i..end]);
-                i = end;
+            return out;
+        }
+
+        /// Apply `bytes` to the screen. Unhandled escapes are skipped to
+        /// their final byte; a trailing partial escape is dropped.
+        fn feed(self: *Self, bytes: []const u8) void {
+            var i: usize = 0;
+            while (i < bytes.len) {
+                const c = bytes[i];
+                switch (c) {
+                    '\r' => {
+                        self.x = 0;
+                        i += 1;
+                    },
+                    '\n' => {
+                        self.x = 0;
+                        self.lineFeed();
+                        i += 1;
+                    },
+                    0x1b => i = self.escape(bytes, i),
+                    else => {
+                        const len = std.unicode.utf8ByteSequenceLength(c) catch {
+                            i += 1;
+                            continue;
+                        };
+                        if (i + len > bytes.len) return;
+                        const cp = std.unicode.utf8Decode(bytes[i .. i + len]) catch {
+                            i += 1;
+                            continue;
+                        };
+                        if (self.x < self.rows[0].len) {
+                            self.rows[self.y][self.x] = cp;
+                            self.x += 1;
+                        }
+                        i += len;
+                    },
+                }
+            }
+        }
+
+        fn lineFeed(self: *Self) void {
+            if (self.y + 1 < self.rows.len) {
+                self.y += 1;
             } else {
-                try out.append(a, bytes[i .. i + 1]);
-                i += 1;
+                for (0..self.rows.len - 1) |r| self.rows[r] = self.rows[r + 1];
+                self.rows[self.rows.len - 1] = @splat(' ');
             }
         }
-        return out;
-    }
 
-    /// Apply `bytes` to the screen. Unhandled escapes are skipped to
-    /// their final byte; a trailing partial escape is dropped.
-    fn feed(self: *Screen, bytes: []const u8) void {
-        var i: usize = 0;
-        while (i < bytes.len) {
-            const c = bytes[i];
-            switch (c) {
-                '\r' => {
-                    self.x = 0;
-                    i += 1;
-                },
-                '\n' => {
-                    self.x = 0;
-                    self.lineFeed();
-                    i += 1;
-                },
-                0x1b => i = self.escape(bytes, i),
-                else => {
-                    const len = std.unicode.utf8ByteSequenceLength(c) catch {
-                        i += 1;
-                        continue;
-                    };
-                    if (i + len > bytes.len) return;
-                    const cp = std.unicode.utf8Decode(bytes[i .. i + len]) catch {
-                        i += 1;
-                        continue;
-                    };
-                    if (self.x < self.rows[0].len) {
-                        self.rows[self.y][self.x] = cp;
-                        self.x += 1;
-                    }
-                    i += len;
-                },
+        /// `bytes[i]` is ESC. Returns the index after the sequence.
+        fn escape(self: *Self, bytes: []const u8, i: usize) usize {
+            if (i + 1 >= bytes.len or bytes[i + 1] != '[') return @min(i + 2, bytes.len);
+            var j = i + 2;
+            var n: usize = 0;
+            var has_n = false;
+            // A private-mode marker (`ESC[?2004h`) is not a parameter; and
+            // whatever stands between the digits and the final byte (a
+            // `;`-separated second parameter, a space) is skipped, so the
+            // sequence ends at its final byte and none of it prints as text.
+            if (j < bytes.len and bytes[j] == '?') j += 1;
+            while (j < bytes.len and (std.ascii.isDigit(bytes[j]))) : (j += 1) {
+                n = n * 10 + (bytes[j] - '0');
+                has_n = true;
             }
+            while (j < bytes.len and !(bytes[j] >= 0x40 and bytes[j] <= 0x7e)) : (j += 1) {}
+            if (j >= bytes.len) return bytes.len; // partial: drop
+            const final = bytes[j];
+            switch (final) {
+                'K' => @memset(self.rows[self.y][self.x..], ' '),
+                'A' => self.y -= @min(self.y, if (has_n) n else 1),
+                'B' => self.y += @min(self.rows.len - 1 - self.y, if (has_n) n else 1),
+                'G' => self.x = if (has_n and n > 0) @min(n - 1, self.rows[0].len - 1) else 0,
+                else => {}, // SGR colours, private modes, etc.
+            }
+            return j + 1;
         }
-    }
 
-    fn lineFeed(self: *Screen) void {
-        if (self.y + 1 < self.rows.len) {
-            self.y += 1;
-        } else {
-            for (0..self.rows.len - 1) |r| self.rows[r] = self.rows[r + 1];
-            self.rows[self.rows.len - 1] = @splat(' ');
+        /// Row `r` with trailing blanks removed, as a terminal shows it.
+        fn line(self: *const Self, a: std.mem.Allocator, r: usize) ![]u8 {
+            const row = self.rows[r];
+            var end = row.len;
+            while (end > 0 and row[end - 1] == ' ') end -= 1;
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            for (row[0..end]) |cp| {
+                var buf: [4]u8 = undefined;
+                const n = try std.unicode.utf8Encode(cp, &buf);
+                try out.appendSlice(a, buf[0..n]);
+            }
+            return out.toOwnedSlice(a);
         }
-    }
 
-    /// `bytes[i]` is ESC. Returns the index after the sequence.
-    fn escape(self: *Screen, bytes: []const u8, i: usize) usize {
-        if (i + 1 >= bytes.len or bytes[i + 1] != '[') return @min(i + 2, bytes.len);
-        var j = i + 2;
-        var n: usize = 0;
-        var has_n = false;
-        // A private-mode marker (`ESC[?2004h`) is not a parameter; and
-        // whatever stands between the digits and the final byte (a
-        // `;`-separated second parameter, a space) is skipped, so the
-        // sequence ends at its final byte and none of it prints as text.
-        if (j < bytes.len and bytes[j] == '?') j += 1;
-        while (j < bytes.len and (std.ascii.isDigit(bytes[j]))) : (j += 1) {
-            n = n * 10 + (bytes[j] - '0');
-            has_n = true;
+        /// The last row whose text contains `needle`: the live block is the
+        /// most recent thing drawn, and a scrolled-off copy may remain above.
+        fn rowOf(self: *const Self, a: std.mem.Allocator, needle: []const u8) !usize {
+            var r = self.rows.len;
+            while (r > 0) {
+                r -= 1;
+                const text = try self.line(a, r);
+                defer a.free(text);
+                if (std.mem.indexOf(u8, text, needle) != null) return r;
+            }
+            return error.RowNotFound;
         }
-        while (j < bytes.len and !(bytes[j] >= 0x40 and bytes[j] <= 0x7e)) : (j += 1) {}
-        if (j >= bytes.len) return bytes.len; // partial: drop
-        const final = bytes[j];
-        switch (final) {
-            'K' => @memset(self.rows[self.y][self.x..], ' '),
-            'A' => self.y -= @min(self.y, if (has_n) n else 1),
-            'B' => self.y += @min(self.rows.len - 1 - self.y, if (has_n) n else 1),
-            'G' => self.x = if (has_n and n > 0) @min(n - 1, self.rows[0].len - 1) else 0,
-            else => {}, // SGR colours, private modes, etc.
-        }
-        return j + 1;
-    }
+    };
+}
 
-    /// Row `r` with trailing blanks removed, as a terminal shows it.
-    fn line(self: *const Screen, a: std.mem.Allocator, r: usize) ![]u8 {
-        const row = self.rows[r];
-        var end = row.len;
-        while (end > 0 and row[end - 1] == ' ') end -= 1;
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(a);
-        for (row[0..end]) |cp| {
-            var buf: [4]u8 = undefined;
-            const n = try std.unicode.utf8Encode(cp, &buf);
-            try out.appendSlice(a, buf[0..n]);
-        }
-        return out.toOwnedSlice(a);
-    }
-
-    /// The last row whose text contains `needle`: the live block is the
-    /// most recent thing drawn, and a scrolled-off copy may remain above.
-    fn rowOf(self: *const Screen, a: std.mem.Allocator, needle: []const u8) !usize {
-        var r = self.rows.len;
-        while (r > 0) {
-            r -= 1;
-            const text = try self.line(a, r);
-            defer a.free(text);
-            if (std.mem.indexOf(u8, text, needle) != null) return r;
-        }
-        return error.RowNotFound;
-    }
-};
+const Screen = ScreenOf(24, 80);
 
 test "Screen: the model replays CR, LF, erase, cursor moves and skips SGR" {
     var arena = testArena();
@@ -2600,7 +2670,7 @@ const MockLlm = struct {
     body_mutex: zom.Mutex = .{},
     last_body: std.ArrayList(u8) = .empty,
 
-    const Reply = enum { tool_call, slow_text, paired_text };
+    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline };
 
     const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
@@ -2688,6 +2758,18 @@ const MockLlm = struct {
                 chunk(&w.interface, text_first);
                 (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(pause_ms), .clock = .boot } }).sleep(io) catch {};
                 chunk(&w.interface, text_second);
+                chunk(&w.interface, text_done);
+                w.interface.writeAll("0\r\n\r\n") catch return;
+                w.interface.flush() catch return;
+            },
+            .no_trailing_newline => {
+                // The real model's shape: the content ends WITHOUT a
+                // trailing newline, so the renderer is still holding
+                // the last line when `text_end` arrives and releases it
+                // — with the live block still on screen.
+                w.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n") catch return;
+                chunk(&w.interface, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"line one\\n\"},\"finish_reason\":null}]}\n\n");
+                chunk(&w.interface, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pushed ok\"},\"finish_reason\":\"stop\"}]}\n\n");
                 chunk(&w.interface, text_done);
                 w.interface.writeAll("0\r\n\r\n") catch return;
                 w.interface.flush() catch return;

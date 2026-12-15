@@ -800,6 +800,15 @@ const Ui = struct {
             .text_end => {
                 // Every rendered line ends in its own newline; release
                 // the held partial line rather than adding a blank one.
+                // The block goes first: the cursor is parked on the
+                // prompt row, so a released line (the real model ends
+                // its content without a newline) was written over the
+                // prompt, and the clear that followed erased three rows
+                // from one row too low — the status row stayed on
+                // screen as a stale `thinking (Ns)` above the reply, the
+                // reply's last line sat under it, and the next prompt
+                // was drawn a row off (a one-line reply vanished).
+                try self.clearLive();
                 const out = try self.md.finish();
                 defer self.ui_alloc.free(out);
                 if (out.len > 0) {
