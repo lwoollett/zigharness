@@ -1764,7 +1764,12 @@ const PtyTui = struct {
 
         var master: c_int = undefined;
         var slave: c_int = undefined;
-        try testing.expectEqual(@as(c_int, 0), openpty(&master, &slave, null, null, null));
+        // A 24x80 pty, set before the child starts: with no size the pty
+        // reports 0x0, the TUI falls back to 80 columns by luck rather
+        // than by measurement, and the Screen below (24x80) would replay
+        // a stream that was laid out for a different height.
+        const ws = std.posix.winsize{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+        try testing.expectEqual(@as(c_int, 0), openpty(&master, &slave, null, null, &ws));
         errdefer _ = std.c.close(master);
         const tty = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
 
@@ -2064,14 +2069,21 @@ test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves
 
     // ↓ moves the highlight in place: no erase of the block (a full
     // repaint would start with the cursor stepping down through the
-    // live rows to clear them), just down to the rows, a rewrite, and
-    // back up.
+    // live rows to clear them, then climb with `CUU` erasing), just
+    // down to the rows, a rewrite, and back up. The steps down are
+    // newlines (`CUD` is a no-op on the terminal's last row, where the
+    // prompt can be); the pty's output post-processing shows each as
+    // `CR LF`.
     const before_down = tui_pty.out.items.len;
     try tui_pty.send("\x1b[B");
     try tui_pty.expect(a, "● resume", 20);
     const down_out = tui_pty.out.items[before_down..];
-    try testing.expect(std.mem.startsWith(u8, down_out, "\x1b[1B\x1b[1B"));
+    try testing.expect(std.mem.startsWith(u8, down_out, "\r\n\r\n"));
     try testing.expect(std.mem.indexOf(u8, down_out, "● new ") == null);
+    // No clear of the block: `clearLive` is an erase followed by a
+    // climb, and neither happens before the rows are rewritten.
+    const resume_at = std.mem.indexOf(u8, down_out, "\xe2\x97\x8f resume").?;
+    try testing.expect(std.mem.indexOf(u8, down_out[0..resume_at], "\x1b[1A") == null);
     // The menu is still 12 rows on screen: the cursor comes back up
     // over the bar and all of them.
     try testing.expect(std.mem.indexOf(u8, down_out, "\x1b[1A\x1b[1A\x1b[1A\x1b[1A") != null);
@@ -2336,6 +2348,56 @@ const Screen = struct {
         return .{ .rows = @splat(@splat(' ')) };
     }
 
+    /// True for a CSI token (`ESC[` through its final byte). A text token
+    /// is one letter too — `AGENTS` ends in `A`, then `G` — so "ends with
+    /// `A`" alone does not make a row-up.
+    fn isCsi(tok: []const u8) bool {
+        return tok.len >= 3 and tok[0] == 0x1b and tok[1] == '[';
+    }
+
+    /// Split a capture into tokens a test can step through: each CSI
+    /// sequence is one token, every other byte is one token (so the
+    /// letter `A` of a word is not mistaken for a row-up, and `\r`
+    /// followed by `ESC[K` — the erase a redraw starts with — is two
+    /// tokens). A trailing partial sequence is dropped.
+    fn tokens(self: *const Screen, a: std.mem.Allocator, bytes: []const u8) !std.ArrayList([]const u8) {
+        _ = self;
+        var out: std.ArrayList([]const u8) = .empty;
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (bytes[i] == 0x1b) {
+                if (i + 1 >= bytes.len) break;
+                if (bytes[i + 1] != '[') {
+                    try out.append(a, bytes[i .. i + 2]);
+                    i += 2;
+                    continue;
+                }
+                // The scan starts after the `[`: `[` is itself in the
+                // final-byte range, so starting at it would end the
+                // sequence at `ESC[` and print the rest as text.
+                var j = i + 2;
+                while (j < bytes.len and !(bytes[j] >= 0x40 and bytes[j] <= 0x7e)) : (j += 1) {}
+                if (j >= bytes.len) break;
+                try out.append(a, bytes[i .. j + 1]);
+                i = j + 1;
+                continue;
+            }
+            // A UTF-8 character is one token: `feed` drops a partial
+            // sequence, so the bytes of `❯` fed one at a time never
+            // reach the screen.
+            const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
+            const end = @min(i + len, bytes.len);
+            if (std.unicode.utf8ValidateSlice(bytes[i..end])) {
+                try out.append(a, bytes[i..end]);
+                i = end;
+            } else {
+                try out.append(a, bytes[i .. i + 1]);
+                i += 1;
+            }
+        }
+        return out;
+    }
+
     /// Apply `bytes` to the screen. Unhandled escapes are skipped to
     /// their final byte; a trailing partial escape is dropped.
     fn feed(self: *Screen, bytes: []const u8) void {
@@ -2388,10 +2450,16 @@ const Screen = struct {
         var j = i + 2;
         var n: usize = 0;
         var has_n = false;
+        // A private-mode marker (`ESC[?2004h`) is not a parameter; and
+        // whatever stands between the digits and the final byte (a
+        // `;`-separated second parameter, a space) is skipped, so the
+        // sequence ends at its final byte and none of it prints as text.
+        if (j < bytes.len and bytes[j] == '?') j += 1;
         while (j < bytes.len and (std.ascii.isDigit(bytes[j]))) : (j += 1) {
             n = n * 10 + (bytes[j] - '0');
             has_n = true;
         }
+        while (j < bytes.len and !(bytes[j] >= 0x40 and bytes[j] <= 0x7e)) : (j += 1) {}
         if (j >= bytes.len) return bytes.len; // partial: drop
         const final = bytes[j];
         switch (final) {
@@ -2476,7 +2544,7 @@ const MockLlm = struct {
     body_mutex: zom.Mutex = .{},
     last_body: std.ArrayList(u8) = .empty,
 
-    const Reply = enum { tool_call, slow_text };
+    const Reply = enum { tool_call, slow_text, paired_text };
 
     const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
@@ -2564,6 +2632,32 @@ const MockLlm = struct {
                 chunk(&w.interface, text_first);
                 (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(pause_ms), .clock = .boot } }).sleep(io) catch {};
                 chunk(&w.interface, text_second);
+                chunk(&w.interface, text_done);
+                w.interface.writeAll("0\r\n\r\n") catch return;
+                w.interface.flush() catch return;
+            },
+            .paired_text => {
+                // Forty-two lines in fourteen deltas of THREE lines each,
+                // then an EMPTY delta that carries only `finish_reason` —
+                // the shape the TUI saw when a reply's last chunk cleared
+                // the live block. An odd line count is deliberate: the
+                // live block moves down by the delta's height each time,
+                // so with two lines it only ever visited alternate rows
+                // and could miss the bottom one. Each delta is flushed on
+                // its own with a short pause, so every redraw happens
+                // with the previous block on screen and the deltas
+                // interleave with typing.
+                w.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n") catch return;
+                var line_buf: [200]u8 = undefined;
+                for (0..14) |d| {
+                    const body = std.fmt.bufPrint(&line_buf, "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"r {d:0>2}\\nr {d:0>2}\\nr {d:0>2}\\n\"}},\"finish_reason\":null}}]}}\n\n", .{ d * 3, d * 3 + 1, d * 3 + 2 }) catch unreachable;
+                    chunk(&w.interface, body);
+                    w.interface.flush() catch return;
+                    // Long enough that the test's keystrokes land between
+                    // deltas while the reply scrolls, not after it.
+                    (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .boot } }).sleep(io) catch {};
+                }
+                chunk(&w.interface, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
                 chunk(&w.interface, text_done);
                 w.interface.writeAll("0\r\n\r\n") catch return;
                 w.interface.flush() catch return;
@@ -2679,6 +2773,204 @@ test "tui: the prompt row stays on screen — typed text, the bar under it, the 
     try testing.expect((try screen.rowOf(a, "❯ hello")) < prompt_row4 - 1);
     try testing.expectEqual(prompt_row4, screen.y);
     try tui_pty.finish(a, io);
+}
+
+test "tui: the prompt row is the prompt at every redraw of a long reply, at the bottom margin included; turn end leaves no stale status" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    // The regression this pins, seen live: a long reply's last chunk was
+    // an EMPTY delta carrying only `finish_reason`. Its render cleared the
+    // live block (status, prompt, bar) and, with nothing to draw, left
+    // the cursor one row too high — so the next status was printed over
+    // the reply's last line and the idle prompt under it, a blank row
+    // between. On a full screen the block's descent also stepped past the
+    // bottom margin, which on some terminals (`CUD` at the last row is a
+    // no-op) put the bar over the prompt.
+    var mock = try MockLlm.start(io);
+    mock.reply = .paired_text;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
+    // Type-ahead through the reply. Each two-line delta redraws the block
+    // from a different row, so over twenty deltas the block visits every
+    // row the screen has, the bottom one included; the keys in between
+    // redraw the prompt row under those very blocks.
+    try tui_pty.send("hello\r");
+    var typed: std.ArrayList(u8) = .empty;
+    try tui_pty.expect(a, "r 00", 100);
+    try tui_pty.expect(a, "r 20", 100); // delta 7: the reply is scrolling
+    for ("ab") |k| {
+        try typed.append(a, k);
+        try tui_pty.send(&.{k});
+        try tui_pty.expect(a, try std.fmt.allocPrint(a, "❯ {s}", .{typed.items}), 20);
+    }
+    try tui_pty.expect(a, "r 32", 200);
+    for ("cde") |k| {
+        try typed.append(a, k);
+        try tui_pty.send(&.{k});
+        try tui_pty.expect(a, try std.fmt.allocPrint(a, "❯ {s}", .{typed.items}), 20);
+    }
+    try tui_pty.expect(a, "r 29", 200);
+    // Clear the type-ahead BEFORE the reply ends: left pending it would
+    // go out as the next prompt the moment the turn ends (that is what
+    // type-ahead is), and the idle screen this test reads would already
+    // be gone. Backspace edits the type-ahead buffer while busy (ctrl-u
+    // is not bound there); each key rewrites the prompt row in place.
+    for (0..5) |_| {
+        try tui_pty.send("\x7f");
+        try tui_pty.expect(a, "\x1b[K❯ ", 20);
+    }
+    try tui_pty.expect(a, "\x1b[K❯ \x1b[3G", 20);
+    try tui_pty.expect(a, "r 41", 200);
+    try tui_pty.expectQuiet(a, 400);
+    const idle_at = tui_pty.out.items.len; // the capture ends at the idle screen
+    try tui_pty.finish(a, io);
+
+    // Replay the capture and read the screen at every block END and at
+    // the clear that opens the next redraw.
+    //
+    // A block draw ends with the cursor parked on the prompt row: the
+    // bar is written, then `CUU`s bring the cursor back up to the prompt
+    // and `CHA` parks it at the input column. (The prompt's own `CHA`
+    // is NOT the end: the bar follows it.) At that park the screen is
+    // what the user sees between redraws, so that is where the block's
+    // shape is read: the cursor row is the `❯` row, the bar is directly
+    // under it, and while busy the status is directly above it.
+    //
+    // The next redraw opens with `clearLive`: a descent of newlines to
+    // the bottom of the block (while busy; a newline scrolls exactly one
+    // row, `CUD` did not move at the bottom margin — the bug), then
+    // erases upward — `CR`, `EL`, (`CUU`, `CR`, `EL`)* — and must end on
+    // the row the status (or, idle, the prompt) is about to be written
+    // on: the prompt row, less one when a status row was cleared. A
+    // clear that ends anywhere else writes the block over the wrong row.
+    var screen = Screen.init();
+    var at_bottom: usize = 0; // blocks sitting in the screen's last rows
+    var descents: usize = 0; // clears that descended under the prompt
+    var checked: usize = 0;
+    const toks = try screen.tokens(a, tui_pty.out.items[0..idle_at]);
+    var i: usize = 0;
+    while (i < toks.items.len) : (i += 1) {
+        const t = toks.items[i];
+        const is_park = Screen.isCsi(t) and std.mem.endsWith(u8, t, "G");
+        const after_up = i > 0 and Screen.isCsi(toks.items[i - 1]) and std.mem.endsWith(u8, toks.items[i - 1], "A");
+        if (!(is_park and after_up)) {
+            screen.feed(t);
+            continue;
+        }
+        screen.feed(t);
+        // The block as the user sees it.
+        const pr = screen.y;
+        const prompt = try screen.line(a, pr);
+        const below = if (pr + 1 < screen.rows.len) try screen.line(a, pr + 1) else "";
+        const above = if (pr > 0) try screen.line(a, pr - 1) else "";
+        if (std.mem.trimStart(u8, below, " ").len == 0) continue; // no block under it: the exit, or a stray park
+        const has_status = std.mem.indexOf(u8, above, "thinking… (") != null;
+        if (!std.mem.startsWith(u8, prompt, "❯ ") and !std.mem.eql(u8, prompt, "❯")) {
+            std.debug.print("block {d}: the cursor rests on row {d}, which reads {s}; under it: {s}\n", .{ checked + 1, pr, prompt, below });
+            return error.CursorOffPromptRow;
+        }
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, below, " "), "ctx")) {
+            std.debug.print("block {d}: row under the prompt reads {s}\n", .{ checked + 1, below });
+            return error.BarNotUnderPrompt;
+        }
+        if (has_status and std.mem.indexOf(u8, above, "thinking") == null) {
+            std.debug.print("block {d}: row above the prompt is neither status nor text: {s}\n", .{ checked + 1, above });
+            return error.BlankAbovePrompt;
+        }
+        // The clear that opens the next redraw of the block. Between the
+        // park and it there may be spinner ticks (`CUU`, rewrite the
+        // status row, `\n`, park: faster than deltas) and keystrokes
+        // (`CR`, `EL`, `❯ …`, park: in place). `clearLive` is told apart
+        // by its shape: an optional descent of newlines, `CR`, `EL`, and
+        // then a climb (`CUU`, `CR`, `EL`)* — a tick climbs FIRST, a
+        // keystroke never climbs. The descent is the newlines directly
+        // before the `CR`.
+        var j = i + 1;
+        var newlines: usize = 0;
+        var found = false;
+        while (j + 1 < toks.items.len) : (j += 1) {
+            const u = toks.items[j];
+            if (std.mem.eql(u8, u, "\n")) {
+                newlines += 1;
+            } else {
+                if (std.mem.eql(u8, u, "\r") and std.mem.eql(u8, toks.items[j + 1], "\x1b[K") and
+                    j + 2 < toks.items.len and Screen.isCsi(toks.items[j + 2]) and std.mem.endsWith(u8, toks.items[j + 2], "A"))
+                {
+                    found = true;
+                    break;
+                }
+                if (!std.mem.eql(u8, u, "\r")) newlines = 0;
+            }
+            screen.feed(u);
+        }
+        if (!found) {
+            i = j - 1; // the exit
+            continue;
+        }
+        if (!has_status) {
+            // The submit: the echoed prompt becomes history and the clear
+            // climbs past the prompt row. Not a redraw of the block.
+            while (j < toks.items.len) : (j += 1) {
+                const u = toks.items[j];
+                const is_erase = std.mem.eql(u8, u, "\r") or std.mem.eql(u8, u, "\x1b[K") or (Screen.isCsi(u) and std.mem.endsWith(u8, u, "A"));
+                if (!is_erase) break;
+                screen.feed(u);
+            }
+            i = j - 1;
+            continue;
+        }
+        // Consume the erase run; where it ends is where the status is
+        // written: the row above the prompt.
+        while (j < toks.items.len) : (j += 1) {
+            const u = toks.items[j];
+            const is_erase = std.mem.eql(u8, u, "\r") or std.mem.eql(u8, u, "\x1b[K") or (Screen.isCsi(u) and std.mem.endsWith(u8, u, "A"));
+            if (!is_erase) break;
+            screen.feed(u);
+        }
+        checked += 1;
+        if (newlines > 0) descents += 1;
+        // A block drawn with its bar on the last row: the bar's trailing
+        // newline scrolls the screen, the cursor parks a row higher than
+        // it would have, and the clear's descent below it runs at the
+        // bottom margin — where `CUD` was a no-op and the next block
+        // landed over the reply (the live bug). Those blocks are the
+        // ones with the status in the screen's last three rows.
+        const scrolled = newlines > 0 and pr + 1 + newlines > screen.rows.len - 1;
+        if (pr + 1 >= screen.rows.len - 2) at_bottom += 1;
+        const want = pr - @intFromBool(has_status) - @intFromBool(scrolled);
+        if (screen.y != want) {
+            std.debug.print("redraw {d}: the clear ends on row {d}, the status row is {d} (prompt {d}, newlines {d}, scrolled {})\n", .{ checked, screen.y, want, pr, newlines, scrolled });
+            return error.ClearEndedOffStatusRow;
+        }
+        i = j - 1;
+    }
+    try testing.expect(checked > 10);
+    try testing.expect(descents > 0); // the descent path was exercised
+    try testing.expect(at_bottom > 0); // blocks at the bottom margin were checked
+
+    // The turn's end, as the screen shows it: the reply's last line is
+    // intact, the idle prompt sits directly under it (no blank row, no
+    // stale `thinking…` left above by an erase that climbed one row too
+    // far), the bar is under the prompt, and the cursor is on the prompt.
+    const last_row = screen.rowOf(a, "r 41") catch {
+        for (0..24) |r| std.debug.print("  {d}: [{s}]\n", .{ r, try screen.line(a, r) });
+        std.debug.print("the reply's last line is not on the idle screen\n", .{});
+        return error.RowNotFound;
+    };
+    try testing.expectEqualStrings("❯", try screen.line(a, last_row + 1));
+    try testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, try screen.line(a, last_row + 2), " "), "ctx"));
+    try testing.expect(std.mem.indexOf(u8, try screen.line(a, last_row - 1), "thinking") == null);
+    try testing.expectEqual(last_row + 1, screen.y);
 }
 
 test "tui: a failed render waits for the agent thread before returning" {

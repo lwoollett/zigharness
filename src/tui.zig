@@ -404,12 +404,20 @@ const Ui = struct {
     /// Erase the whole live block. The cursor rests on the prompt row
     /// (row `prompt_row` of the block, counting from the top); step down
     /// to the last row, then erase upward so the rows above go too.
+    ///
+    /// The steps down are newlines, not `CUD`: on the terminal's last row
+    /// `CUD` is a no-op (the cursor does not move and nothing scrolls),
+    /// so when the prompt row happened to be the bottom row the erase
+    /// landed on the prompt row itself, the bar below was never cleared,
+    /// and the next draw wrote the block one row off — over the reply's
+    /// last line. A newline descends exactly one row whether it scrolls
+    /// or not, and the rows climbed back with `CUU` match it.
     fn clearLive(self: *Ui) !void {
         if (self.live == 0) return;
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         var below = self.live - 1 - self.promptRow();
-        while (below > 0) : (below -= 1) try aw.writer.writeAll("\x1b[1B");
+        while (below > 0) : (below -= 1) try aw.writer.writeAll("\n");
         try aw.writer.writeAll(term.ansi.clear_line);
         var n = self.live - 1;
         while (n > 0) : (n -= 1) {
@@ -592,11 +600,19 @@ const Ui = struct {
     /// text, and nothing the user typed was ever visible. The bar's own
     /// newline then leaves the cursor one row under the block, so the
     /// way back to the prompt row is two rows up.
+    ///
+    /// The step down is a newline, not `CUD`: when the prompt row is the
+    /// terminal's last row, `CUD` stays put (nothing scrolls), the bar
+    /// was erased over the prompt, its newline scrolled the screen, and
+    /// from then on every keystroke and tick landed one row off — the
+    /// prompt wrote over the reply's last line. A newline below the
+    /// block scrolls first and lands on a real row; the bar is then on
+    /// the new last row and the cursor, two up, is on the prompt.
     fn writeBar(self: *Ui, w: *std.Io.Writer) !void {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(self.ui_alloc);
         try self.barText(&text);
-        try w.writeAll("\x1b[1B");
+        try w.writeAll("\n");
         try w.writeAll(term.ansi.clear_line);
         try w.writeAll(text.items);
         self.live += 1;
@@ -623,9 +639,14 @@ const Ui = struct {
     /// the bar, so step down two before the first `clear_line`. Each
     /// row ends in a newline, so the last leaves the cursor on the row
     /// under the block: `menu_rows + 2` rows below the prompt row.
+    ///
+    /// The steps down are newlines for the same reason as in `writeBar`
+    /// (`CUD` is a no-op on the terminal's last row); the bar row they
+    /// pass over is rewritten by the block redraw that got here, and
+    /// the rows climbed back match the steps taken.
     fn writePicker(self: *Ui, w: *std.Io.Writer) !void {
         const width = term.terminalWidth() orelse 80;
-        try w.writeAll("\x1b[1B\x1b[1B"); // prompt row → bar → first menu row
+        try w.writeAll("\n\n"); // prompt row → bar → first menu row
         for (self.picker.matches.items, 0..) |idx, i| {
             const c = slash_commands[idx];
             const on = i == self.picker.sel;
@@ -766,13 +787,15 @@ const Ui = struct {
                 // arrives or the message ends.
                 const out = try self.md.feed(t);
                 defer self.ui_alloc.free(out);
-                // A delta that ended inside a line renders nothing (it is
-                // held): leave the block as it is rather than clear and
-                // redraw it for no visible change.
+                // A delta that ended inside a line renders nothing (it
+                // is held). The block was cleared above, so it goes back
+                // up as it was: left down, the prompt and the bar were
+                // missing (a bare blank row where they were) until the
+                // next event, and that draw landed one row too low.
                 if (out.len > 0) {
                     try term.writeOut(self.io, out);
-                    if (self.tty_out) try self.drawStatus();
                 }
+                if (self.tty_out) try self.drawStatus();
             },
             .text_end => {
                 // Every rendered line ends in its own newline; release
@@ -893,24 +916,33 @@ const Ui = struct {
         for (scratch.items) |ev| try self.render(ev);
         scratch.deinit(self.session_alloc);
         scratch.* = .empty;
+        // Erase the block BEFORE the flag that describes it flips: the
+        // busy block has the status row on top and the prompt under it,
+        // so with `busy` already false `promptRow` said the prompt was
+        // the top row, the erase climbed from the wrong row — over the
+        // reply's last line — and stopped one short, leaving the stale
+        // `⠴ thinking… (2s)` on screen above the new prompt.
         if (self.busy and self.worker_state.done.load(.acquire)) {
             self.worker.?.join();
             self.worker = null;
-            self.busy = false;
             self.streaming = false;
             try self.clearLive();
+            self.busy = false;
             self.dirty = true;
         }
         // The shell job has its own flag: its `done` must not read as
         // the turn's. The event before it already printed the output.
+        // Clear before the flag flips, as above: with the job gone and
+        // no turn running, the block still has its `bash` status row on
+        // top while `promptRow` would already say the prompt is.
         if (self.shell_running and self.shell_state.done.load(.acquire)) {
             self.shell_thread.?.join();
             self.shell_thread = null;
+            try self.clearLive();
             self.shell_running = false;
             // The interrupt flag it shared with the turn is now stale;
             // the next submit/shell() clears it (a running turn keeps
             // it: that turn is being interrupted).
-            try self.clearLive();
             self.dirty = true;
         }
     }
