@@ -1835,7 +1835,7 @@ const PtyTui = struct {
         var rounds: usize = 0;
         while (std.mem.indexOfPos(u8, self.out.items, from, needle) == null) : (rounds += 1) {
             if (rounds > rounds_max) {
-                const tail = self.out.items[self.out.items.len - @min(self.out.items.len, 600)..];
+                const tail = self.out.items[self.out.items.len - @min(self.out.items.len, 600) ..];
                 std.debug.print("tui-pty: never saw {s}; tail:\n{s}\n", .{ needle, tail });
                 return error.TestNeverSaw;
             }
@@ -2342,6 +2342,145 @@ fn lastBar(out: []const u8) []const u8 {
     return rest[0 .. end + 1];
 }
 
+/// A minimal terminal screen: what a real terminal would show for the
+/// bytes the TUI wrote. The pty tests assert on byte patterns, and a
+/// pattern can be exactly right while the screen is wrong — the info
+/// bar once erased the prompt row it was drawn under, so the chevron
+/// and the typed text were never visible, and every test passed. This
+/// replays a capture (CR, LF, `ESC[K`, `ESC[nA/B/G`; SGR and other
+/// escapes are skipped) onto a grid so a test can read the screen.
+const Screen = struct {
+    rows: [24][80]u21,
+    x: usize = 0,
+    y: usize = 0,
+
+    fn init() Screen {
+        return .{ .rows = @splat(@splat(' ')) };
+    }
+
+    /// Apply `bytes` to the screen. Unhandled escapes are skipped to
+    /// their final byte; a trailing partial escape is dropped.
+    fn feed(self: *Screen, bytes: []const u8) void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const c = bytes[i];
+            switch (c) {
+                '\r' => {
+                    self.x = 0;
+                    i += 1;
+                },
+                '\n' => {
+                    self.x = 0;
+                    self.lineFeed();
+                    i += 1;
+                },
+                0x1b => i = self.escape(bytes, i),
+                else => {
+                    const len = std.unicode.utf8ByteSequenceLength(c) catch {
+                        i += 1;
+                        continue;
+                    };
+                    if (i + len > bytes.len) return;
+                    const cp = std.unicode.utf8Decode(bytes[i .. i + len]) catch {
+                        i += 1;
+                        continue;
+                    };
+                    if (self.x < self.rows[0].len) {
+                        self.rows[self.y][self.x] = cp;
+                        self.x += 1;
+                    }
+                    i += len;
+                },
+            }
+        }
+    }
+
+    fn lineFeed(self: *Screen) void {
+        if (self.y + 1 < self.rows.len) {
+            self.y += 1;
+        } else {
+            for (0..self.rows.len - 1) |r| self.rows[r] = self.rows[r + 1];
+            self.rows[self.rows.len - 1] = @splat(' ');
+        }
+    }
+
+    /// `bytes[i]` is ESC. Returns the index after the sequence.
+    fn escape(self: *Screen, bytes: []const u8, i: usize) usize {
+        if (i + 1 >= bytes.len or bytes[i + 1] != '[') return @min(i + 2, bytes.len);
+        var j = i + 2;
+        var n: usize = 0;
+        var has_n = false;
+        while (j < bytes.len and (std.ascii.isDigit(bytes[j]))) : (j += 1) {
+            n = n * 10 + (bytes[j] - '0');
+            has_n = true;
+        }
+        if (j >= bytes.len) return bytes.len; // partial: drop
+        const final = bytes[j];
+        switch (final) {
+            'K' => @memset(self.rows[self.y][self.x..], ' '),
+            'A' => self.y -= @min(self.y, if (has_n) n else 1),
+            'B' => self.y += @min(self.rows.len - 1 - self.y, if (has_n) n else 1),
+            'G' => self.x = if (has_n and n > 0) @min(n - 1, self.rows[0].len - 1) else 0,
+            else => {}, // SGR colours, private modes, etc.
+        }
+        return j + 1;
+    }
+
+    /// Row `r` with trailing blanks removed, as a terminal shows it.
+    fn line(self: *const Screen, a: std.mem.Allocator, r: usize) ![]u8 {
+        const row = self.rows[r];
+        var end = row.len;
+        while (end > 0 and row[end - 1] == ' ') end -= 1;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        for (row[0..end]) |cp| {
+            var buf: [4]u8 = undefined;
+            const n = try std.unicode.utf8Encode(cp, &buf);
+            try out.appendSlice(a, buf[0..n]);
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    /// The last row whose text contains `needle`: the live block is the
+    /// most recent thing drawn, and a scrolled-off copy may remain above.
+    fn rowOf(self: *const Screen, a: std.mem.Allocator, needle: []const u8) !usize {
+        var r = self.rows.len;
+        while (r > 0) {
+            r -= 1;
+            const text = try self.line(a, r);
+            defer a.free(text);
+            if (std.mem.indexOf(u8, text, needle) != null) return r;
+        }
+        return error.RowNotFound;
+    }
+};
+
+test "Screen: the model replays CR, LF, erase, cursor moves and skips SGR" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = Screen.init();
+    // SGR is skipped; text lands one cell per code point; a column-
+    // absolute move keeps the row.
+    s.feed("\x1b[1m\x1b[96m❯ hi\x1b[0m\x1b[3G");
+    try testing.expectEqualStrings("❯ hi", try s.line(a, 0));
+    try testing.expectEqual(@as(usize, 2), s.x);
+    try testing.expectEqual(@as(usize, 0), s.y);
+    // Erase to the end of the line, from the cursor; the cursor stays.
+    s.feed("\x1b[K");
+    try testing.expectEqualStrings("❯", try s.line(a, 0));
+    try testing.expectEqual(@as(usize, 2), s.x);
+    // CR returns to column 0 on the same row.
+    s.feed("\r");
+    try testing.expectEqual(@as(usize, 0), s.x);
+    try testing.expectEqual(@as(usize, 0), s.y);
+    // Down one, text, newline (next row, column 0); up two; column 5.
+    s.feed("\x1b[1Bbar\n\x1b[1A\x1b[1A\x1b[5G");
+    try testing.expectEqualStrings("bar", try s.line(a, 1));
+    try testing.expectEqual(@as(usize, 4), s.x);
+    try testing.expectEqual(@as(usize, 0), s.y);
+}
+
 /// A one-connection-per-request SSE "model": every POST is answered
 /// with a single bash tool call. Requests are counted, so a second
 /// call — the turn running on after the UI died — is visible.
@@ -2489,6 +2628,80 @@ const PipeCloser = struct {
         _ = std.c.close(self.fd);
     }
 };
+
+test "tui: the prompt row stays on screen — typed text, the bar under it, the menu under that" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var mock = try MockLlm.start(io);
+    mock.reply = .slow_text;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
+
+    // Read the screen, not the bytes: the bar was once cleared over the
+    // prompt row it belongs under, and the byte stream still held the
+    // right sequences in the right order. Replay the whole capture.
+    var screen = Screen.init();
+    try tui_pty.expect(a, "ctx ▏          0/128k 0%", 10);
+    try tui_pty.expectQuiet(a, 300);
+    screen.feed(tui_pty.out.items);
+    // The last block is at the bottom of what was written: find the bar
+    // row, the prompt is the row above it.
+    const bar_row = try screen.rowOf(a, "ctx ▏          0/128k 0%");
+    try testing.expectEqualStrings("❯", try screen.line(a, bar_row - 1));
+    try testing.expectEqual(bar_row - 1, screen.y);
+    try testing.expectEqual(@as(usize, 2), screen.x);
+
+    // Typing shows on the prompt row; nothing else moves.
+    try tui_pty.send("hi");
+    _ = try tui_pty.expectPos(a, tui_pty.out.items.len - 1, "hi", 10);
+    try tui_pty.expectQuiet(a, 300);
+    screen.feed(tui_pty.out.items);
+    const bar_row2 = try screen.rowOf(a, "ctx ▏          0/128k 0%");
+    try testing.expectEqualStrings("❯ hi", try screen.line(a, bar_row2 - 1));
+    try testing.expectEqual(bar_row2 - 1, screen.y);
+    try testing.expectEqual(@as(usize, 4), screen.x);
+
+    // The menu opens under the bar: prompt, bar, then the rows.
+    try tui_pty.send("\x15/"); // ctrl-u, then `/`
+    _ = try tui_pty.expectPos(a, tui_pty.out.items.len - 1, "● new ", 20);
+    try tui_pty.expectQuiet(a, 300);
+    screen.feed(tui_pty.out.items);
+    const bar_row3 = try screen.rowOf(a, "ctx ▏          0/128k 0%");
+    try testing.expectEqualStrings("❯ /", try screen.line(a, bar_row3 - 1));
+    try testing.expect(std.mem.startsWith(u8, try screen.line(a, bar_row3 + 1), "  ● new "));
+    try testing.expectEqual(bar_row3 - 1, screen.y);
+
+    // A submit echoes the user block, then the busy block: status row,
+    // the prompt (`❯` alone) and the bar, with the cursor on the prompt.
+    // (The menu is still open on `/`: close it and clear the line first.)
+    try tui_pty.send("\x1b");
+    try tui_pty.expectQuiet(a, 300);
+    try tui_pty.send("\x15hello\r");
+    _ = try tui_pty.expectPos(a, 0, "line one", 200);
+    try tui_pty.expectQuiet(a, 50);
+    screen.feed(tui_pty.out.items);
+    // The busy block, bottom-up: bar, the prompt (`❯` alone), the
+    // status row; the cursor rests on the prompt. The echoed user block
+    // and the reply so far scroll above it — found by content, not by a
+    // fixed offset, since `line one` lands between them.
+    const bar_row4 = try screen.rowOf(a, "ctx ▏");
+    const prompt_row4 = bar_row4 - 1;
+    try testing.expectEqualStrings("❯", try screen.line(a, prompt_row4));
+    try testing.expect(std.mem.indexOf(u8, try screen.line(a, prompt_row4 - 1), " thinking… (") != null);
+    try testing.expect((try screen.rowOf(a, "❯ hello")) < prompt_row4 - 1);
+    try testing.expectEqual(prompt_row4, screen.y);
+    try tui_pty.finish(a, io);
+}
 
 test "tui: a failed render waits for the agent thread before returning" {
     var arena = testArena();

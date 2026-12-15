@@ -584,14 +584,23 @@ const Ui = struct {
     /// Write the bar row (a full line ending in newline), then return
     /// the cursor to the prompt row's input column: the bar sits below
     /// the prompt, and the cursor must rest on the prompt.
+    ///
+    /// The cursor arrives on the prompt row, at the input column
+    /// (`parkCursor` is column-absolute and keeps the row). Step down
+    /// BEFORE clearing: `clear_line` on arrival erased the prompt row
+    /// itself, so the bar was painted over the chevron and the typed
+    /// text, and nothing the user typed was ever visible. The bar's own
+    /// newline then leaves the cursor one row under the block, so the
+    /// way back to the prompt row is two rows up.
     fn writeBar(self: *Ui, w: *std.Io.Writer) !void {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(self.ui_alloc);
         try self.barText(&text);
+        try w.writeAll("\x1b[1B");
         try w.writeAll(term.ansi.clear_line);
         try w.writeAll(text.items);
         self.live += 1;
-        try w.writeAll("\x1b[1A");
+        try w.writeAll("\x1b[1A\x1b[1A");
         try self.parkCursor(w);
     }
 
@@ -608,9 +617,15 @@ const Ui = struct {
     /// The slash menu, one row per match, the highlighted one bright
     /// and marked. Rows are appended to the live block under the bar;
     /// `live` is advanced here and the cursor is put back on the prompt
-    /// row (`menu_rows + 1` rows up).
+    /// row.
+    ///
+    /// The cursor arrives on the prompt row; the rows start one below
+    /// the bar, so step down two before the first `clear_line`. Each
+    /// row ends in a newline, so the last leaves the cursor on the row
+    /// under the block: `menu_rows + 2` rows below the prompt row.
     fn writePicker(self: *Ui, w: *std.Io.Writer) !void {
         const width = term.terminalWidth() orelse 80;
+        try w.writeAll("\x1b[1B\x1b[1B"); // prompt row → bar → first menu row
         for (self.picker.matches.items, 0..) |idx, i| {
             const c = slash_commands[idx];
             const on = i == self.picker.sel;
@@ -637,7 +652,7 @@ const Ui = struct {
         self.drawn_sel = self.picker.selectedIndex() orelse 0;
         self.live += self.menu_rows;
         var k: usize = 0;
-        while (k < self.menu_rows + 1) : (k += 1) try w.writeAll("\x1b[1A");
+        while (k < self.menu_rows + 2) : (k += 1) try w.writeAll("\x1b[1A");
         try self.parkCursor(w);
     }
 
@@ -673,17 +688,15 @@ const Ui = struct {
     }
 
     /// Rewrite only the menu rows: the selection moved and the rows are
-    /// the same. The cursor is on the prompt row; the first menu row is
-    /// two rows down (the bar, then the menu). `writePicker` rewrites
-    /// the rows from there and brings the cursor back up.
+    /// the same. The cursor is on the prompt row; `writePicker` steps
+    /// down to the first menu row (two down: the bar, then the menu),
+    /// rewrites the rows from there and brings the cursor back up.
     fn drawPickerInPlace(self: *Ui) !void {
         if (!self.tty_out or !self.picker.open or self.menu_rows == 0) return;
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
-        const w = &aw.writer;
-        try w.writeAll("\x1b[1B\x1b[1B"); // prompt row → bar → first menu row
         self.live -= self.menu_rows;
-        try self.writePicker(w);
+        try self.writePicker(&aw.writer);
         try term.writeOut(self.io, aw.written());
     }
 
