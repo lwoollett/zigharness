@@ -836,6 +836,13 @@ const Ui = struct {
                 const block = try markdown.codeBlock(self.ui_alloc, self.md.style, e.display);
                 defer self.ui_alloc.free(block);
                 if (block.len > 0) try term.writeOut(self.io, block);
+                // The turn continues after the call: the model reads the
+                // result and thinks again. Put the block back under the
+                // output (as `.text` does), or the spinner is gone for
+                // the rest of the turn — the screen then sits frozen on
+                // the tool output while the model works, which reads as
+                // a hang even though the turn is running fine.
+                if (self.running() and self.tty_out and self.menu_rows == 0) try self.drawStatus();
             },
             .tool_end => |e| {
                 if (e.failed) try self.line("{s}  ↳ failed: {s}{s}\n", .{ self.paint(term.ansi.red), e.summary, self.paint(term.ansi.reset) });
@@ -849,7 +856,16 @@ const Ui = struct {
                 // With the menu open the status row is still row 0, so
                 // the tick's rewrite is safe there too (the old `== 2`
                 // held a status change back until the menu closed).
-                if (self.live >= 2) try self.tickStatus();
+                if (self.live >= 2) {
+                    try self.tickStatus();
+                } else if (self.running() and self.tty_out and self.menu_rows == 0) {
+                    // The block is off-screen (an event printed since the
+                    // last draw, or the tick never started): a status row
+                    // is the signal that the model is working — without
+                    // this the "thinking…" before a call or a retry lands
+                    // nowhere and the turn looks dead.
+                    try self.drawStatus();
+                }
             },
             .persisted => |p| self.turns = p.turns,
             .interrupted => {

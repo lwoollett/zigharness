@@ -2034,6 +2034,62 @@ test "tui: the cursor returns to the input, not the chevron, after a spinner tic
     try tui_pty.finish(a, io);
 }
 
+test "tui: the spinner survives a tool call — the block redraws under the output and the ticks continue" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    // Every request is answered with a `bash sleep 0.15` call, so the
+    // turn loops call → run → call: the model "thinks" between every
+    // tool result, exactly when the screen must not go dead.
+    var mock = try MockLlm.start(io);
+    mock.reply = .tool_call;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
+    try tui_pty.send("go\r");
+    try tui_pty.expect(a, "[tool bash]", 100);
+    const tool_at = try tui_pty.expectPos(a, 0, "sleep 0.15", 100);
+
+    // Let several round-trips pass (~2 s: each is a 150 ms sleep plus
+    // a request). Before the fix the busy block was cleared by the
+    // tool event and never redrawn: the ticks stopped, and the
+    // `thinking…` status before every later model call landed nowhere
+    // — the turn ran on with a screen frozen on the tool output, which
+    // reads as a hang (and gets the process killed, losing the turn).
+    tui_pty.settle(a, 100);
+
+    // A status row came back under the tool output and keeps coming:
+    // distinct elapsed seconds across the later round-trips.
+    var rest: []const u8 = tui_pty.out.items[tool_at..];
+    var secs: usize = 0;
+    var last_sec: []const u8 = "";
+    while (std.mem.indexOf(u8, rest, "thinking… (")) |at| {
+        const after = rest[at + "thinking… (".len ..];
+        const end = std.mem.indexOfScalar(u8, after, 's') orelse break;
+        if (!std.mem.eql(u8, after[0..end], last_sec)) {
+            secs += 1;
+            last_sec = after[0..end];
+        }
+        rest = after;
+    }
+    try testing.expect(secs >= 2);
+
+    // The turn is still running (the loop calls tools forever):
+    // interrupt, let it wind down, and quit.
+    try tui_pty.send("\x1b");
+    try tui_pty.expect(a, "⨯ interrupted", 200);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+}
+
 test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves in place, tab completes, esc closes" {
     var arena = testArena();
     defer arena.deinit();
