@@ -1391,7 +1391,7 @@ test "systemPromptMetered carries the meter; bare systemPrompt does not" {
 
 // ---- tools.zig: bash under interrupt and timeout
 
-test "bash: exit code, stdout and stderr; interrupt kills the whole process group; inactivity timeout" {
+test "bash: exit code, stdout and stderr; interrupt kills the whole process group; timeout" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
@@ -1415,10 +1415,89 @@ test "bash: exit code, stdout and stderr; interrupt kills the whole process grou
     const pgrep = try std.process.run(a, io, .{ .argv = &.{ "pgrep", "-f", "zh-interrupt-marker" } });
     try testing.expect(!pgrep.term.success());
 
-    // Inactivity: no output for the timeout ends the command.
+    // The timeout ends a command that says nothing.
     const slow = tools.bash(ctx, "{\"command\":\"sleep 5\",\"timeout\":300}");
     try testing.expect(slow.failed);
     try testing.expect(std.mem.indexOf(u8, slow.text, "timed out") != null);
+}
+
+/// Sets a flag after a delay: the user pressing esc while a tool runs.
+const DelayedFlag = struct {
+    flag: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *DelayedFlag, ms: i64) void {
+        (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .boot } }).sleep(testing.io) catch {};
+        self.flag.store(true, .release);
+    }
+};
+
+test "bash: a command that keeps printing, or has closed its output, still stops on interrupt and timeout" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = "." };
+
+    // Seen live: both checks ran only after 100 ms without output, so a
+    // command printing more often than that ran to its end (here 10 s)
+    // whatever the user pressed and whatever timeout the model gave.
+    // Nor did either run once the output was closed.
+    const chatty = "for i in $(seq 500); do echo tick; sleep 0.02; done";
+    const silent = "exec >/dev/null 2>&1; sleep 10";
+    for ([_][]const u8{ chatty, silent }) |command| {
+        var esc = DelayedFlag{};
+        const presser = try std.Thread.spawn(.{}, DelayedFlag.run, .{ &esc, 200 });
+        defer presser.join();
+        var started = zom.wallClockMillis();
+        const cut = tools.bash(.{ .alloc = a, .io = io, .cwd = ".", .interrupt = &esc.flag }, try std.fmt.allocPrint(a, "{{\"command\":\"{s}\"}}", .{command}));
+        try testing.expect(zom.wallClockMillis() - started < 5_000);
+        try testing.expect(std.mem.startsWith(u8, cut.text, "exit: interrupted by user\n"));
+
+        started = zom.wallClockMillis();
+        const late = tools.bash(ctx, try std.fmt.allocPrint(a, "{{\"command\":\"{s}\",\"timeout\":300}}", .{command}));
+        try testing.expect(zom.wallClockMillis() - started < 5_000);
+        try testing.expect(std.mem.startsWith(u8, late.text, "exit: timed out\n"));
+    }
+
+    // With no timeout given the limit is on silence, so a build that
+    // prints as it goes is not cut off for being long.
+    const steady = try tools.runShellLimited(ctx, "for i in 1 2 3 4 5 6; do echo $i; sleep 0.1; done", .{ .quiet_ms = 400 });
+    try testing.expect(steady.stopped == null);
+    try testing.expectEqualStrings("1\n2\n3\n4\n5\n6\n", steady.stdout);
+    const quiet = try tools.runShellLimited(ctx, "echo 1; sleep 5", .{ .quiet_ms = 400 });
+    try testing.expectEqualStrings("timed out", quiet.stopped.?);
+    try testing.expectEqualStrings("1\n", quiet.stdout);
+}
+
+test "bash: a background job does not hold the call; it runs on, and the model is told" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = "." };
+
+    // Seen live: `server &` waited for the server to exit, because the
+    // server holds the output open, and then killed it at the timeout.
+    const started = zom.wallClockMillis();
+    const r = tools.bash(ctx, "{\"command\":\"sleep 10 & echo $!; echo err >&2\"}");
+    try testing.expect(zom.wallClockMillis() - started < 5_000);
+    try testing.expect(!r.failed);
+    try testing.expect(std.mem.startsWith(u8, r.text, "exit: exited with code 0\nnote: a background process was left running"));
+    try testing.expect(std.mem.indexOf(u8, r.text, "--- stderr ---\nerr\n") != null);
+    const marker = "--- stdout ---\n";
+    const pid_text = r.text[std.mem.indexOf(u8, r.text, marker).? + marker.len ..];
+    const pid = try std.fmt.parseInt(std.posix.pid_t, pid_text[0..std.mem.indexOfScalar(u8, pid_text, '\n').?], 10);
+    // Still there: killing it is the test's own clean-up, and it would
+    // fail with ProcessNotFound had the job died with the call.
+    try std.posix.kill(pid, .KILL);
+
+    // One that prints without end cannot hold it either, and one whose
+    // output went elsewhere leaves nothing to say.
+    const loud = tools.bash(ctx, "{\"command\":\"(while sleep 0.02; do echo tick; done) & echo $!\"}");
+    try testing.expect(zom.wallClockMillis() - started < 5_000);
+    try testing.expect(std.mem.indexOf(u8, loud.text, "left running") != null);
+    const clean = tools.bash(ctx, "{\"command\":\"sleep 1 >/dev/null 2>&1 & echo ok\"}");
+    try testing.expectEqualStrings("exit: exited with code 0\n--- stdout ---\nok\n", clean.text);
 }
 
 test "runShell: the streams come back apart, with the exit status; the output cap is the context's" {

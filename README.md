@@ -33,6 +33,10 @@ Limits, so a refusal is never a surprise: `read`, `edit` and `write` work
 up to 16 MiB per file (`read` pages within it by line; over it, the
 result says so and names a `tail -c` that works); one tool result is at
 most 64 KB, with a marker saying where it was cut and how to continue. A
+`bash` command is stopped after 60 s without output or 10 minutes in all;
+a `timeout` from the model limits the whole run instead. A process it
+leaves in the background does not hold it up: the result comes back when
+bash exits, with a note that the process is still running. A
 turn has no cap on model calls: it runs until the reply calls no tools, a
 tool fails, or you interrupt it (esc). Tool output
 must be text, so bytes that are not valid UTF-8 are replaced with U+FFFD
@@ -121,8 +125,9 @@ shape as plain text.
 A line starting with `!` runs in bash here — the session's cwd, the
 same executor and process-group handling as the `bash` tool — and its
 output prints dim, stdout then stderr, with a status line only when
-the exit was not clean (`exited with code 3`, `timed out`, `interrupted
-by user`). It is for you, not the model: nothing is added to the
+the exit was not clean (`exited with code 3`, `timed out` after 60 s
+without output, `interrupted by user`) or a process was left running in
+the background. It is for you, not the model: nothing is added to the
 transcript, nothing is persisted, and `/cost` and the context gauge do
 not move. It runs while a turn is running too (never type-ahead): the
 output lands between the model's deltas and the reply goes on below
