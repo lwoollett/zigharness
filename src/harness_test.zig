@@ -495,6 +495,66 @@ test "what a UI is told about a failing call is still readable after the call" {
     try testing.expectEqual(@as(usize, 1), sink.count(.failed));
 }
 
+test "a failed call saves the prompt, and the text that had arrived, but no empty turn" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const refused = MockLlm.Canned{ .status = "401 Unauthorized", .body = "{\"error\":{\"message\":\"bad key\"}}" };
+    var mock = try MockLlm.start(io);
+    mock.reply = .scripted;
+    mock.script = &.{
+        refused,
+        .{ .body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half an ans\"}}]}\n\n" }, // then it hangs up
+        .{ .body = MockLlm.sse }, // a tool call, and the next one fails
+        refused,
+        refused,
+    };
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var st = try store_mod.Store.open(testing.allocator, tdb.path);
+    defer st.close();
+    const serial = try st.createSession("/tmp/project", "m", 1000);
+    var sink = RecordingSink{};
+    var transcript: []model.Message = &.{};
+    var turn = agent.Turn{
+        .alloc = a,
+        .io = io,
+        .cfg = .{ .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}), .api_key = "k", .model = "m" },
+        .store = &st,
+        .session_serial = serial,
+        .transcript = &transcript,
+        .prompt = "one",
+        .tools_ctx = .{ .alloc = a, .io = io, .cwd = "." },
+        .sink = .{ .ctx = &sink, .emit = RecordingSink.emit },
+    };
+    // Seen live: "session 1 is resumable", and it had no trace of the
+    // prompt.
+    for ([_][]const u8{ "one", "two", "three" }) |prompt| {
+        turn.prompt = prompt;
+        try testing.expect(std.meta.isError(agent.runTurn(turn)));
+    }
+    const saved = (try st.loadTranscript(a, serial)).?.messages;
+    try testing.expectEqual(@as(usize, 6), saved.len);
+    for ([_][]const u8{ "one", "two", "half an ans", "three" }, saved[0..4]) |want, got| try testing.expectEqualStrings(want, got.content);
+    try testing.expectEqual(model.Role.tool, saved[5].role);
+    // What the next prompt is sent with is what a resume would load.
+    try testing.expectEqual(saved.len, transcript.len);
+    try testing.expectEqual(@as(usize, 3), (try st.listSessions(a))[0].turn_count);
+
+    // When saving fails too, it says so.
+    turn.session_serial = 999;
+    try testing.expect(std.meta.isError(agent.runTurn(turn)));
+    const last = sink.events.items[sink.events.items.len - 1].failed;
+    try testing.expect(std.mem.startsWith(u8, last, "HTTP 401: bad key; the prompt was not saved either ("));
+}
+
 /// `s`, `n` times over.
 fn times(comptime s: []const u8, comptime n: usize) []const u8 {
     var out: []const u8 = "";

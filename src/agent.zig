@@ -790,8 +790,9 @@ pub fn steerPending(t: *const Turn) bool {
     return q.items.items.len > 0;
 }
 
-/// One model call with the interrupt and context-length handling. On
-/// interrupt the partial text is kept and the turn persisted.
+/// One model call with the interrupt and context-length handling. A call
+/// that is cut short, by the user or by an error, still persists the
+/// prompt and the text that arrived.
 fn callModel(t: *const Turn, system: []const u8, defs: []const llm.Tool, turn_messages: *std.ArrayList(model.Message)) !llm.Reply {
     const alloc = t.alloc;
     while (true) {
@@ -814,20 +815,24 @@ fn callModel(t: *const Turn, system: []const u8, defs: []const llm.Tool, turn_me
                     }
                 }
             }
-            if (e != error.Interrupted) {
-                const why = hs.why orelse if (e == error.Stall) "Stall: no data from the model before the timeout" else @errorName(e);
-                try t.sink.emit(t.sink.ctx, .{ .failed = why });
-                return e;
-            }
-            // Aborted mid-stream: keep whatever text arrived, so the
-            // stored transcript matches what the user saw.
+            // Keep whatever text arrived, so the stored transcript
+            // matches what the user saw.
             if (hs.partial.items.len > 0) {
                 const m = model.Message{ .role = .assistant, .content = try alloc.dupe(u8, hs.partial.items) };
                 try appendMessage(t.transcript, alloc, m);
                 try turn_messages.append(alloc, m);
             }
-            try persist(t, turn_messages.items);
-            try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
+            if (e == error.Interrupted) {
+                try persist(t, turn_messages.items);
+                try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
+                return e;
+            }
+            var why = hs.why orelse if (e == error.Stall) "Stall: no data from the model before the timeout" else @errorName(e);
+            // Nothing is pending when tool results were just stored.
+            if (turn_messages.items.len > 0) persist(t, turn_messages.items) catch |unsaved| {
+                why = try std.fmt.allocPrint(alloc, "{s}; the prompt was not saved either ({s})", .{ why, @errorName(unsaved) });
+            };
+            try t.sink.emit(t.sink.ctx, .{ .failed = why });
             return e;
         };
         return reply;
