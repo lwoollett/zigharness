@@ -103,7 +103,7 @@ Typing `/` opens a menu of the slash commands under the bar, filtered
 as you type; `↑`/`↓` move the highlight, `tab` completes the highlighted
 name (`enter` completes the ones that take an argument — `resume`,
 `model`, `skill`, `btw` — and runs the rest), `esc` closes the menu and
-leaves the text. `↑` on an empty line opens it too.
+leaves the text.
 
 Assistant replies are rendered as markdown when stdout is a terminal:
 headings, fenced and indented code (a dim `│` bar, body verbatim),
@@ -163,7 +163,7 @@ fixtures/note.txt
 | `tab` | complete the highlighted slash command (`/` alone opens the menu) |
 | `ctrl+a` `ctrl+e` | start / end of line |
 | `ctrl+u` `ctrl+k` `ctrl+w` | clear line / kill to end / kill word |
-| `esc` / `ctrl+c` / `/stop` | interrupt what is running: a running command's whole process group is killed within ~100ms, and a model or MCP call ends as fast, silent or not. A `!command` and a turn running together are both interrupted. `esc` closes the slash menu first if it is open; idle it clears the input |
+| `esc` / `ctrl+c` / `/stop` | interrupt what is running: a running command's whole process group is killed within ~100ms, and a model or MCP call ends as fast, silent or not. A `!command` and a turn running together are both interrupted. `esc` closes the slash menu first if it is open; idle, both clear the input |
 | `!<command>` | run it in bash here; the output prints and is not sent to the model. Works mid-turn; one at a time |
 | `/btw <note>` | steer the running turn: the note reaches the model on its next call — the current round-trip is persisted first, the note follows it as a user message, and the turn continues. Tool calls the model had queued before the note are skipped and marked as such. When nothing is running the note is simply sent as the next prompt |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |

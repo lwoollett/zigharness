@@ -258,9 +258,11 @@ pub const Input = struct {
         self.remove(i, self.cursor);
     }
 
+    /// An empty line; ↑ starts again from the newest entry.
     pub fn clear(self: *Input) void {
         self.buf.clearRetainingCapacity();
         self.cursor = 0;
+        self.hist = self.history.items.len;
     }
 
     /// Submit: the line (owned by the caller) is pushed to history.
@@ -268,7 +270,6 @@ pub const Input = struct {
         const line = try alloc.dupe(u8, self.buf.items);
         if (line.len > 0) try self.history.append(alloc, try alloc.dupe(u8, line));
         self.clear();
-        self.hist = self.history.items.len;
         if (self.draft) |d| alloc.free(d);
         self.draft = null;
         return line;
@@ -292,6 +293,11 @@ pub const Input = struct {
         } else {
             self.setLine(self.history.items[self.hist]);
         }
+    }
+
+    /// The line is a history entry as ↑/↓ brought it back, not edited.
+    pub fn recalled(self: *const Input) bool {
+        return self.hist < self.history.items.len and std.mem.eql(u8, self.buf.items, self.history.items[self.hist]);
     }
 
     fn setLine(self: *Input, text: []const u8) void {

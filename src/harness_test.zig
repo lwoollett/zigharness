@@ -573,6 +573,11 @@ test "Picker: prefix filter (case-insensitive), ↑/↓ wrap, dismiss stays unti
     p.dismiss();
     try p.filter(a, "c");
     try testing.expect(!p.open);
+    // A line cleared in between starts over: `/`, esc, esc, `/` left the
+    // menu closed.
+    p.close();
+    try p.filter(a, "c");
+    try testing.expect(p.open);
     try p.filter(a, "co");
     try testing.expect(p.open);
     try testing.expectEqual(@as(usize, 2), p.matches.items.len); // cost, conventions
@@ -2661,7 +2666,55 @@ test "tui: a retry status printed by later ticks stays intact — the slice outl
     try testing.expect(std.mem.indexOfScalar(u8, tui_pty.out.items, 0) == null);
 }
 
-test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves in place, tab completes, esc closes" {
+test "tui: ↑ goes back through every line, slash commands included; ctrl+c drops a typed line before it quits" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    // Nothing here calls the model, so nothing needs to listen.
+    var tui_pty = try PtyTui.spawn(a, io, "http://127.0.0.1:1");
+    defer tui_pty.abort(io);
+
+    for ([_][]const u8{ "!echo one", "/cost", "!echo two" }) |ln| {
+        try tui_pty.send(ln);
+        try tui_pty.send("\r");
+        try tui_pty.expectQuiet(a, 400);
+    }
+    // Seen live: ↑ on an empty prompt typed `/` and opened the menu, and
+    // enter then started a new session. A recalled `/cost` opened it too,
+    // and the menu took the next ↑.
+    var from = tui_pty.out.items.len;
+    for ([_][]const u8{ "❯ !echo two", "❯ /cost", "❯ !echo one" }) |row| {
+        const at = tui_pty.out.items.len;
+        try tui_pty.send("\x1b[A");
+        _ = try tui_pty.expectPos(a, at, row, 20);
+    }
+    try tui_pty.send("\x1b[B");
+    _ = try tui_pty.expectPos(a, from, "❯ /cost", 20);
+    try tui_pty.expectQuiet(a, 400);
+    try testing.expect(std.mem.indexOfPos(u8, tui_pty.out.items, from, "●") == null);
+    // Edited, it is a typed line again, menu and all.
+    from = tui_pty.out.items.len;
+    try tui_pty.send("\x7f");
+    _ = try tui_pty.expectPos(a, from, "● cost", 20);
+
+    // ctrl+c with a line half typed quit, and the text was gone. Now it
+    // clears the line, and ↑ starts from the newest again.
+    from = tui_pty.out.items.len;
+    try tui_pty.send("\x03");
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.send("\x1b[A");
+    _ = try tui_pty.expectPos(a, from, "❯ !echo two", 20);
+    try tui_pty.send("\x03");
+    try tui_pty.expectQuiet(a, 400);
+    // On an empty line it quits.
+    try tui_pty.send("\x03");
+    var rounds: usize = 0;
+    while (!tui_pty.drain(a, 50).eof) : (rounds += 1) try testing.expect(rounds < 100);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try tui_pty.child.wait(io));
+}
+
+test "tui: the info bar shows context usage; / opens the slash menu, ↓ moves in place, tab completes, esc closes" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
@@ -2683,10 +2736,10 @@ test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves
     // zero, the window size, and the cursor parked back on the input.
     try tui_pty.expect(a, "ctx ▏          0/128k 0%", 10);
 
-    // ↑ on an empty line opens the menu: every command is listed, the
-    // first one highlighted, and the input reads `/`.
+    // `/` opens the menu: every command is listed, the first one
+    // highlighted, and the input reads `/`.
     const before_menu = tui_pty.out.items.len;
-    try tui_pty.send("\x1b[A");
+    try tui_pty.send("/");
     try tui_pty.expect(a, "● new ", 20);
     for (tui.slash_commands) |c| try tui_pty.expect(a, c.name, 5);
     try tui_pty.expect(a, "❯ /", 5);
@@ -2721,7 +2774,7 @@ test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_down..], "● resume") != null);
     const after_esc = tui_pty.out.items.len;
     try tui_pty.send("\x1b[A");
-    try tui_pty.expect(a, "● new ", 20);
+    _ = try tui_pty.expectPos(a, after_esc, "● new ", 20);
 
     // Typing filters: `/co` leaves cost and conventions, cost on top.
     try tui_pty.send("co");

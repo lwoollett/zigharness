@@ -142,12 +142,15 @@ pub const Picker = struct {
 
     /// Close by user action: stays closed for this query.
     pub fn dismiss(self: *Picker) void {
-        self.dismissed = true;
         self.close();
+        self.dismissed = true;
     }
 
+    /// Close because the text no longer asks for a menu; the next `/`
+    /// does, also after a `dismiss`.
     pub fn close(self: *Picker) void {
         self.open = false;
+        self.dismissed = false;
         self.matches.clearRetainingCapacity();
         self.sel = 0;
     }
@@ -742,7 +745,9 @@ const Ui = struct {
     }
 
     /// Bring the menu in line with the input after a key: open on `/`,
-    /// filter on `/prefix`, close otherwise. Returns true when the
+    /// filter on `/prefix`, close otherwise. A `/command` that ↑ brought
+    /// back opens none, or the menu would take the next ↑ and history
+    /// would end there. Returns true when the
     /// screen was already updated — the text is unchanged (↑/↓), so the
     /// rows are too, and only the highlight is rewritten in place
     /// (compared with `drawn_sel`, the highlight as last painted) — and
@@ -750,7 +755,7 @@ const Ui = struct {
     /// or fewer rows) marks the block dirty for the loop's repaint.
     fn syncPicker(self: *Ui) !bool {
         const text = self.input.buf.items;
-        const want = text.len > 0 and text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null;
+        const want = text.len > 0 and text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null and !self.input.recalled();
         const q = if (want) text[1..] else "";
         const was_open = self.picker.open;
         // Same text as last time (↑/↓): the rows cannot have changed.
@@ -1149,15 +1154,11 @@ const Ui = struct {
             .right => self.input.right(),
             .home => self.input.cursor = 0,
             .end => self.input.cursor = self.input.buf.items.len,
-            // ↑/↓ drive the menu while it is open; otherwise history, and
-            // ↑ on an empty line opens the menu (no draft to lose).
+            // ↑/↓ drive the menu while it is open; otherwise history.
             .up => {
                 if (self.picker.open) {
                     self.picker.up();
-                } else if (self.input.buf.items.len == 0 and self.tty_out) {
-                    // The `/` opens the menu (syncPicker, below).
-                    try self.input.insert(alloc, "/");
-                } else if (self.input.buf.items.len > 0 and self.input.buf.items[0] == '/') {
+                } else if (self.picker.dismissed) {
                     // A dismissed menu reopens on an explicit ↑.
                     self.picker.dismissed = false;
                 } else try self.input.historyUp(alloc);
@@ -1185,7 +1186,11 @@ const Ui = struct {
                 } else {
                     self.input.delete();
                 },
-                'c' => {
+                // The first one only drops what is typed: quitting with
+                // a prompt half written would lose it.
+                'c' => if (self.input.buf.items.len > 0) {
+                    self.input.clear();
+                } else {
                     try self.line("^C\n", .{});
                     self.quit = true;
                 },
@@ -1469,7 +1474,8 @@ const Ui = struct {
             \\
             \\  enter submit · alt+enter or ctrl+j newline · ↑/↓ history
             \\  ctrl+a/e start/end · ctrl+u clear · ctrl+k/w kill line/word
-            \\  esc or ctrl+c interrupts a running turn · ctrl+d quits
+            \\  esc or ctrl+c interrupts a running turn, else clears the line
+            \\  ctrl+d, or ctrl+c on an empty line, quits
             \\
         , .{});
     }
