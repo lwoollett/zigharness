@@ -26,8 +26,16 @@ pub const Style = struct {
     /// The user's prompt: its own block with a bar, so it never reads
     /// as a heading however it is coloured.
     user: []const u8 = "",
-    /// A tool call's name label, on the line above its code block.
+    // Tool calls (card.zig): the tool's name; the dot while it runs and
+    // once it is done; the bar; what it printed; the lines of a diff.
     tool: []const u8 = "",
+    busy: []const u8 = "",
+    ok: []const u8 = "",
+    failed: []const u8 = "",
+    rule: []const u8 = "",
+    muted: []const u8 = "",
+    added: []const u8 = "",
+    removed: []const u8 = "",
 };
 
 pub const default_style: Style = .{};
@@ -120,39 +128,6 @@ pub fn render(alloc: std.mem.Allocator, style: Style, doc: []const u8) ![]u8 {
     const tail = try s.finish();
     defer alloc.free(tail);
     return std.mem.concat(alloc, u8, &.{ body, tail });
-}
-
-/// A complete code block, drawn exactly like a markdown fence: a dim
-/// bar down the left, the body verbatim (indentation kept), a bar to
-/// close. As tall as the body needs — one line, or a hundred. An empty
-/// body is a closed bar with nothing between.
-pub fn codeBlock(alloc: std.mem.Allocator, style: Style, body: []const u8) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(alloc);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-    try bar(w, style);
-    // One trailing newline is "how the text ends", not an extra line.
-    const text = if (std.mem.endsWith(u8, body, "\n")) body[0 .. body.len - 1] else body;
-    if (text.len > 0) {
-        var it = std.mem.splitScalar(u8, text, '\n');
-        while (it.next()) |line| {
-            try w.writeAll(style.dim);
-            try w.writeAll("│ ");
-            try w.writeAll(style.code);
-            try term.visible(std.mem.trimEnd(u8, line, "\r")).format(w);
-            try w.writeAll(style.reset);
-            try w.writeAll("\n");
-        }
-    }
-    try bar(w, style);
-    return aw.toOwnedSlice();
-}
-
-fn bar(w: *std.Io.Writer, style: Style) !void {
-    try w.writeAll(style.dim);
-    try w.writeAll("│");
-    try w.writeAll(style.reset);
-    try w.writeAll("\n");
 }
 
 /// The user's prompt as a block that cannot be mistaken for a heading
@@ -603,27 +578,6 @@ test "Stream: an empty message between two paragraphs adds no gap and keeps them
 
 test "render: a CRLF source is two tight paragraph lines, no stray CR" {
     try expectRender("one\ntwo\n", "one\r\ntwo\r\n");
-}
-
-test "codeBlock: a fence-shaped block exactly as tall as its body; indentation verbatim" {
-    const one = try codeBlock(testing.allocator, default_style, "ls -la\n");
-    defer testing.allocator.free(one);
-    try testing.expectEqualStrings("│\n│ ls -la\n│\n", one);
-
-    const many = try codeBlock(testing.allocator, default_style, "cd x && {\n    run;\n}\n");
-    defer testing.allocator.free(many);
-    try testing.expectEqualStrings("│\n│ cd x && {\n│     run;\n│ }\n│\n", many);
-
-    // Empty: a closed bar with nothing between.
-    const none = try codeBlock(testing.allocator, default_style, "");
-    defer testing.allocator.free(none);
-    try testing.expectEqualStrings("│\n│\n", none);
-
-    // Styled: the bar is dim, the body is code, each line resets.
-    const st = Style{ .dim = "\x1b[2m", .code = "\x1b[36m", .reset = "\x1b[0m" };
-    const styled = try codeBlock(testing.allocator, st, "a\nb\n");
-    defer testing.allocator.free(styled);
-    try testing.expectEqualStrings("\x1b[2m│\x1b[0m\n\x1b[2m│ \x1b[36ma\x1b[0m\n\x1b[2m│ \x1b[36mb\x1b[0m\n\x1b[2m│\x1b[0m\n", styled);
 }
 
 test "userBlock: chevron, continuation lines aligned, own colour" {
