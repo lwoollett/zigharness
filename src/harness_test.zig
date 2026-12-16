@@ -647,6 +647,40 @@ test "file tools resolve relative paths against the session directory, not the p
     try testing.expect(!r2.failed);
 }
 
+test "file tools fail when the session directory is gone; they never touch the process cwd" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Seen live: a session whose directory had been deleted was resumed
+    // from another project, and the model's `write` landed there. The
+    // victim is reachable from the process cwd by the same relative path.
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim.txt", .data = "keep me\n" });
+    const victim = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/victim.txt", .{tmp.sub_path});
+    const ctx = tools.Context{ .alloc = a, .io = io, .cwd = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/gone", .{tmp.sub_path}) };
+
+    const w = tools.write(ctx, try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"content\":\"clobbered\"}}", .{victim}));
+    const e = tools.edit(ctx, try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"oldText\":\"keep\",\"newText\":\"lose\"}}", .{victim}));
+    const r = tools.read(ctx, try std.fmt.allocPrint(a, "{{\"path\":\"{s}\"}}", .{victim}));
+    for ([_]tools.Result{ w, e, r }) |res| {
+        try testing.expect(res.failed);
+        // The directory is named: "no such file" would send the model
+        // looking for a file that is not the problem.
+        try testing.expect(std.mem.indexOf(u8, res.text, "session directory") != null);
+        try testing.expect(std.mem.indexOf(u8, res.text, ctx.cwd) != null);
+    }
+    try testing.expectEqualStrings("keep me\n", try tmp.dir.readFileAlloc(io, "victim.txt", a, .limited(64)));
+
+    // An absolute path does not depend on the session directory.
+    const root = try std.process.currentPathAlloc(io, a);
+    const abs = tools.read(ctx, try std.fmt.allocPrint(a, "{{\"path\":\"{s}/{s}\"}}", .{ root, victim }));
+    try testing.expect(!abs.failed);
+    try testing.expectEqualStrings("1  keep me\n", abs.text);
+}
+
 test "edit and write are bounded: huge file refuses, huge content refuses, both as recoverable text" {
     var arena = testArena();
     defer arena.deinit();

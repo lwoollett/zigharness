@@ -83,11 +83,17 @@ fn dispatchTool(ctx: Context, name: []const u8, args_json: []const u8) Result {
 }
 
 /// Relative paths resolve against the SESSION directory, not wherever
-/// the process happened to be started from (bash already ran there). If
-/// that directory is gone, fall back to the process cwd so the tool
-/// reports the missing file rather than a confusing directory error.
-fn workDir(ctx: Context) std.Io.Dir {
-    return std.Io.Dir.cwd().openDir(ctx.io, ctx.cwd, .{}) catch std.Io.Dir.cwd();
+/// the process happened to be started from (bash already ran there). A
+/// session directory that is gone is an error, never a fallback to the
+/// process cwd: that edited whatever project the session was resumed
+/// from. An absolute path does not need the session directory at all.
+fn workDir(ctx: Context, path: []const u8) !std.Io.Dir {
+    const base = if (std.fs.path.isAbsolute(path)) "/" else ctx.cwd;
+    return std.Io.Dir.cwd().openDir(ctx.io, base, .{});
+}
+
+fn noWorkDir(ctx: Context, e: anyerror) Result {
+    return fail(ctx, "The session directory {s} cannot be opened ({s}), so relative paths have nowhere to resolve; use an absolute path.", .{ ctx.cwd, @errorName(e) });
 }
 
 /// An error name in words the model can act on. Zig's identifier is
@@ -255,7 +261,7 @@ pub fn read(ctx: Context, args_json: []const u8) Result {
     };
     if (a.offset < 1) return .{ .text = "offset must be >= 1.", .failed = true };
 
-    var dir = workDir(ctx);
+    var dir = workDir(ctx, a.path) catch |e| return noWorkDir(ctx, e);
     defer dir.close(ctx.io);
     // A directory opens fine on macOS and only fails at read time with a
     // bare error name; name it up front.
@@ -477,7 +483,7 @@ pub fn edit(ctx: Context, args_json: []const u8) Result {
     };
     if (a.oldText.len == 0) return .{ .text = "oldText must not be empty.", .failed = true };
 
-    var dir = workDir(ctx);
+    var dir = workDir(ctx, a.path) catch |e| return noWorkDir(ctx, e);
     defer dir.close(ctx.io);
     const data = dir.readFileAlloc(ctx.io, a.path, ctx.alloc, .limited(max_edit_bytes)) catch |e| switch (e) {
         // .limited is "read up to the limit; more remains -> error":
@@ -513,7 +519,7 @@ pub fn write(ctx: Context, args_json: []const u8) Result {
     };
     if (a.content.len > max_edit_bytes) return fail(ctx, "write refused: content is {d} bytes, over the {d}-byte limit; write it in pieces or with bash.", .{ a.content.len, max_edit_bytes });
 
-    var dir = workDir(ctx);
+    var dir = workDir(ctx, a.path) catch |e| return noWorkDir(ctx, e);
     defer dir.close(ctx.io);
 
     // Create parent directories like the pi tool does.
