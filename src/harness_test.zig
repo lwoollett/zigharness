@@ -440,6 +440,31 @@ test "KeyDecoder: bracketed paste is one payload even when split across reads" {
     try testing.expectEqual(@as(u21, 'x'), keys.items[1].char);
 }
 
+test "KeyDecoder: a paste ends wherever its end marker is split across reads" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Seen live: a split marker was taken for pasted text, so the paste
+    // never ended and every later key, ctrl+c included, went into it. The
+    // payload has the start of a marker that is not one.
+    const bytes = "\x1b[200~one\x1b[20\ntwo\x1b[201~x";
+    for (1..bytes.len + 1) |step| {
+        var dec = term.KeyDecoder{};
+        defer dec.deinit(a);
+        var keys: std.ArrayList(term.Key) = .empty;
+        defer freeKeys(a, &keys);
+        var rest: []const u8 = bytes;
+        while (rest.len > 0) {
+            const n = @min(step, rest.len);
+            try dec.feed(a, rest[0..n], &keys);
+            rest = rest[n..];
+        }
+        try testing.expectEqual(@as(usize, 2), keys.items.len);
+        try testing.expectEqualStrings("one\x1b[20\ntwo", keys.items[0].paste);
+        try testing.expectEqual(@as(u21, 'x'), keys.items[1].char);
+    }
+}
+
 test "Input: motion is by code point; kill-word and history behave" {
     var arena = testArena();
     defer arena.deinit();
