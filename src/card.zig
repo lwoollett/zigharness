@@ -141,10 +141,13 @@ const Card = struct {
         const style = self.style;
         try w.print("{s}╰─ {s}{s}", .{ style.rule, if (failed) style.failed else style.ok, if (failed) "✗" else "✓" });
         if (!failed) try w.writeAll(style.muted);
-        // Whole: it may be the reason a call failed. The time goes after it.
-        var wrap = term.Wrap.init(try term.clean(self.alloc, summary));
+        // The reason a call failed is there whole; a server's answer gets
+        // one row. The time goes after either.
+        const room = @max(self.width -| 16, 10);
+        const text = try term.clean(self.alloc, summary);
+        var wrap = term.Wrap.init(if (failed) text else try term.fit(self.alloc, text, room));
         var first = true;
-        while (wrap.next(@max(self.width -| 16, 10))) |part| : (first = false) try w.print("{s}{s}", .{ if (first) " " else "\n     ", part });
+        while (wrap.next(room)) |part| : (first = false) try w.print("{s}{s}", .{ if (first) " " else "\n     ", part });
         try w.print("{s} · {f}{s}\n", .{ style.muted, Elapsed{ .ms = ms }, style.reset });
     }
 
@@ -385,6 +388,7 @@ test "result: a read counts lines, a write shows the start of the file, a server
     try expectResult("│ a\n│ b\n╰─ ✓ 2 lines · 1ms\n", 80, ended("write", "Wrote 4 bytes to x.", .{ .what = "x", .new = "a\r\nb\r\n" }));
     try expectResult("│ 1\n│ 2\n│ 3\n│ 4\n│ 5\n│ 6\n│ 7\n│ 8\n│ 9\n│ 10\n│ … 2 more lines\n╰─ ✓ 12 lines · 1ms\n", 80, ended("write", "", .{ .what = "x", .new = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12" }));
     try expectResult("╰─ ✓ found it · 1ms\n", 80, ended("srv__find", "found it", .{ .what = "" }));
+    try expectResult("╰─ ✓ {\"id\":1,\"name… · 1ms\n", 30, ended("srv__find", "{\"id\":1,\"name\":\"one\",\"tags\":[\"a\",\"b\"]}", .{ .what = "" }));
     try expectResult("╰─ ✓ 3 lines · 1ms\n", 80, ended("srv__find", "{\n}\n\n", .{ .what = "" }));
     try expectResult("╰─ ✓ no output · 1ms\n", 80, ended("srv__find", "", .{ .what = "" }));
     // Why a call failed is never cut, and the time still follows it.
