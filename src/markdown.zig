@@ -23,13 +23,13 @@ pub const Style = struct {
     quote: []const u8 = "",
     dim: []const u8 = "",
     reset: []const u8 = "",
-    /// The user's prompt: its own block with a bar, so it never reads
-    /// as a heading however it is coloured.
+    /// The bar along the user's prompt.
     user: []const u8 = "",
-    // Tool calls (card.zig): the tool's name; the dot while it runs and
-    // once it is done; the bar; what it printed; the lines of a diff.
-    tool: []const u8 = "",
+    /// What is to catch the eye: list markers, whatever is running.
     busy: []const u8 = "",
+    // Tool calls (card.zig): the tool's name; the dot once it is done; the
+    // bar; what it printed; the lines of a diff.
+    tool: []const u8 = "",
     ok: []const u8 = "",
     failed: []const u8 = "",
     rule: []const u8 = "",
@@ -130,29 +130,22 @@ pub fn render(alloc: std.mem.Allocator, style: Style, doc: []const u8) ![]u8 {
     return std.mem.concat(alloc, u8, &.{ body, tail });
 }
 
-/// The user's prompt as a block that cannot be mistaken for a heading
-/// or an assistant paragraph: its own colour, a bar, the text
-/// verbatim across as many lines as it takes.
-pub fn userBlock(alloc: std.mem.Allocator, style: Style, text: []const u8) ![]u8 {
+/// The user's prompt as a block that cannot be mistaken for the reply: the
+/// text as typed, a bar along all of it. `cols` is the terminal's width,
+/// null to leave long lines be.
+pub fn userBlock(alloc: std.mem.Allocator, style: Style, cols: ?usize, text: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(alloc);
     errdefer aw.deinit();
-    const w = &aw.writer;
-    try w.writeAll(style.user);
-    try w.writeAll("❯ ");
-    const body = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
-    var it = std.mem.splitScalar(u8, body, '\n');
-    var first = true;
-    while (it.next()) |line| {
-        if (!first) {
-            // Continuation lines line up under the text, not the chevron.
-            try w.writeAll("\n");
-            try w.writeAll("  ");
-        }
-        try w.writeAll(std.mem.trimEnd(u8, line, "\r"));
-        first = false;
+    const seen = try term.clean(alloc, std.mem.trimEnd(u8, text, "\r\n"));
+    defer alloc.free(seen);
+    const room = (cols orelse std.math.maxInt(usize)) -| 3;
+    var lines = std.mem.splitScalar(u8, seen, '\n');
+    while (lines.next()) |line| {
+        var wrap = term.Wrap.init(line);
+        while (wrap.next(room)) |row| try aw.writer.print("{s}▌{s}{s}{s}{s}{s}\n", .{
+            style.user, style.reset, style.bold, if (row.len > 0) " " else "", row, style.reset,
+        });
     }
-    try w.writeAll(style.reset);
-    try w.writeAll("\n");
     return aw.toOwnedSlice();
 }
 
@@ -237,12 +230,7 @@ pub const Stream = struct {
                 try w.writeAll("\n");
             } else {
                 // A code body keeps its indentation.
-                try w.writeAll(style.dim);
-                try w.writeAll("│ ");
-                try w.writeAll(style.code);
-                try w.writeAll(raw);
-                try w.writeAll(style.reset);
-                try w.writeAll("\n");
+                try w.print("{s}│ {s}{s}{s}{s}\n", .{ style.dim, style.reset, style.code, raw, style.reset });
             }
             return;
         }
@@ -280,14 +268,9 @@ pub const Stream = struct {
                 try w.writeAll("\n");
             },
             .heading => |n| {
-                try w.writeAll(style.heading);
-                try w.writeAll(style.bold);
-                var i: usize = 0;
-                while (i < n) : (i += 1) try w.writeAll("▌");
-                try w.writeAll(" ");
-                try inlineText(w, style, std.mem.trim(u8, line[n..], " \t"));
-                try w.writeAll(style.reset);
-                try w.writeAll("\n");
+                try w.print("{s}{s}{s} {s}", .{ style.dim, line[0..n], style.reset, style.heading });
+                try inlineText(w, style, style.heading, std.mem.trim(u8, line[n..], " \t"));
+                try w.print("{s}\n", .{style.reset});
             },
             .rule => {
                 try w.writeAll(style.dim);
@@ -298,27 +281,22 @@ pub const Stream = struct {
             .quote => {
                 try w.writeAll(style.quote);
                 try w.writeAll("┃ ");
-                try inlineText(w, style, trimLeft(line[1..], "> "));
+                try inlineText(w, style, style.quote, trimLeft(line[1..], "> "));
                 try w.writeAll(style.reset);
                 try w.writeAll("\n");
             },
             .list => |m| {
-                try w.writeAll(style.dim);
+                try w.writeAll(style.busy);
                 try w.writeAll(m);
                 try w.writeAll(style.reset);
-                try inlineText(w, style, line[m.len..]);
+                try inlineText(w, style, "", line[m.len..]);
                 try w.writeAll("\n");
             },
             .indented_code => {
-                try w.writeAll(style.dim);
-                try w.writeAll("│ ");
-                try w.writeAll(style.code);
-                try w.writeAll(line);
-                try w.writeAll(style.reset);
-                try w.writeAll("\n");
+                try w.print("{s}│ {s}{s}{s}{s}\n", .{ style.dim, style.reset, style.code, line, style.reset });
             },
             .para => {
-                try inlineText(w, style, line);
+                try inlineText(w, style, "", line);
                 try w.writeAll("\n");
             },
         }
@@ -327,7 +305,8 @@ pub const Stream = struct {
 };
 
 /// Text with inline spans: `code`, **bold**, *italic*, __bold__, _italic_.
-fn inlineText(w: *std.Io.Writer, style: Style, s: []const u8) !void {
+/// `base` is the style around it, to go back to where a span ends.
+fn inlineText(w: *std.Io.Writer, style: Style, base: []const u8, s: []const u8) !void {
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
@@ -342,7 +321,7 @@ fn inlineText(w: *std.Io.Writer, style: Style, s: []const u8) !void {
             if (findRun(s, i + run, run)) |close| {
                 try w.writeAll(style.code);
                 try w.writeAll(std.mem.trim(u8, s[i + run .. close], " "));
-                try w.writeAll(style.reset);
+                try w.print("{s}{s}", .{ style.reset, base });
                 i = close + run;
             } else {
                 try w.writeAll(s[i .. i + run]);
@@ -355,10 +334,11 @@ fn inlineText(w: *std.Io.Writer, style: Style, s: []const u8) !void {
             while (i + n < s.len and s[i + n] == c) : (n += 1) {}
             n = @min(n, 2);
             if (findEmphasisClose(s, i + n, c, n)) |close| {
-                const inner = s[i + n .. close];
-                try w.writeAll(if (n == 2) style.bold else style.italic);
-                try inlineText(w, style, inner);
-                try w.writeAll(style.reset);
+                const span = if (n == 2) style.bold else style.italic;
+                var buf: [64]u8 = undefined;
+                try w.writeAll(span);
+                try inlineText(w, style, std.fmt.bufPrint(&buf, "{s}{s}", .{ base, span }) catch base, s[i + n .. close]);
+                try w.print("{s}{s}", .{ style.reset, base });
                 i = close + n;
                 continue;
             }
@@ -430,7 +410,7 @@ fn expectRender(expected: []const u8, doc: []const u8) !void {
 
 test "render: headings, rules, quotes and paragraphs keep their shape as plain text" {
     try expectRender(
-        "▌ Title\n" ++
+        "# Title\n" ++
             "\n" ++
             "Body line one\n" ++
             "Body line two\n" ++
@@ -487,6 +467,22 @@ test "render: inline code, bold and italic; unmatched delimiters stay literal" {
     try expectRender("a `b` c\n", "a `` `b` `` c\n");
 }
 
+test "render: where a span ends, the style around it goes on" {
+    const st = Style{ .heading = "<h>", .bold = "<b>", .italic = "<i>", .code = "<c>", .quote = "<q>", .dim = "<d>", .busy = "<a>", .reset = "<r>" };
+    for ([_][2][]const u8{
+        // The rest of a heading after `code` used to be plain text.
+        .{ "## The `--json` flag\n", "<d>##<r> <h>The <c>--json<r><h> flag<r>\n" },
+        .{ "> so *very* quick\n", "<q>┃ so <i>very<r><q> quick<r>\n" },
+        // Only the bar beside code is dim, not the code.
+        .{ "```\nx\n```\n", "<d>│<r>\n<d>│ <r><c>x<r>\n<d>│<r>\n" },
+        .{ "- **Fix `x` now** or _later_\n", "<a>- <r><b>Fix <c>x<r><b> now<r> or <i>later<r>\n" },
+    }) |c| {
+        const got = try render(testing.allocator, st, c[0]);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(c[1], got);
+    }
+}
+
 test "Stream: a partial line is held until its newline, then released" {
     var s = Stream.init(testing.allocator, default_style);
     defer s.deinit();
@@ -495,7 +491,7 @@ test "Stream: a partial line is held until its newline, then released" {
     try testing.expectEqualStrings("", a);
     const b = try s.feed("ding\nbo");
     defer testing.allocator.free(b);
-    try testing.expectEqualStrings("▌ Heading\n", b);
+    try testing.expectEqualStrings("# Heading\n", b);
     const c = try s.finish();
     defer testing.allocator.free(c);
     // A heading and the paragraph after it are separate blocks.
@@ -513,7 +509,7 @@ test "Stream: finish forgets the previous message — no gap before the next" {
     defer testing.allocator.free(b);
     try testing.expectEqualStrings("para one\n", a);
     try testing.expectEqualStrings("", a_end);
-    try testing.expectEqualStrings("▌ next\n", b);
+    try testing.expectEqualStrings("# next\n", b);
 }
 
 test "Stream: fence state survives deltas split anywhere" {
@@ -560,7 +556,7 @@ test "Stream: finish releases an interrupted partial line and resets block state
     defer testing.allocator.free(b);
     try testing.expectEqualStrings("│\n", a);
     try testing.expectEqualStrings("│ fn a\n│\n", cut);
-    try testing.expectEqualStrings("▌ next\n", b);
+    try testing.expectEqualStrings("# next\n", b);
 }
 
 test "Stream: an empty message between two paragraphs adds no gap and keeps them one block" {
@@ -580,17 +576,20 @@ test "render: a CRLF source is two tight paragraph lines, no stray CR" {
     try expectRender("one\ntwo\n", "one\r\ntwo\r\n");
 }
 
-test "userBlock: chevron, continuation lines aligned, own colour" {
-    const one = try userBlock(testing.allocator, default_style, "fix the bug");
-    defer testing.allocator.free(one);
-    try testing.expectEqualStrings("❯ fix the bug\n", one);
-
-    const multi = try userBlock(testing.allocator, default_style, "line one\nline two\n");
-    defer testing.allocator.free(multi);
-    try testing.expectEqualStrings("❯ line one\n  line two\n", multi);
-
-    const st = Style{ .user = "\x1b[1;96m", .reset = "\x1b[0m" };
-    const styled = try userBlock(testing.allocator, st, "go");
-    defer testing.allocator.free(styled);
-    try testing.expectEqualStrings("\x1b[1;96m❯ go\x1b[0m\n", styled);
+test "userBlock: a bar along all of the prompt, the text as typed" {
+    const st = Style{ .user = "<u>", .bold = "<b>", .reset = "<r>" };
+    for ([_]struct { style: Style = .{}, cols: ?usize = 80, text: []const u8, want: []const u8 }{
+        .{ .text = "fix the bug", .want = "▌ fix the bug\n" },
+        .{ .text = "line one\n\n\tline two\n", .want = "▌ line one\n▌\n▌     line two\n" },
+        .{ .style = st, .text = "go", .want = "<u>▌<r><b> go<r>\n" },
+        // Wrapped by the terminal, the rest of a long line had no bar.
+        .{ .cols = 20, .text = "add a flag and run the tests", .want = "▌ add a flag and\n▌ run the tests\n" },
+        .{ .cols = null, .text = "add a flag and run the tests", .want = "▌ add a flag and run the tests\n" },
+        // What was pasted is shown, not obeyed.
+        .{ .text = "\x1b[2Jx", .want = "▌ ^[[2Jx\n" },
+    }) |c| {
+        const got = try userBlock(testing.allocator, c.style, c.cols, c.text);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(c.want, got);
+    }
 }

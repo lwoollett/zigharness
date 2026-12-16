@@ -130,9 +130,10 @@ prints; a line still arriving when the turn is interrupted is printed
 as-is and an open code block is closed. Piped output is the model's
 text verbatim.
 
-Your prompt is **bright cyan** (a heading stays magenta, so the two
-cannot be confused) and the model's reply is unstyled text. A tool call
-is a card:
+Your prompt is echoed in bold with a bar along it, so it is easy to find
+between replies. Reasoning is hidden, and leaves a line that says how much
+there was (`▸ Thought (~106 tokens)`); `ctrl+r` shows it. A tool call is a
+card:
 
 ```
 ● Edit cli.py
@@ -167,7 +168,7 @@ line says so). `  !ls` with a
 leading space is a prompt, as typed. `!` alone prints the usage.
 
 ```
-❯ Read note.txt and tell me the secret word
+▌ Read note.txt and tell me the secret word
 
 ● Read note.txt
 ╰─ ✓ 1 line · 1ms
@@ -348,8 +349,9 @@ shown is never repeated.
 ```
 src/main.zig      CLI entry: tui / run / resume / improve / list / show; no args = tui
 src/tui.zig       inline UI: worker thread, event rendering, slash commands
+src/card.zig      a tool call as the terminal shows it, with what came of it
 src/markdown.zig  markdown → ANSI, line at a time (TUI and tty one-shots)
-src/term.zig      terminal primitives: raw mode, key decoder, line editor
+src/term.zig      terminal primitives: raw mode, key decoder, line editor, rows redrawn in place
 src/agent.zig     the loop, UI-agnostic: events in, persistence out
 src/llm.zig       SSE chat-completions client (std.http, TLS), stream assembly
 src/tools.zig     the tools (built-ins, trim, schemas)
