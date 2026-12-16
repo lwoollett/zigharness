@@ -44,13 +44,13 @@ pub fn call(alloc: Allocator, style: Style, cols: ?usize, dot: Dot, name: []cons
         .failed => style.failed,
     };
     const width = cols orelse std.math.maxInt(usize);
-    const label = try term.fit(alloc, try oneLine(alloc, title(name)), width -| 6);
+    const label = try term.fit(alloc, try term.oneLine(alloc, title(name)), width -| 6);
     try w.print("{s}●{s} {s}{s}{s}", .{ colour, style.reset, style.tool, label, style.reset });
 
     var room = width -| (term.columns(label) + 4);
     var left = room;
     var rows: usize = 0;
-    var lines = std.mem.splitScalar(u8, try clean(alloc, std.mem.trimEnd(u8, shown.what, "\r\n")), '\n');
+    var lines = std.mem.splitScalar(u8, try term.clean(alloc, std.mem.trimEnd(u8, shown.what, "\r\n")), '\n');
     while (lines.next()) |line| {
         var wrap = term.Wrap.init(line);
         while (wrap.next(room)) |row| : (rows += 1) {
@@ -127,7 +127,7 @@ const Card = struct {
 
     /// One line of output or of a file, on one row: cut where it is longer.
     fn row(self: *Card, line: []const u8) !void {
-        const text = try term.fit(self.alloc, try clean(self.alloc, line), self.width -| 3);
+        const text = try term.fit(self.alloc, try term.clean(self.alloc, line), self.width -| 3);
         try self.out.writer.print("{s}│ {s}{s}{s}\n", .{ self.style.rule, self.style.muted, text, self.style.reset });
     }
 
@@ -142,7 +142,7 @@ const Card = struct {
         try w.print("{s}╰─ {s}{s}", .{ style.rule, if (failed) style.failed else style.ok, if (failed) "✗" else "✓" });
         if (!failed) try w.writeAll(style.muted);
         // Whole: it may be the reason a call failed. The time goes after it.
-        var wrap = term.Wrap.init(try clean(self.alloc, summary));
+        var wrap = term.Wrap.init(try term.clean(self.alloc, summary));
         var first = true;
         while (wrap.next(@max(self.width -| 16, 10))) |part| : (first = false) try w.print("{s}{s}", .{ if (first) " " else "\n     ", part });
         try w.print("{s} · {f}{s}\n", .{ style.muted, Elapsed{ .ms = ms }, style.reset });
@@ -188,7 +188,7 @@ const Card = struct {
             .remove => .{ style.removed, "-" },
         };
         const room = self.width -| 6;
-        var wrap = term.Wrap.init(try clean(self.alloc, line.text));
+        var wrap = term.Wrap.init(try term.clean(self.alloc, line.text));
         var first = true;
         while (wrap.next(room)) |part| : (first = false) {
             const w = &self.out.writer;
@@ -278,21 +278,6 @@ fn title(name: []const u8) []const u8 {
         if (std.mem.eql(u8, name, t[0])) return t[1];
     }
     return name;
-}
-
-/// `text` as it may be printed and measured: control characters spelled
-/// out, tabs as spaces.
-pub fn clean(alloc: Allocator, text: []const u8) ![]u8 {
-    const seen = try std.fmt.allocPrint(alloc, "{f}", .{term.visible(text)});
-    defer alloc.free(seen);
-    return std.mem.replaceOwned(u8, alloc, seen, "\t", "    ");
-}
-
-/// `clean`, for text that has one row to itself.
-pub fn oneLine(alloc: Allocator, text: []const u8) ![]u8 {
-    const out = try clean(alloc, text);
-    std.mem.replaceScalar(u8, out, '\n', ' ');
-    return out;
 }
 
 /// The lines of `text`. The last line end closes a line, it does not open

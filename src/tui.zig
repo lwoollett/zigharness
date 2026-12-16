@@ -27,11 +27,6 @@ const tick_ms = 80;
 /// Longer than 250 ms: tmux redraws at once, and says so that often.
 const settle_ms = 300;
 
-/// The user's colour: bright cyan, deliberately NOT the magenta of a
-/// heading, so a prompt never reads as a title. Used by the echoed
-/// prompt and the /btw echo alike.
-const user_color = term.ansi.bold ++ "\x1b[96m";
-
 // ---- slash-command picker ------------------------------------------------
 
 /// One entry of the slash menu: the name (without `/`) and a hint.
@@ -424,6 +419,8 @@ const Ui = struct {
     /// line goes before it.
     thought: std.ArrayList(u8) = .empty,
     thought_gap: bool = false,
+    /// Bytes of reasoning that came in while it was hidden.
+    unseen: usize = 0,
     /// Markdown renderer for the assistant message in flight; a line is
     /// held until complete so a heading is styled before it prints.
     md: markdown.Stream,
@@ -488,7 +485,7 @@ const Ui = struct {
     /// Reasoning goes out a row at a time, as each fills: what is printed
     /// stays as it is, so half a row has to wait for the rest.
     fn reason(self: *Ui, delta: []const u8) !void {
-        const text = try card.clean(self.gpa, delta);
+        const text = try term.clean(self.gpa, delta);
         defer self.gpa.free(text);
         try self.thought.appendSlice(self.gpa, text);
         var rest: []const u8 = self.thought.items;
@@ -522,6 +519,26 @@ const Ui = struct {
 
     fn endReasoning(self: *Ui) !void {
         if (self.thought.items.len > 0) try self.reason("\n");
+    }
+
+    /// Hidden reasoning leaves a line that says how much there was.
+    fn endThought(self: *Ui) !void {
+        if (self.unseen == 0) return;
+        const style = self.md.style;
+        var buf: [16]u8 = undefined;
+        const tokens = shortCount(&buf, @max(self.unseen / 4, 1));
+        self.unseen = 0;
+        try (try self.begin(.reasoning)).print("{s}{s}▸ Thought (~{s} tokens){s}\n", .{ style.italic, style.muted, tokens, style.reset });
+    }
+
+    /// Echo a line that is not a prompt, as it looked when it was typed.
+    fn echo(self: *Ui, what: Printed, text: []const u8, remark: []const u8) !void {
+        const style = self.md.style;
+        const seen = try term.clean(self.gpa, text);
+        defer self.gpa.free(seen);
+        const rows = try std.mem.replaceOwned(u8, self.gpa, seen, "\n", "\n  ");
+        defer self.gpa.free(rows);
+        try (try self.begin(what)).print("{s}❯{s} {s}{s}{s}{s}{s}{s}\n", .{ style.busy, style.reset, style.bold, rows, style.reset, style.muted, remark, style.reset });
     }
 
     /// Bring the screen up to date: what was printed since the last time,
@@ -655,7 +672,7 @@ const Ui = struct {
         if (!self.running()) return null;
         // Both can run: the turn is what the user waits for.
         const tool: ?[]const u8 = if (!self.busy) "bash" else if (self.call) |c| c.name else null;
-        const text = try card.oneLine(a, if (self.shared.interrupt.load(.acquire))
+        const text = try term.oneLine(a, if (self.shared.interrupt.load(.acquire))
             "interrupting…"
         else if (tool) |name|
             try std.fmt.allocPrint(a, "running {s}…", .{name})
@@ -694,7 +711,7 @@ const Ui = struct {
     /// Where this is, and who answers.
     fn whereRow(self: *Ui, a: std.mem.Allocator, cols: usize) ![]const u8 {
         const style = self.md.style;
-        const name = try term.fit(a, try card.oneLine(a, self.cfg.model), cols / 2);
+        const name = try term.fit(a, try term.oneLine(a, self.cfg.model), cols / 2);
         const dir = std.fs.path.basename(self.cwd);
         const here = try std.mem.concat(a, u8, &.{
             if (dir.len > 0) dir else self.cwd,
@@ -702,7 +719,7 @@ const Ui = struct {
             self.branch,
             if (self.branch.len > 0) ")" else "",
         });
-        const left = try term.fit(a, try card.oneLine(a, here), cols - term.columns(name) - 2);
+        const left = try term.fit(a, try term.oneLine(a, here), cols - term.columns(name) - 2);
         var aw: std.Io.Writer.Allocating = .init(a);
         const w = &aw.writer;
         try w.print("{s}{s}", .{ style.muted, left });
@@ -795,6 +812,7 @@ const Ui = struct {
             .prompt => {}, // echoed on submit
             .text => |t| {
                 try self.endReasoning();
+                try self.endThought();
                 // Rendered line by line: a delta that ends inside a line
                 // gives nothing, and that line is held until the rest of it
                 // arrives or the message ends.
@@ -804,9 +822,12 @@ const Ui = struct {
             },
             .text_end => {
                 try self.releaseHeld();
+                try self.endThought();
                 self.started_ms = tools.nowMs(self.io);
             },
-            .reasoning => |t| if (self.show_reasoning) try self.reason(t),
+            .reasoning => |t| if (self.show_reasoning) try self.reason(t) else {
+                self.unseen += t.len;
+            },
             .meter => |m| self.meter = m,
             .trimmed => |x| try self.line("{s}[context] omitted {d} earlier turn(s) to fit (~{d} tokens){s}\n", .{ self.paint(term.ansi.dim), x.omitted, x.est_tokens, self.paint(term.ansi.reset) }),
             .tool_start => |e| {
@@ -835,11 +856,13 @@ const Ui = struct {
             .persisted => |p| self.turns = p.turns,
             .interrupted => {
                 try self.releaseHeld();
+                try self.endThought();
                 try self.line("{s}⨯ interrupted{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             },
             .steered => try self.line("{s}↳ note delivered{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) }),
             .failed => |name| {
                 try self.releaseHeld();
+                try self.endThought();
                 try self.line("{s}error: {f} — session {d} is resumable{s}\n", .{ self.paint(term.ansi.red), term.visible(name), self.session_serial, self.paint(term.ansi.reset) });
             },
             .conventions => |paths| {
@@ -943,6 +966,7 @@ const Ui = struct {
     }
 
     fn toggleReasoning(self: *Ui) !void {
+        try self.endThought();
         self.show_reasoning = !self.show_reasoning;
         try self.line("{s}reasoning {s}{s}\n", .{ self.paint(term.ansi.dim), if (self.show_reasoning) "shown" else "hidden", self.paint(term.ansi.reset) });
     }
@@ -1106,12 +1130,9 @@ const Ui = struct {
             if (text.len == 1) return self.complain("usage: !<command>  — runs it in bash here; the output prints and is not sent to the model");
             return self.shell(text[1..]);
         }
-        // A block of its own, in its own colour: bold cyan, chevron,
-        // continuation lines aligned beneath the text. A heading is
-        // magenta with a `▌` — the two can no longer be confused.
-        const echo = try markdown.userBlock(self.gpa, self.md.style, text);
-        defer self.gpa.free(echo);
-        try (try self.begin(.prompt)).writeAll(echo);
+        const block = try markdown.userBlock(self.gpa, self.md.style, self.cardWidth(), text);
+        defer self.gpa.free(block);
+        try (try self.begin(.prompt)).writeAll(block);
         const prompt = try self.session_alloc.dupe(u8, text);
         // The flag is shared with a running `!command` job: a submit
         // while one runs must not un-interrupt what esc just stopped.
@@ -1157,9 +1178,7 @@ const Ui = struct {
         // the output lands below the text that came before it and the
         // paragraph continues on a new line after.
         try self.releaseHeld();
-        const echo = try markdown.userBlock(self.gpa, self.md.style, echoed);
-        defer self.gpa.free(echo);
-        try (try self.begin(.prompt)).writeAll(echo);
+        try self.echo(.prompt, echoed, "");
         self.printed = .shell; // its output goes right under it
         const owned = try self.gpa.dupe(u8, command);
         self.shell_state = .{
@@ -1215,11 +1234,11 @@ const Ui = struct {
             // dropped it on the floor at exactly the moment the user
             // had finished typing it.)
             if (!self.busy) return self.submit(note);
-            // Echoed like a prompt so the transcript shows where it landed;
-            // the string outlives the input buffer (session arena).
+            // Echoed, so that it shows where the note landed; the string
+            // outlives the input buffer (session arena).
             const owned = try self.session_alloc.dupe(u8, note);
             try self.steer.push(self.session_alloc, owned);
-            try self.line("{s}❯ {s}{s}  {s}(queued for this turn){s}\n", .{ self.paint(user_color), note, self.paint(term.ansi.reset), self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            try self.echo(.note, note, "  (queued for this turn)");
         } else if (eql(u8, cmd, "quit") or eql(u8, cmd, "exit") or eql(u8, cmd, "q")) {
             self.quit = true;
         } else if (eql(u8, cmd, "help")) {
@@ -1418,20 +1437,17 @@ pub fn run(o: Options) !u8 {
         .md = markdown.Stream.init(o.gpa, .{}),
     };
     ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;
-    // Markdown palette: only when the rest of the UI is coloured.
-    // Headings keep magenta; the user's prompt takes bright cyan so it
-    // never reads as a title, and tools take yellow to sit apart from
-    // both.
     if (ui.colors) ui.md.style = .{
         .heading = term.ansi.bold ++ term.ansi.magenta,
         .bold = term.ansi.bold,
         .italic = "\x1b[3m",
-        .code = "\x1b[36m",
         .quote = "\x1b[2;37m",
         .dim = term.ansi.dim,
         .reset = term.ansi.reset,
-        .user = user_color,
-        // 256-colour codes, picked to read on dark and light backgrounds.
+        // 256-colour codes, for a dark background; on a light one they are
+        // pale.
+        .user = "\x1b[1;38;5;221m",
+        .code = "\x1b[38;5;180m",
         .tool = "\x1b[1;38;5;180m",
         .busy = "\x1b[38;5;214m",
         .ok = "\x1b[38;5;114m",

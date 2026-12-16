@@ -24,7 +24,6 @@ pub const ansi = struct {
     pub const bold = "\x1b[1m";
     pub const dim = "\x1b[2m";
     pub const red = "\x1b[31m";
-    pub const yellow = "\x1b[33m";
     pub const magenta = "\x1b[35m";
     /// Erase from the cursor to the end of the line, then return to column 0.
     pub const clear_line = "\r\x1b[K";
@@ -85,6 +84,21 @@ pub const Visible = struct {
 /// itself that matters before anyone sees it.
 pub fn visible(text: []const u8) Visible {
     return .{ .text = text };
+}
+
+/// `text` as it may be printed and measured: control characters spelled
+/// out, tabs as spaces.
+pub fn clean(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    const seen = try std.fmt.allocPrint(alloc, "{f}", .{visible(text)});
+    defer alloc.free(seen);
+    return std.mem.replaceOwned(u8, alloc, seen, "\t", "    ");
+}
+
+/// `clean`, for text that has one row to itself.
+pub fn oneLine(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    const out = try clean(alloc, text);
+    std.mem.replaceScalar(u8, out, '\n', ' ');
+    return out;
 }
 
 // ---- keys ---------------------------------------------------------------

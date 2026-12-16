@@ -399,7 +399,7 @@ test "visible: control characters are spelled out, text and line ends are left a
     // The renderer adds its own codes; the text's are spelled out, inside
     // a code block and out, and CRLF text has no stray CR.
     const style = markdown.Style{ .code = "<c>", .reset = "<r>" };
-    try testing.expectEqualStrings("x^[[2J <c>y^[]0;z^G<r>\n\n│<r>\n│ <c>  ^[c<r>\n│<r>\n", try markdown.render(a, style, "x\x1b[2J `y\x1b]0;z\x07`\r\n```\r\n  \x1bc\r\n```\r\n"));
+    try testing.expectEqualStrings("x^[[2J <c>y^[]0;z^G<r>\n\n│<r>\n│ <r><c>  ^[c<r>\n│<r>\n", try markdown.render(a, style, "x\x1b[2J `y\x1b]0;z\x07`\r\n```\r\n  \x1bc\r\n```\r\n"));
 }
 
 test "tui: escape codes in what a model sends are shown, not obeyed" {
@@ -2906,7 +2906,7 @@ test "tui: keys typed while a reply streams are echoed at once; /btw when idle i
     // Idle `/btw`: the note is the next prompt. It used to be refused
     // with "nothing running", dropping it on the floor.
     try tui_pty.send("/btw the second question\r");
-    try tui_pty.expect(a, "❯ the second question", 40);
+    try tui_pty.expect(a, "▌ the second question", 40);
     try tui_pty.expect(a, "line two", 200); // the second turn's reply
     try tui_pty.finish(a, io);
 
@@ -3295,8 +3295,8 @@ test "tui: !command runs in bash here, prints with a status line only on failure
     defer tui_pty.abort(io); // a failed expectation must not leak the TUI
 
     // Clean exit: the echoed line, the output, no `exit 0` line, the
-    // prompt back. (The pty runs NO_COLOR, so the colours — the echo in
-    // user cyan, the output dim — are not pinned here.)
+    // prompt back. (The pty runs NO_COLOR, so the colours — the echo
+    // bold, the output dim — are not pinned here.)
     try tui_pty.send("!echo hi\r");
     const echo1 = try tui_pty.expectPos(a, 0, "❯ !echo hi\r\n", 40);
     const hi_at = try tui_pty.expectPos(a, echo1, "hi\r\n", 40); // after the echo
@@ -3497,11 +3497,12 @@ test "tui: a second !command is refused while one runs; !output is capped at 4 M
 /// pattern can be exactly right while the screen is wrong — the info
 /// bar once erased the prompt row it was drawn under, so the chevron
 /// and the typed text were never visible, and every test passed. This
-/// replays a capture (CR, LF, `ESC[K/J`, `ESC[nA/B/G/H`, wrapping at the edge
-/// unless told not to; SGR and other escapes are skipped) onto a grid so a test can read
-/// the screen. Sized: a test that reads the bottom margin must replay at
-/// the pty's own geometry (a 24-row screen scrolling a 49-row stream loses
-/// the rows the bug lands on). `Screen` is the usual 24x80.
+/// replays a capture (CR, LF, `ESC[K/J`, `ESC[nA/B/G/H`, wrapping at the
+/// edge unless told not to; SGR and other escapes are skipped) onto a grid
+/// so a test can read the screen. Sized: a test that reads the bottom
+/// margin must replay at the pty's own geometry (a 24-row screen scrolling
+/// a 49-row stream loses the rows the bug lands on). `Screen` is the usual
+/// 24x80.
 fn ScreenOf(comptime n_rows: usize, comptime n_cols: usize) type {
     return struct {
         const Self = @This();
@@ -4055,7 +4056,7 @@ const PipeCloser = struct {
             const room = @min(n, acc.len - have);
             @memcpy(acc[have..][0..room], chunk[0..room]);
             have += room;
-            if (std.mem.indexOf(u8, acc[0..have], "❯ hi") != null) break;
+            if (std.mem.indexOf(u8, acc[0..have], "▌ hi") != null) break;
         }
         _ = std.c.close(self.fd);
     }
@@ -4121,7 +4122,7 @@ test "tui: the prompt stays on screen — what is typed, the footer and the menu
     try tui_pty.send("hello\r");
     seen = try tui_pty.screen(a, from, "line one", 200);
     const busy = try seen.promptRow(a);
-    for ([_][]const u8{ "❯ hello", "", "line one", "" }, 0..) |want, r| try testing.expectEqualStrings(want, try seen.line(a, r));
+    for ([_][]const u8{ "▌ hello", "", "line one", "" }, 0..) |want, r| try testing.expectEqualStrings(want, try seen.line(a, r));
     try testing.expect(std.mem.indexOf(u8, try seen.line(a, 4), " Thinking… (") != null);
     try testing.expectEqual(@as(usize, 6), busy);
 
@@ -4334,6 +4335,55 @@ test "tui: the prompt is whole while the model reasons, and after a trim" {
     seen = try tui_pty.screen(a, from, "[context] omitted 1 earlier turn(s)", 100);
     _ = try seen.promptRow(a);
     _ = try tui_pty.expectPos(a, from, "the end", 100);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+}
+
+test "tui: hidden reasoning leaves a line that says how much there was" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .scripted;
+    const thinking = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"I had better look first.\"}}]}\n\n";
+    mock.script = &.{
+        .{ .body = try std.mem.concat(a, u8, &.{ thinking, try MockLlm.toolCall(a, "bash", .{ .command = "echo hi" }) }) },
+        .{ .body = thinking ++ thinking ++ "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"It says\"}}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" hi.\"}}]}\n\ndata: [DONE]\n\n" },
+    };
+    mock.first = thinking;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io);
+
+    // One for each time it thought, before what came of it.
+    try tui_pty.send("go\r");
+    var seen = try tui_pty.screen(a, 0, "It says hi.", 100);
+    const y = try seen.rowOf(a, "▌ go");
+    for ([_][]const u8{ "", "▸ Thought (~6 tokens)", "", "● Bash echo hi", "│ hi", "╰─ ✓ 1 line · ", "", "▸ Thought (~12 tokens)", "", "It says hi.", "" }, y + 1..) |want, r| {
+        const row = try seen.line(a, r);
+        try testing.expectEqualStrings(want, row[0..@min(want.len, row.len)]);
+        if (want.len == 0) try testing.expectEqualStrings("", row);
+    }
+    try tui_pty.expectQuiet(a, 400);
+
+    // Shown from here on: what was hidden until then is accounted for.
+    mock.reply = .slow_text;
+    const asked = mock.requests.load(.acquire);
+    try tui_pty.send("more\r");
+    while (mock.requests.load(.acquire) == asked) tui_pty.settle(a, 1);
+    tui_pty.settle(a, 5);
+    const from = tui_pty.out.items.len;
+    try tui_pty.send("\x12");
+    _ = try tui_pty.expectPos(a, from, "▸ Thought (~6 tokens)\r\n\r\nreasoning shown\r\n", 20);
+    seen = try tui_pty.screen(a, from, "line two", 100);
+    try testing.expectEqual(@as(usize, 2), try seen.count(a, "▸ Thought (~6 tokens)"));
     try tui_pty.expectQuiet(a, 400);
     try tui_pty.finish(a, io);
 }
