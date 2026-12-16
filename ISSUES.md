@@ -8,7 +8,7 @@ that commit.
 Items 12, 39 and 49 come from reading the code. The rest were reproduced
 with a fake model server or by calling the functions directly.
 
-Fixed since: 12, 22, 30, 43, 44, 45 (see `git log --grep "issue"`).
+Fixed since: 12, 22, 30, 41, 43, 44, 45, 47, 49 (see `git log --grep "issue"`).
 
 ## Decide first
 
