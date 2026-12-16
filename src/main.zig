@@ -245,7 +245,6 @@ const CliSink = struct {
 
     fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
         const self: *CliSink = @ptrCast(@alignCast(ctx));
-        var buf: [512]u8 = undefined;
         if (self.md) |md| switch (ev) {
             .text => |t| {
                 const out = try md.feed(t);
@@ -282,7 +281,7 @@ const CliSink = struct {
             .text => |t| try writeOut(self.io, t),
             .text_end => try writeOut(self.io, "\n"),
             .tool_start => |e| {
-                try writeOut(self.io, fmtLine(&buf, "[tool {f}]\n", .{term.visible(e.name)}));
+                try self.print("[tool {f}]\n", .{term.visible(e.name)});
                 // A code block like the TUI's; with no renderer (piped
                 // output) the default style draws the bars as plain text.
                 const style: markdown.Style = if (self.md) |m| m.style else .{};
@@ -292,14 +291,14 @@ const CliSink = struct {
             .tool_end => |e| {
                 // The summary is a first line without its newline: add one,
                 // or the next tool's label is glued onto the failure.
-                if (e.failed) try writeOut(self.io, fmtLine(&buf, "[tool {f}] failed: {f}\n", .{ term.visible(e.name), term.visible(e.summary) }));
+                if (e.failed) try self.print("[tool {f}] failed: {f}\n", .{ term.visible(e.name), term.visible(e.summary) });
             },
             .status => |s| std.debug.print("llm: {f}\n", .{term.visible(s)}),
             .persisted => {},
             .interrupted => try writeOut(self.io, "[interrupted]\n"),
             .steered => {}, // the one-shot commands have no /btw
             .conventions => |paths| {
-                for (paths) |p| try writeOut(self.io, fmtLine(&buf, "[conventions] {f}\n", .{term.visible(p)}));
+                for (paths) |p| try self.print("[conventions] {f}\n", .{term.visible(p)});
             },
             .reasoning => |t| if (self.show_reasoning) try writeOut(self.io, t),
             .usage => {},
@@ -312,13 +311,13 @@ const CliSink = struct {
                 try writeOut(self.io, e.exit_line);
                 e.arena.deinit();
             },
-            .trimmed => |x| try writeOut(self.io, fmtLine(&buf, "[context] omitted {d} earlier turn(s) (~{d} tokens)\n", .{ x.omitted, x.est_tokens })),
-            .failed => |name| try writeOut(self.io, fmtLine(&buf, "[harness] turn failed: {f} — session {d} is resumable\n", .{ term.visible(name), self.session })),
+            .trimmed => |x| try self.print("[context] omitted {d} earlier turn(s) (~{d} tokens)\n", .{ x.omitted, x.est_tokens }),
+            .failed => |name| try self.print("[harness] turn failed: {f} — session {d} is resumable\n", .{ term.visible(name), self.session }),
         }
     }
 
-    fn fmtLine(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-        return std.fmt.bufPrint(buf, fmt, args) catch "[output too long]\n";
+    fn print(self: *CliSink, comptime fmt: []const u8, args: anytype) !void {
+        try writeOut(self.io, try std.fmt.allocPrint(self.alloc, fmt, args));
     }
 };
 

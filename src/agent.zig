@@ -530,7 +530,8 @@ pub const Event = union(enum) {
     /// A `/btw` note was folded into the running turn; the model reads it
     /// on its next call. Emitted once per seam, however many notes.
     steered: void,
-    /// The turn ended in an error; the session is resumable.
+    /// The turn ended in an error, described on one line; the session is
+    /// resumable.
     failed: []const u8,
     /// Nested AGENTS.md files a file tool just activated; they apply from
     /// the next LLM call on.
@@ -801,6 +802,7 @@ fn callModel(t: *const Turn, system: []const u8, defs: []const llm.Tool, turn_me
             .on_text = HandlerState.onText,
             .on_reason = HandlerState.onReason,
             .on_status = HandlerState.onStatus,
+            .on_error = HandlerState.onError,
             .tick = HandlerState.onTick,
         }) catch |e| {
             // The estimate was off: drop a group and try again.
@@ -813,7 +815,8 @@ fn callModel(t: *const Turn, system: []const u8, defs: []const llm.Tool, turn_me
                 }
             }
             if (e != error.Interrupted) {
-                try t.sink.emit(t.sink.ctx, .{ .failed = if (e == error.Stall) "Stall: no data from the model before the timeout" else @errorName(e) });
+                const why = hs.why orelse if (e == error.Stall) "Stall: no data from the model before the timeout" else @errorName(e);
+                try t.sink.emit(t.sink.ctx, .{ .failed = why });
                 return e;
             }
             // Aborted mid-stream: keep whatever text arrived, so the
@@ -835,6 +838,8 @@ fn callModel(t: *const Turn, system: []const u8, defs: []const llm.Tool, turn_me
 const HandlerState = struct {
     t: *const Turn,
     partial: std.ArrayList(u8) = .empty,
+    /// Why the call failed, when the API said.
+    why: ?[]const u8 = null,
 
     fn onText(ctx: *anyopaque, text: []const u8) void {
         const hs: *HandlerState = @ptrCast(@alignCast(ctx));
@@ -842,9 +847,17 @@ const HandlerState = struct {
         hs.t.sink.emit(hs.t.sink.ctx, .{ .text = text }) catch {};
     }
 
+    /// Copied: a UI on another thread reads the event later, and by then
+    /// the text was whatever else had used that piece of stack.
     fn onStatus(ctx: *anyopaque, msg: []const u8) void {
         const hs: *HandlerState = @ptrCast(@alignCast(ctx));
-        hs.t.sink.emit(hs.t.sink.ctx, .{ .status = msg }) catch {};
+        const copy = hs.t.alloc.dupe(u8, msg) catch return;
+        hs.t.sink.emit(hs.t.sink.ctx, .{ .status = copy }) catch {};
+    }
+
+    fn onError(ctx: *anyopaque, msg: []const u8) void {
+        const hs: *HandlerState = @ptrCast(@alignCast(ctx));
+        hs.why = hs.t.alloc.dupe(u8, msg) catch null;
     }
 
     fn onReason(ctx: *anyopaque, text: []const u8) void {

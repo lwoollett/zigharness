@@ -191,7 +191,11 @@ threshold compaction is opt-in with `ZIGHARNESS_COMPACT=1` — by default
 older turns are trimmed only as a last resort, when the next request
 would not fit the window at all.
 
-### Stalls
+### Errors and stalls
+
+A call the API refuses ends the turn with the API's own message (`error:
+HTTP 401: …`). 429 and 503 are retried up to 8 times, with growing pauses
+and the reason in the status row.
 
 Zig's HTTP client has no read timeout, so the harness arms a watchdog per
 model call: no data for `ZIGHARNESS_STALL_TIMEOUT_MS` (120s) and the socket

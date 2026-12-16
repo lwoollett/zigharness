@@ -516,18 +516,32 @@ const Ui = struct {
         // (the newline lands at column 1, on the chevron), and put the
         // cursor back where the user is typing.
         try w.writeAll("\x1b[1A");
-        try w.print("{s}{s}{s} {f} ({d}s){s}\n", .{
+        try self.writeStatus(w, frame, sec);
+        try self.parkCursor(w);
+        try term.writeOut(self.io, aw.written());
+    }
+
+    /// The status row. One row, however much an API had to say: the rest
+    /// of the block is found by counting rows.
+    fn writeStatus(self: *Ui, w: *std.Io.Writer, frame: usize, sec: i64) !void {
+        var tail_buf: [32]u8 = undefined;
+        const tail = std.fmt.bufPrint(&tail_buf, " ({d}s)", .{sec}) catch "";
+        const text = try std.fmt.allocPrint(self.ui_alloc, "{f}", .{term.visible(self.status)});
+        defer self.ui_alloc.free(text);
+        // The spinner, a space, and the last column left free.
+        const room = (term.terminalWidth() orelse 80) -| (3 + tail.len);
+        const fits = term.cutColumns(text, room).len == text.len;
+        try w.print("{s}{s}{s} {s}{s}{s}{s}\n", .{
             term.ansi.clear_line,
             self.paint(term.ansi.dim),
             spinner[frame],
-            term.visible(self.status),
-            sec,
+            if (fits) text else term.cutColumns(text, room -| 1),
+            if (fits) "" else "…",
+            tail,
             self.paint(term.ansi.reset),
         });
         self.drawn_frame = frame;
         self.drawn_sec = sec;
-        try self.parkCursor(w);
-        try term.writeOut(self.io, aw.written());
     }
 
     /// Rewrite the prompt row alone, where the cursor already rests:
@@ -711,17 +725,7 @@ const Ui = struct {
         const w = &aw.writer;
         self.menu_rows = 0;
         if (self.running()) {
-            const sec = @divTrunc(self.now() - self.started_ms, 1000);
-            try w.print("{s}{s}{s} {f} ({d}s){s}\n", .{
-                term.ansi.clear_line,
-                self.paint(term.ansi.dim),
-                spinner[self.frame % spinner.len],
-                term.visible(self.status),
-                sec,
-                self.paint(term.ansi.reset),
-            });
-            self.drawn_frame = self.frame % spinner.len;
-            self.drawn_sec = sec;
+            try self.writeStatus(w, self.frame % spinner.len, @divTrunc(self.now() - self.started_ms, 1000));
             self.live = 1;
         }
         try self.writePrompt(w);
