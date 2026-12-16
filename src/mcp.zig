@@ -17,13 +17,24 @@ const meta_client_caps = "io.modelcontextprotocol/clientCapabilities";
 const result_complete = "complete";
 const err_unsupported_version = -32022;
 
+/// How long a server may take to answer while it starts: long enough for
+/// one that is downloaded first (`npx`), short of looking like a hang.
+const start_timeout_ms: i64 = 60_000;
+/// How long one tool call may take, as for `bash`.
+const call_timeout_ms: i64 = 600_000;
+/// A line longer than this is a server run wild, not a reply.
+const max_line_bytes: usize = 16 * 1024 * 1024;
+
 pub const McpError = error{
     SpawnFailed,
     ProtocolError,
     UnsupportedProtocolVersion,
     BadJson,
     OutOfMemory,
+    /// The server did not answer in time.
     Timeout,
+    /// The user interrupted the turn while the server was working.
+    Interrupted,
 } || std.Io.Writer.Error;
 
 pub const ServerInfo = struct {
@@ -40,8 +51,10 @@ pub const ServerConfig = struct {
 };
 
 /// A live connection to one MCP server. All request/response I/O is
-/// synchronous on the calling thread; notifications from the server are
-/// read and skipped. Strings the harness keeps are duped into `alloc`.
+/// synchronous on the calling thread, but never blocks for long without
+/// looking at `interrupt` and the timeout: a server that hangs must not
+/// hang the harness. Notifications from the server are read and skipped.
+/// Strings the harness keeps are duped into `alloc`.
 pub const Connection = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -59,6 +72,16 @@ pub const Connection = struct {
     tool_names: [][]const u8,
     next_id: i64 = 1,
     closed: bool = false,
+    /// Set to give up on the request in flight; the turn points it at its
+    /// own flag.
+    interrupt: ?*std.atomic.Value(bool) = null,
+    /// How long one request may take in all.
+    timeout_ms: i64 = start_timeout_ms,
+    /// Read from the server and not yet used up. It outlives a request:
+    /// one read can bring in the start of the next message.
+    inbox: std.ArrayList(u8) = .empty,
+    /// How much of `inbox` the line last handed out takes up.
+    used: usize = 0,
 
     /// Close stdin (the stdio shutdown signal), wait for the exit, and
     /// SIGKILL if wait fails. Idempotent; safe on error paths.
@@ -95,6 +118,7 @@ pub const Connection = struct {
     /// (and ignoring) any notifications that arrive first. Returns the
     /// raw `result` JSON object; a JSON-RPC error reply is McpError.
     pub fn request(self: *Connection, method: []const u8, params_json: []const u8) McpError!std.json.Value {
+        const deadline = nowMs(self.io) + self.timeout_ms;
         const id = self.requestId();
         var aw: std.Io.Writer.Allocating = .init(self.alloc);
         defer aw.deinit();
@@ -104,9 +128,60 @@ pub const Connection = struct {
         try w.writeAll(",\"params\":");
         try w.writeAll(if (params_json.len > 0) params_json else "{}");
         try w.writeAll("}\n");
+        try self.send(aw.written(), deadline);
+        return self.waitResponse(id, deadline);
+    }
+
+    /// Write a whole message. A server that has stopped reading lets the
+    /// pipe fill, so go by what it has room for: a pipe that polls
+    /// writable takes 512 bytes (the least POSIX allows `PIPE_BUF` to be)
+    /// without blocking.
+    fn send(self: *Connection, message: []const u8, deadline: i64) McpError!void {
         const stdin = self.child.stdin orelse return error.ProtocolError;
-        stdin.writeStreamingAll(self.io, aw.written()) catch return error.ProtocolError;
-        return self.waitResponse(id);
+        var rest = message;
+        while (rest.len > 0) {
+            self.waitReady(stdin, std.posix.POLL.OUT, deadline) catch |e| {
+                // Half a message is on its way, and whatever came after
+                // would be read as the rest of it: this server is done.
+                if (rest.len < message.len) self.deinit();
+                return e;
+            };
+            const part = rest[0..@min(rest.len, 512)];
+            stdin.writeStreamingAll(self.io, part) catch return error.ProtocolError;
+            rest = rest[part.len..];
+        }
+    }
+
+    /// Wait until `file` can be read or written without blocking.
+    fn waitReady(self: *Connection, file: std.Io.File, events: i16, deadline: i64) McpError!void {
+        while (true) {
+            if (self.interrupt) |flag| if (flag.load(.acquire)) return error.Interrupted;
+            if (nowMs(self.io) >= deadline) return error.Timeout;
+            var fds = [1]std.posix.pollfd{.{ .fd = file.handle, .events = events, .revents = 0 }};
+            const ready = std.posix.poll(&fds, 100) catch return error.ProtocolError;
+            if (ready > 0) return;
+        }
+    }
+
+    /// The next line from the server, valid until the next call.
+    fn nextLine(self: *Connection, deadline: i64) McpError![]const u8 {
+        const stdout = self.child.stdout orelse return error.ProtocolError;
+        self.inbox.replaceRangeAssumeCapacity(0, self.used, &.{});
+        self.used = 0;
+        var seen: usize = 0;
+        while (true) {
+            if (std.mem.indexOfScalarPos(u8, self.inbox.items, seen, '\n')) |end| {
+                self.used = end + 1;
+                return self.inbox.items[0..end];
+            }
+            seen = self.inbox.items.len;
+            if (seen > max_line_bytes) return error.ProtocolError;
+            try self.waitReady(stdout, std.posix.POLL.IN, deadline);
+            var buf: [16 * 1024]u8 = undefined;
+            const n = std.posix.read(stdout.handle, &buf) catch return error.ProtocolError;
+            if (n == 0) return error.ProtocolError; // EOF before a response
+            try self.inbox.appendSlice(self.alloc, buf[0..n]);
+        }
     }
 
     pub fn discover(self: *Connection) McpError!void {
@@ -117,27 +192,22 @@ pub const Connection = struct {
         return connListTools(self);
     }
 
-    fn waitResponse(self: *Connection, want_id: i64) McpError!std.json.Value {
-        const stdout = self.child.stdout orelse return error.ProtocolError;
-        var buf: [16384]u8 = undefined;
-        var fw = stdout.readerStreaming(self.io, &buf);
-        const r = &fw.interface;
+    fn waitResponse(self: *Connection, want_id: i64, deadline: i64) McpError!std.json.Value {
         while (true) {
-            const line = (r.takeDelimiter('\n') catch return error.ProtocolError) orelse
-                return error.ProtocolError; // EOF before a response
-            const trimmed = std.mem.trim(u8, line, " \r\n");
+            const trimmed = std.mem.trim(u8, try self.nextLine(deadline), " \r\n");
             if (trimmed.len == 0) continue;
             const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, trimmed, .{}) catch
                 return error.BadJson;
             if (parsed != .object) return error.BadJson;
             const obj = parsed.object;
-            if (obj.get("error")) |e| return rpcError(e);
-            const rid = obj.get("id") orelse continue; // a notification
-            const id_num = switch (rid) {
-                .integer => |n| n,
-                else => continue, // string ids are not ours; skip
-            };
-            if (id_num != want_id) continue;
+            const rid: std.json.Value = obj.get("id") orelse .null;
+            // A late answer to a request that was given up on is not an
+            // answer to this one, error or not. (String ids are never
+            // ours.) An error with no id is about a message the server
+            // could not read, and the last one it was sent is this.
+            const ours = rid == .integer and rid.integer == want_id;
+            if (obj.get("error")) |e| if (ours or rid == .null) return rpcError(e);
+            if (!ours) continue;
             const result = obj.get("result") orelse return error.ProtocolError;
             if (result != .object) return error.BadJson;
             // resultType absent means complete (spec's leniency rule).
@@ -190,7 +260,12 @@ pub fn connect(
 
     try conn.discover();
     try conn.listTools();
+    conn.timeout_ms = call_timeout_ms;
     return conn;
+}
+
+fn nowMs(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
 /// The `_meta` block every modern request must carry: our protocol

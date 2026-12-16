@@ -33,12 +33,13 @@ Limits, so a refusal is never a surprise: `read`, `edit` and `write` work
 up to 16 MiB per file (`read` pages within it by line; over it, the
 result says so and names a `tail -c` that works); one tool result is at
 most 64 KB, with a marker saying where it was cut and how to continue.
-Longer `bash` output keeps its start and, mostly, its end, where a build
-says what went wrong; the command itself runs on, up to 64 MiB of output. A
-`bash` command is stopped after 60 s without output or 10 minutes in all;
-a `timeout` from the model limits the whole run instead. A process it
-leaves in the background does not hold it up: the result comes back when
-bash exits, with a note that the process is still running. A
+Longer `bash` and MCP output keeps its start and, mostly, its end, where a
+build says what went wrong; a command itself runs on, up to 64 MiB of
+output. A `bash` command is stopped after 60 s without output or 10 minutes
+in all; a `timeout` from the model limits the whole run instead. A process
+it leaves in the background does not hold it up: the result comes back when
+bash exits, with a note that the process is still running. An MCP server
+has 60 s to answer each request at startup and 10 minutes for a tool call. A
 turn has no cap on model calls: it runs until the reply calls no tools, a
 tool fails, or you interrupt it (esc). Tool output
 must be text, so bytes that are not valid UTF-8 are replaced with U+FFFD
@@ -162,7 +163,7 @@ fixtures/note.txt
 | `tab` | complete the highlighted slash command (`/` alone opens the menu) |
 | `ctrl+a` `ctrl+e` | start / end of line |
 | `ctrl+u` `ctrl+k` `ctrl+w` | clear line / kill to end / kill word |
-| `esc` / `ctrl+c` / `/stop` | interrupt what is running: a running command's whole process group is killed within ~100ms, and a model call ends as fast, silent or not. A `!command` and a turn running together are both interrupted. `esc` closes the slash menu first if it is open; idle it clears the input |
+| `esc` / `ctrl+c` / `/stop` | interrupt what is running: a running command's whole process group is killed within ~100ms, and a model or MCP call ends as fast, silent or not. A `!command` and a turn running together are both interrupted. `esc` closes the slash menu first if it is open; idle it clears the input |
 | `!<command>` | run it in bash here; the output prints and is not sent to the model. Works mid-turn; one at a time |
 | `/btw <note>` | steer the running turn: the note reaches the model on its next call — the current round-trip is persisted first, the note follows it as a user message, and the turn continues. Tool calls the model had queued before the note are skipped and marked as such. When nothing is running the note is simply sent as the next prompt |
 | `ctrl+d`, `ctrl+c` on an empty line | quit |
