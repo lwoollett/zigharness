@@ -223,8 +223,9 @@ pub const Options = struct {
 };
 
 /// The agent thread's view of the UI: an event queue plus the interrupt
-/// flag it polls between steps.
-const Shared = struct {
+/// flag it polls between steps. Public so the harness test can pin the
+/// status-slice ownership contract (see the test in harness_test.zig).
+pub const Shared = struct {
     alloc: std.mem.Allocator,
     mutex: zom.Mutex = .{},
     queue: std.ArrayList(agent.Event) = .empty,
@@ -232,17 +233,36 @@ const Shared = struct {
 
     /// Queue an event for the UI thread; allocation failure drops it
     /// (the job still ends, and the UI still joins it).
-    fn push(self: *Shared, ev: agent.Event) void {
+    pub fn push(self: *Shared, ev_in: agent.Event) void {
+        var ev = ev_in;
+        if (ev == .status) ev.status = self.ownStatus(ev.status);
         self.mutex.lock();
         defer self.mutex.unlock();
         self.queue.append(self.alloc, ev) catch {};
     }
 
-    fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
+    pub fn emit(ctx: *anyopaque, ev_in: agent.Event) anyerror!void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
+        var ev = ev_in;
+        if (ev == .status) ev.status = self.ownStatus(ev.status);
         self.mutex.lock();
         defer self.mutex.unlock();
         try self.queue.append(self.alloc, ev);
+    }
+
+    /// Copy a `.status` payload into the session arena. llm.zig formats
+    /// these into STACK buffers (the retry message, the HTTP-error
+    /// snippet); the TUI stores the slice and rewrites it on every
+    /// spinner tick — long after the emitting frame returned — so
+    /// queueing the bare slice printed garbage (NUL bytes observed
+    /// live). The copies are never freed individually: freeing the
+    /// previous one at queue time could yank the slice the UI thread is
+    /// still displaying between ticks (it replaces `self.status` only
+    /// when it renders the next status event, after the free). These
+    /// strings are ~30 bytes, bounded per turn by the retry cap, and
+    /// the session arena reclaims them all at session end.
+    fn ownStatus(self: *Shared, msg: []const u8) []const u8 {
+        return self.alloc.dupe(u8, msg) catch msg;
     }
 };
 

@@ -2154,6 +2154,66 @@ test "tui: a reply that ends without a newline leaves no stale thinking row; its
     try testing.expectEqual(two + 1, screen.y);
 }
 
+test "tui: a retry status printed by later ticks stays intact — the slice outlives the stack frame that made it" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    // A live report showed the status row printing ~20 NUL bytes
+    // ("retry ␀␀␀…" ) partway through a turn (cycle 34, candidate a).
+    // The chain: llm.zig formats the retry/HTTP-error message into a
+    // STACK buffer, the agent's on_status forwards the slice, and the
+    // TUI stores it in `self.status` — rewriting it on every spinner
+    // tick of the NEXT model call, whose frames have since clobbered
+    // the dead buffer. The fix copies the message at queue time (the
+    // agent thread still owns the bytes), so this drives the real
+    // path end to end: request 1 fails with 503 (the retry path runs,
+    // the status slice is queued), request 2 succeeds SLOWLY, so the
+    // spinner ticks during it rewrite the row from the stored slice.
+    // Before the fix the ticks printed clobbered stack bytes; after,
+    // "retry 1/8 after HttpStatus" survives whole.
+    var mock = try MockLlm.start(io);
+    mock.reply = .retry_then_ok;
+    mock.fail_nth = 1;
+    mock.success_delay_ms = 2500;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io); // a failed expectation must not leak the TUI
+    try tui_pty.send("go\r");
+    // The HTTP-error status appeared and the slow success answer
+    // landed: the turn completed across the retry.
+    try tui_pty.expect(a, "HTTP 503", 100);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+
+    // The stored status is re-printed on every spinner tick of the
+    // backoff sleep (~25 ticks over 2 s) and any later redraw. The
+    // FIRST print happens while the emitter's buffer is still valid,
+    // so it proves nothing: require several prints and the LAST one
+    // intact — before the fix the later ticks printed clobbered
+    // bytes (the observed NULs) and the last print is garbage.
+    var count: usize = 0;
+    var rest: []const u8 = tui_pty.out.items;
+    var last: []const u8 = "";
+    while (std.mem.indexOf(u8, rest, "HTTP 503")) |at| {
+        count += 1;
+        const span_end = @min(at + "HTTP 503: backend down".len + 4, rest.len);
+        last = rest[at..span_end];
+        rest = rest[at + "HTTP 503".len ..];
+    }
+    try testing.expect(count >= 3);
+    try testing.expect(std.mem.indexOf(u8, last, "HTTP 503: backend down") != null);
+    // No NUL bytes ever reached the terminal via the status row.
+    try testing.expect(std.mem.indexOfScalar(u8, tui_pty.out.items, 0) == null);
+}
+
 test "tui: the info bar shows context usage; ↑ opens the slash menu, ↓ moves in place, tab completes, esc closes" {
     var arena = testArena();
     defer arena.deinit();
@@ -2667,13 +2727,22 @@ const MockLlm = struct {
     /// What each request is answered with (see `Reply`); the default
     /// is the one-shot tool call below.
     reply: Reply = .tool_call,
+    /// Reply mode `retry_then_ok`: the Nth request (1-based) fails with
+    /// this status before the success comes through.
+    fail_nth: usize = 0,
+    /// How long the mock waits before serving the success reply in
+    /// `retry_then_ok` mode: widens the window in which the TUI's own
+    /// spinner ticks rewrite the status row while the agent thread is
+    /// inside the NEXT model call — the only span where a stale
+    /// stack-backed status slice prints garbage.
+    success_delay_ms: i64 = 0,
     /// The last request body, for assertions about what the model was
     /// sent. Written on the server thread, read on the test thread once
     /// the reply has landed: guarded, so the hand-off is defined.
     body_mutex: zom.Mutex = .{},
     last_body: std.ArrayList(u8) = .empty,
 
-    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline };
+    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline, retry_then_ok };
 
     const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
@@ -2721,7 +2790,30 @@ const MockLlm = struct {
 
     fn handle(self: *MockLlm, io: std.Io, conn: std.Io.net.Stream) void {
         defer conn.close(io);
-        _ = self.requests.fetchAdd(1, .release);
+        const n_req = self.requests.fetchAdd(1, .release) + 1;
+        if (self.reply == .retry_then_ok) {
+            var w0 = conn.writer(io, &[_]u8{});
+            if (n_req == self.fail_nth) {
+                // A 503 WITH a body: llm.zig reads the body, snippets it
+                // into "HTTP 503: <body>" formatted in a STACK buffer of
+                // streamOnce — which RETURNS right after emitting it, so
+                // the slice the TUI stores is dead before the backoff
+                // sleep's first spinner tick re-prints it. (The retry
+                // message's buffer lives in `stream`, which stays in the
+                // retry loop — its window is only after the call ends.)
+                const err_body = "backend down";
+                w0.interface.print("HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ err_body.len, err_body }) catch return;
+                w0.interface.flush() catch return;
+                return;
+            }
+            if (self.success_delay_ms > 0) {
+                (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(self.success_delay_ms), .clock = .boot } }).sleep(io) catch {};
+            }
+            w0.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{text_done.len}) catch return;
+            w0.interface.writeAll(text_done) catch return;
+            w0.interface.flush() catch return;
+            return;
+        }
         // Read the whole request (headers + content-length body) before
         // replying, so closing can never RST an unread request.
         var req: [128 * 1024]u8 = undefined;
@@ -2751,6 +2843,8 @@ const MockLlm = struct {
         var wbuf: [8192]u8 = undefined;
         var w = conn.writer(io, &wbuf);
         switch (self.reply) {
+            // Handled above (it answers before reading the body).
+            .retry_then_ok => unreachable,
             .tool_call => {
                 w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{sse.len}) catch return;
                 w.interface.writeAll(sse) catch return;
@@ -3189,6 +3283,44 @@ test "tui: a failed render waits for the agent thread before returning" {
     // ended the turn. A stranded thread would call the model again.
     (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(700), .clock = .boot } }).sleep(io) catch {};
     try testing.expectEqual(@as(usize, 1), mock.requests.load(.acquire));
+}
+
+test "Shared.ownStatus copies stack-backed status slices; the queued event keeps its bytes" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The ownership contract behind the cycle-34 NUL-garbage report:
+    // llm.zig emits status messages formatted into STACK buffers whose
+    // frames return immediately (the HTTP-error snippet inside
+    // streamOnce, the retry message once the call unwinds). The queue
+    // holds events until the UI thread drains it, and the TUI keeps the
+    // slice in `self.status` for the REST of the turn — rewriting it on
+    // every spinner tick. So the ONLY safe point to copy is at queue
+    // time, while the agent thread still owns the bytes. This pins the
+    // contract: the queued event must NOT alias the emitter's buffer,
+    // and both queue paths must do the copy.
+    var shared = tui.Shared{ .alloc = a };
+    var stack_buf: [64]u8 = @splat(@as(u8, 0));
+    const msg = "HTTP 503: backend down";
+    @memcpy(stack_buf[0..msg.len], msg);
+
+    // Via emit (the agent path): mutate the source frame to the state a
+    // returned call leaves it in — the queued event must be untouched.
+    tui.Shared.emit(@ptrCast(&shared), .{ .status = stack_buf[0..msg.len] }) catch unreachable;
+    @memset(&stack_buf, 0xEE);
+    try testing.expectEqualStrings(msg, shared.queue.items[0].status);
+    try testing.expect(shared.queue.items[0].status.ptr != @as([]const u8, stack_buf[0..msg.len]).ptr);
+
+    // Via push (the shell-job path): same contract.
+    @memset(&stack_buf, 0);
+    @memcpy(stack_buf[0..msg.len], msg);
+    shared.push(.{ .status = "retry 2/8 after HttpStatus" });
+    @memset(&stack_buf, 0xEE);
+    try testing.expectEqualStrings("retry 2/8 after HttpStatus", shared.queue.items[1].status);
+
+    // A literal (no copy needed for correctness) still round-trips.
+    try testing.expectEqualStrings("thinking…", (agent.Event{ .status = "thinking…" }).status);
 }
 
 // fresh

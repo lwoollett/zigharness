@@ -1231,3 +1231,57 @@ strings and (b) `ZIGHARNESS_DEBUG` ignored in TUI mode. (c) Ghostty
 1.4.0 is installed here and has a `write_screen_file` action; a
 real-terminal replay of a captured pty stream would catch what the
 `Screen` model forgives — worth one experiment.
+
+## 2026-12-16 (cycle 36) — `.status` slices are copied at queue time; the stack-lifetime status bug (cycle 34 candidate a) is fixed
+
+**What**: Cycle 34's candidate (a) landed. `llm.zig` formats status
+messages into STACK buffers — the HTTP-error snippet inside
+`streamOnce` (`var buf: [600]u8`), the retry message inside `stream`
+(`var buf: [96]u8`) — and both frames return or clobber long before the
+TUI stops using the slice: it stores it in `self.status` and rewrites it
+on every spinner tick for the rest of the turn. The live report was ~20
+NUL bytes on the status row mid-turn. Fix (`065eab1`, branch
+`dev/status-slice-ownership`): `Shared.push`/`emit` dupe every
+`.status` payload into the session arena at queue time — the only point
+where the agent thread still owns the bytes. The copies are never freed
+individually: freeing the previous one at queue time could yank the
+slice the UI thread is still displaying between ticks (it replaces
+`self.status` only when it renders the NEXT status event, after the
+free); ~30 bytes × the retry cap per turn, reclaimed by the session
+arena at session end.
+
+**Tests**: two layers. (1) A contract test pins the ownership directly
+on `Shared` (now `pub` for it): queue an event whose slice points at a
+stack buffer, memset the buffer, the queued event must be intact and
+must not alias — verified to FAIL without the fix in `emit`. (2) A new
+`MockLlm.retry_then_ok` mode (fail_nth with a 503-with-body — the body
+is what makes `streamOnce` emit its stack-formatted message — then a
+slow success) drives the real retry path over a pty end to end.
+Honesty note: the pty test alone does NOT discriminate (a pre-fix run
+passed — the stack bytes happened to survive in that path); the unit
+contract test is the one that catches the regression, the pty test
+proves the path works live. 86 tests (was 84, then +2), Debug and
+ReleaseSafe `zig build test` exit 0; `zig fmt --check` clean; pipe-mode
+smoke against a dead endpoint: clean error path, resumable session.
+
+**Learned**: (1) For cross-thread event queues, the ownership rule must
+be enforced at ENQUEUE time — drain-time checks can never be
+deterministic, and post-drain lifetime (the TUI keeps the slice for the
+whole turn) outruns any single hand-off point. (2) A timing-dependent
+repro that passes pre-fix proves nothing on its own; pair it with a
+deterministic unit contract before trusting a green gate. (3) `zig fmt`
+in 0.17.1 rewrites `** 64` to `**64` and then the compiler rejects the
+fmt output ("binary operator '*' has whitespace on one side") — the
+avoid is `var buf: [64]u8 = @splat(@as(u8, 0))`, which fmt leaves
+alone.
+
+**Next-cycle candidates**: (a) cycle-35's leftovers stand: the
+`.text`/`.text_end` double `clearLive`, (b) `ZIGHARNESS_DEBUG` ignored
+in TUI mode, (c) the Ghostty `write_screen_file` real-terminal replay
+experiment. (d) The direct-binary run of the test suite reports
+16 failures — all `NoHarnessBin`/`NoEchoServerPath` (the harness binary
+and the MCP echo server only exist via the build system's run step);
+a build-system-level `--test-filter` equivalent would let subsets run
+without the rename dance.
+
+**Merge for Luke** (zigharness): `git checkout main && git merge --no-ff dev/status-slice-ownership && git push origin main && git push origin --delete dev/status-slice-ownership`
