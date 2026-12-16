@@ -286,7 +286,11 @@ The same keys may live in `~/.zigharness/.env` (global) and `./.env`
 (project overrides global). The process environment beats both. Only
 `ZIGHARNESS_*` and `OPENAI_*` keys are read from those files — a coding
 agent runs inside other people's repos, whose `.env` must not be able to
-repoint `PATH` or `HOME`.
+repoint `PATH` or `HOME`. For the same reason `./.env` cannot set
+`ZIGHARNESS_MCP`, `ZIGHARNESS_BASE_URL`, `OPENAI_BASE_URL` or
+`ZIGHARNESS_SELF_REPO`, which choose the programs that start and the
+server your API key is sent to: they are ignored there, with a notice at
+startup. Set them in the global file or the process environment.
 
 A session remembers the model it was created with and keeps it on resume
 unless `ZIGHARNESS_MODEL` is set in the process environment for that run.
