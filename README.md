@@ -195,7 +195,7 @@ would not fit the window at all.
 ### Errors and stalls
 
 A call the API refuses ends the turn with the API's own message (`error:
-HTTP 401: …`). 429 and 503 are retried up to 8 times, with growing pauses
+HTTP 401: …`). 429 and 503 get up to 8 attempts in all, with growing pauses
 and the reason in the status row.
 
 Zig's HTTP client has no read timeout, so the harness arms a watchdog per
