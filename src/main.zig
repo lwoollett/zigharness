@@ -91,7 +91,10 @@ pub fn main(init: std.process.Init) !u8 {
             try w.writer.print("── {s} ──\n{s}\n\n", .{ m.role.name(), m.content });
             if (m.tool_calls_json) |tc| try w.writer.print("[tool_calls] {s}\n", .{tc});
         }
-        try writeOut(io, w.written());
+        // Tool output is stored as it was, escape codes and all: right
+        // for a pipe, not for a terminal.
+        const to_terminal = try std.Io.File.stdout().isTty(io);
+        try writeOut(io, if (to_terminal) try std.fmt.allocPrint(arena_alloc, "{f}", .{term.visible(w.written())}) else w.written());
         return 0;
     }
 
@@ -186,7 +189,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     defer mcp.closeAll(mcp_conns);
-    for (mcp_notes.items) |note| try writeOut(io, note);
+    for (mcp_notes.items) |note| try writeOut(io, try std.fmt.allocPrint(arena_alloc, "{f}", .{term.visible(note)}));
     if (mcp_notes.items.len > 0) try writeOut(io, "\n");
 
     if (is_improve) {
@@ -256,6 +259,10 @@ const CliSink = struct {
                 try writeOut(self.io, out);
                 return;
             },
+            .reasoning => |t| {
+                if (self.show_reasoning) try writeOut(self.io, try std.fmt.allocPrint(self.alloc, "{f}", .{term.visible(t)}));
+                return;
+            },
             // The turn ends without `text_end` (interrupted, failed):
             // whatever the renderer holds still prints, then the event's
             // own line follows on a fresh line.
@@ -275,7 +282,7 @@ const CliSink = struct {
             .text => |t| try writeOut(self.io, t),
             .text_end => try writeOut(self.io, "\n"),
             .tool_start => |e| {
-                try writeOut(self.io, fmtLine(&buf, "[tool {s}]\n", .{e.name}));
+                try writeOut(self.io, fmtLine(&buf, "[tool {f}]\n", .{term.visible(e.name)}));
                 // A code block like the TUI's; with no renderer (piped
                 // output) the default style draws the bars as plain text.
                 const style: markdown.Style = if (self.md) |m| m.style else .{};
@@ -285,14 +292,14 @@ const CliSink = struct {
             .tool_end => |e| {
                 // The summary is a first line without its newline: add one,
                 // or the next tool's label is glued onto the failure.
-                if (e.failed) try writeOut(self.io, fmtLine(&buf, "[tool {s}] failed: {s}\n", .{ e.name, e.summary }));
+                if (e.failed) try writeOut(self.io, fmtLine(&buf, "[tool {f}] failed: {f}\n", .{ term.visible(e.name), term.visible(e.summary) }));
             },
-            .status => |s| std.debug.print("llm: {s}\n", .{s}),
+            .status => |s| std.debug.print("llm: {f}\n", .{term.visible(s)}),
             .persisted => {},
             .interrupted => try writeOut(self.io, "[interrupted]\n"),
             .steered => {}, // the one-shot commands have no /btw
             .conventions => |paths| {
-                for (paths) |p| try writeOut(self.io, fmtLine(&buf, "[conventions] {s}\n", .{p}));
+                for (paths) |p| try writeOut(self.io, fmtLine(&buf, "[conventions] {f}\n", .{term.visible(p)}));
             },
             .reasoning => |t| if (self.show_reasoning) try writeOut(self.io, t),
             .usage => {},
@@ -306,7 +313,7 @@ const CliSink = struct {
                 e.arena.deinit();
             },
             .trimmed => |x| try writeOut(self.io, fmtLine(&buf, "[context] omitted {d} earlier turn(s) (~{d} tokens)\n", .{ x.omitted, x.est_tokens })),
-            .failed => |name| try writeOut(self.io, fmtLine(&buf, "[harness] turn failed: {s} — session {d} is resumable\n", .{ name, self.session })),
+            .failed => |name| try writeOut(self.io, fmtLine(&buf, "[harness] turn failed: {f} — session {d} is resumable\n", .{ term.visible(name), self.session })),
         }
     }
 

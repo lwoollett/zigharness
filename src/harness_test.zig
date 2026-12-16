@@ -8,6 +8,7 @@ const llm = @import("llm.zig");
 const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const term = @import("term.zig");
+const markdown = @import("markdown.zig");
 const env_mod = @import("env.zig");
 const agent = @import("agent.zig");
 const mcp = @import("mcp.zig");
@@ -360,6 +361,61 @@ fn freeKeys(a: std.mem.Allocator, keys: *std.ArrayList(term.Key)) void {
         if (k == .paste) a.free(k.paste);
     }
     keys.deinit(a);
+}
+
+test "visible: control characters are spelled out, text and line ends are left alone" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "plain é ❯ 日本 \t tab\nline", "plain é ❯ 日本 \t tab\nline" },
+        .{ "rm -rf ~/x\r\x1b[Kls", "rm -rf ~/x^M^[[Kls" },
+        .{ "\x00\x07\x08\x7f", "^@^G^H^?" },
+        .{ "\xc2\x9b2J \xe2\x80\xae \xe2\x81\xa6", "<U+009B>2J <U+202E> <U+2066>" },
+        // A CRLF is a line end, and only that.
+        .{ "a\r\nb\r", "a\nb^M" },
+        // Their neighbours, and text cut off inside a character.
+        .{ "\xc2\xa0 \xe2\x80\xa6 \xe2\x80 \xc2", "\xc2\xa0 \xe2\x80\xa6 \xe2\x80 \xc2" },
+    }) |c| try testing.expectEqualStrings(c[1], try std.fmt.allocPrint(a, "{f}", .{term.visible(c[0])}));
+
+    // The renderer adds its own codes; the text's are spelled out, inside
+    // a code block and out, and CRLF text has no stray CR.
+    const style = markdown.Style{ .code = "<c>", .reset = "<r>" };
+    try testing.expectEqualStrings("│<r>\n│ <c>echo a^Mecho b<r>\n│ <c>c<r>\n│<r>\n", try markdown.codeBlock(a, style, "echo a\recho b\r\nc"));
+    try testing.expectEqualStrings("x^[[2J <c>y^[]0;z^G<r>\n\n│<r>\n│ <c>  ^[c<r>\n│<r>\n", try markdown.render(a, style, "x\x1b[2J `y\x1b]0;z\x07`\r\n```\r\n  \x1bc\r\n```\r\n"));
+}
+
+test "tui: escape codes in what a model sends are shown, not obeyed" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .escape_codes;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io);
+    try tui_pty.send("\x12"); // ctrl+r: reasoning too
+    try tui_pty.send("go\r");
+    try tui_pty.expect(a, "the end", 100);
+    // Seen live: `\r` and an erase in a command left only its harmless
+    // end on screen. Every place such text prints, in order: reasoning,
+    // reply, a tool's name and arguments, a failure that quotes them.
+    var at: usize = 0;
+    for ([_][]const u8{
+        "^[[97;41mreason",
+        "^[[97;41mtext",
+        "[tool ^[[97;41mname]",
+        "key: one^M^[[97;41mvalue",
+        "↳ failed: Cannot read ^[[97;41mpath",
+    }) |shown| at = try tui_pty.expectPos(a, at, shown, 1);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "\x1b[97;41m") == null);
+    try tui_pty.finish(a, io);
 }
 
 test "KeyDecoder: text, enter, ctrl-j, backspace and control keys" {
@@ -3273,7 +3329,7 @@ const MockLlm = struct {
     body_mutex: zom.Mutex = .{},
     last_body: std.ArrayList(u8) = .empty,
 
-    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline, retry_then_ok, silent, mute, mcp_call };
+    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline, retry_then_ok, silent, mute, mcp_call, escape_codes };
 
     const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
@@ -3281,6 +3337,23 @@ const MockLlm = struct {
 
     /// A call to the echo server's `hold`, which does not answer.
     const sse_mcp = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo__hold\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+
+    /// The same escape code in reasoning, text, a tool's name, its
+    /// arguments, and the path of a read that fails; then, to the next
+    /// request, a plain last word.
+    const sse_codes =
+        \\data: {"choices":[{"index":0,"delta":{"reasoning_content":"\u001b[97;41mreason\n"},"finish_reason":null}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"content":"\u001b[97;41mtext\n"},"finish_reason":null}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"\u001b[97;41mname","arguments":"{\"key\":\"one\\r\\u001b[97;41mvalue\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"read","arguments":"{\"path\":\"\\u001b[97;41mpath\"}"}}]},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const sse_end = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"the end\"},\"finish_reason\":\"stop\"}]}\n\n" ++
         "data: [DONE]\n\n";
 
     /// A plain-text answer in two lines with a long pause between them,
@@ -3380,8 +3453,12 @@ const MockLlm = struct {
         switch (self.reply) {
             // Handled above (it answers before reading the body).
             .retry_then_ok => unreachable,
-            .tool_call, .mcp_call => {
-                const body = if (self.reply == .tool_call) sse else sse_mcp;
+            .tool_call, .mcp_call, .escape_codes => {
+                const body = switch (self.reply) {
+                    .mcp_call => sse_mcp,
+                    .escape_codes => if (self.requests.load(.acquire) == 1) sse_codes else sse_end,
+                    else => sse,
+                };
                 w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{body.len}) catch return;
                 w.interface.writeAll(body) catch return;
                 w.interface.flush() catch return;

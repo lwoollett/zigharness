@@ -35,6 +35,57 @@ pub const ansi = struct {
     }
 };
 
+/// Text from outside (the model, a tool, a server) on its way to the
+/// terminal: see `visible`.
+pub const Visible = struct {
+    text: []const u8,
+
+    pub fn format(self: Visible, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const t = self.text;
+        var written: usize = 0;
+        var i: usize = 0;
+        while (i < t.len) {
+            const n = controlLen(t[i..]);
+            if (n == 0) {
+                i += 1;
+                continue;
+            }
+            try w.writeAll(t[written..i]);
+            if (n > 1) {
+                try w.print("<U+{X:0>4}>", .{std.unicode.utf8Decode(t[i..][0..n]) catch 0xFFFD});
+            } else if (t[i] != '\r' or i + 1 == t.len or t[i + 1] != '\n') {
+                try w.writeAll(&.{ '^', t[i] ^ 0x40 });
+            } // else a CRLF line end: the newline says it all
+            i += n;
+            written = i;
+        }
+        try w.writeAll(t[written..]);
+    }
+
+    /// Length of the character at the start of `t` when it is one that
+    /// acts on the terminal, else 0.
+    fn controlLen(t: []const u8) usize {
+        return switch (t[0]) {
+            '\n', '\t' => 0,
+            0...8, 11...31, 0x7f => 1,
+            // U+0080..9F: CSI and its kin as one character.
+            0xC2 => if (t.len > 1 and t[1] >= 0x80 and t[1] <= 0x9F) 2 else 0,
+            // U+202A..2E and U+2066..69: overrides of the text direction.
+            0xE2 => if (t.len > 2 and (t[1] == 0x80 and t[2] >= 0xAA and t[2] <= 0xAE or
+                t[1] == 0x81 and t[2] >= 0xA6 and t[2] <= 0xA9)) 3 else 0,
+            else => 0,
+        };
+    }
+};
+
+/// For `{f}`: `text` with every control character but newline and tab
+/// spelled out (`^[` for ESC), so that all of it can be read and none of
+/// it acts. Printed raw, a command could erase or reorder the part of
+/// itself that matters before anyone sees it.
+pub fn visible(text: []const u8) Visible {
+    return .{ .text = text };
+}
+
 // ---- keys ---------------------------------------------------------------
 
 pub const Key = union(enum) {
