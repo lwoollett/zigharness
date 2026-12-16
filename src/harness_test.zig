@@ -178,6 +178,7 @@ test "Accumulator: in-stream error chunk is HttpStatus; no chunks is an empty re
     var acc = llm.Accumulator{};
     defer acc.deinit(a);
     try testing.expectError(error.HttpStatus, acc.feed(a, "{\"error\":{\"message\":\"overloaded\",\"type\":\"Overloaded\",\"code\":503}}"));
+    try testing.expectEqualStrings("overloaded", acc.api_error.?);
     try testing.expectError(error.BadJson, acc.feed(a, "not json"));
 
     var empty = llm.Accumulator{};
@@ -187,6 +188,23 @@ test "Accumulator: in-stream error chunk is HttpStatus; no chunks is an empty re
     try testing.expectEqual(@as(usize, 0), r.tool_calls.len);
     try testing.expectEqualStrings("", r.finish_reason);
     try testing.expectEqualStrings("[]", r.tool_calls_json);
+}
+
+test "apiMessage: the words of an error response, wherever the API puts them" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "{\"error\":{\"message\":\"bad key\",\"type\":\"auth\",\"code\":null}}", "bad key" },
+        .{ "{\"error\":\"model not found\"}", "model not found" },
+        .{ "[{\"error\":{\"code\":400,\"message\":\"bad value\"}}]", "bad value" },
+        .{ "{\"detail\":\"Not Found\"}", "Not Found" },
+        .{ "{\"message\":\"slow down\"}", "slow down" },
+        // Nothing to pick out: the body itself.
+        .{ "{\"error\":{\"code\":5}}", "{\"error\":{\"code\":5}}" },
+        .{ "<html>Bad Gateway</html>", "<html>Bad Gateway</html>" },
+        .{ "", "" },
+    }) |c| try testing.expectEqualStrings(c[1], llm.apiMessage(a, c[0]));
 }
 
 // ---- tools.zig
@@ -394,7 +412,7 @@ test "tui: escape codes in what a model sends are shown, not obeyed" {
     mock.reply = .scripted;
     // The same escape code in reasoning, text, a tool's name, its
     // arguments, and the path of a read that fails.
-    mock.script =
+    mock.script = &.{.{ .body =
         \\data: {"choices":[{"index":0,"delta":{"reasoning_content":"\u001b[97;41mreason\n"},"finish_reason":null}]}
         \\
         \\data: {"choices":[{"index":0,"delta":{"content":"\u001b[97;41mtext\n"},"finish_reason":null}]}
@@ -404,7 +422,7 @@ test "tui: escape codes in what a model sends are shown, not obeyed" {
         \\data: [DONE]
         \\
         \\
-    ;
+    }};
     defer mock.server.deinit(io);
     const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
     defer {
@@ -428,6 +446,107 @@ test "tui: escape codes in what a model sends are shown, not obeyed" {
         "↳ failed: Cannot read ^[[97;41mpath",
     }) |shown| at = try tui_pty.expectPos(a, at, shown, 1);
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "\x1b[97;41m") == null);
+    try tui_pty.finish(a, io);
+}
+
+test "what a UI is told about a failing call is still readable after the call" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .scripted;
+    mock.script = &.{
+        .{ .status = "503 Service Unavailable", .body = "{\"error\":{\"message\":\"overloaded\"}}" },
+        .{ .status = "401 Unauthorized", .body = "{\"error\":{\"message\":\"bad key\"}}" },
+    };
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var st = try store_mod.Store.open(testing.allocator, tdb.path);
+    defer st.close();
+    var sink = RecordingSink{};
+    var transcript: []model.Message = &.{};
+    try testing.expectError(error.HttpStatus, agent.runTurn(.{
+        .alloc = a,
+        .io = io,
+        .cfg = .{ .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}), .api_key = "k", .model = "m", .retry_base_ms = 10 },
+        .store = &st,
+        .session_serial = try st.createSession("/tmp/project", "m", 1000),
+        .transcript = &transcript,
+        .prompt = "hi",
+        .tools_ctx = .{ .alloc = a, .io = io, .cwd = "." },
+        .sink = .{ .ctx = &sink, .emit = RecordingSink.emit },
+    }));
+    // The TUI reads events on its own thread, when it gets to them. The
+    // text used to sit on the caller's stack: seen live as a status row
+    // of random bytes.
+    for (sink.events.items) |ev| switch (ev) {
+        .status => |text| if (!std.mem.eql(u8, text, "thinking…")) try testing.expectEqualStrings("retry 1/8 after HTTP 503: overloaded", text),
+        .failed => |text| try testing.expectEqualStrings("HTTP 401: bad key", text),
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 2), sink.count(.status));
+    try testing.expectEqual(@as(usize, 1), sink.count(.failed));
+}
+
+/// `s`, `n` times over.
+fn times(comptime s: []const u8, comptime n: usize) []const u8 {
+    var out: []const u8 = "";
+    for (0..n) |_| out = out ++ s;
+    return out;
+}
+
+test "tui: a failed call says why in the API's words; a retry shows its reason, on one row" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .scripted;
+    mock.script = &.{
+        .{ .status = "503 Service Unavailable", .body = "{\"error\":{\"message\":\"Overloaded: " ++ comptime times("please wait ", 20) ++ "\"}}" },
+        .{ .status = "401 Unauthorized", .body = "{\"error\":{\"message\":\"Incorrect API key.\\n\\nSee the keys page.\",\"type\":\"auth\"}}\n" },
+        .{ .status = "502 Bad Gateway", .body = "" },
+        .{ .status = "400 Bad Request", .body = "x" ++ comptime times("日", 120) },
+        .{ .body = "data: {\"error\":{\"message\":\"The model fell over\",\"type\":\"server_error\"}}\n\n" },
+    };
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io);
+
+    // Seen live: "error: HttpStatus", and nothing about why.
+    try tui_pty.send("one\r");
+    const retry = try tui_pty.expectPos(a, 0, "retry 1/8 after HTTP 503: Overloaded: please wait", 60);
+    const end = try tui_pty.expectPos(a, retry, "\r\n", 20);
+    const row = tui_pty.out.items[std.mem.lastIndexOfScalar(u8, tui_pty.out.items[0..retry], 'K').? + 1 .. end];
+    try testing.expect(try std.unicode.utf8CountCodepoints(row) < 80);
+    try testing.expect(std.mem.indexOf(u8, row, "… (") != null); // cut, and the clock still there
+    var at = try tui_pty.expectPos(a, end, "error: HTTP 401: Incorrect API key. See the keys page. — session", 100);
+
+    for ([_][]const u8{
+        "error: HTTP 502: Bad Gateway — session",
+        "error: HTTP 400: x" ++ comptime times("日", 99) ++ "… — session", // never half a character
+        "error: The model fell over — session",
+    }) |line| {
+        try tui_pty.expectQuiet(a, 400);
+        try tui_pty.send("again\r");
+        at = try tui_pty.expectPos(a, at, line, 60);
+    }
+    // All of it on the UI's own terms, none printed over it.
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "llm: ") == null);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "HttpStatus") == null);
+    try tui_pty.expectQuiet(a, 400);
     try tui_pty.finish(a, io);
 }
 
@@ -1583,13 +1702,13 @@ test "trim: the model is offered it, and a call drops the older turns from the n
     const io = testing.io;
     var mock = try MockLlm.start(io);
     mock.reply = .scripted;
-    mock.script =
+    mock.script = &.{.{ .body =
         \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"trim","arguments":"{\"note\":\"no keep_last\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"trim","arguments":"{\"keep_last\":1,\"note\":\"port is 8443\"}"}}]},"finish_reason":"tool_calls"}]}
         \\
         \\data: [DONE]
         \\
         \\
-    ;
+    }};
     defer mock.server.deinit(io);
     const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
     defer {
@@ -3436,13 +3555,16 @@ const MockLlm = struct {
     /// inside the NEXT model call — the only span where a stale
     /// stack-backed status slice prints garbage.
     success_delay_ms: i64 = 0,
-    /// The events that answer the first request, for `.scripted`.
-    script: []const u8 = "",
+    /// What answers the first requests, in order, for `.scripted`; any
+    /// after them get `sse_end`.
+    script: []const Canned = &.{},
     /// The last request body, for assertions about what the model was
     /// sent. Written on the server thread, read on the test thread once
     /// the reply has landed: guarded, so the hand-off is defined.
     body_mutex: zom.Mutex = .{},
     last_body: std.ArrayList(u8) = .empty,
+
+    const Canned = struct { status: []const u8 = "200 OK", body: []const u8 };
 
     const Reply = enum { tool_call, mcp_call, scripted, slow_text, paired_text, no_trailing_newline, silent, mute, retry_then_ok };
 
@@ -3454,7 +3576,6 @@ const MockLlm = struct {
     const sse_mcp = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo__hold\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: [DONE]\n\n";
 
-    /// What every request after a `.scripted` first one gets.
     const sse_end = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"the end\"},\"finish_reason\":\"stop\"}]}\n\n" ++
         "data: [DONE]\n\n";
 
@@ -3556,13 +3677,14 @@ const MockLlm = struct {
             // Handled above (it answers before reading the body).
             .retry_then_ok => unreachable,
             .tool_call, .mcp_call, .scripted => {
-                const body = switch (self.reply) {
-                    .mcp_call => sse_mcp,
-                    .scripted => if (self.requests.load(.acquire) == 1) self.script else sse_end,
-                    else => sse,
+                const n = self.requests.load(.acquire) - 1;
+                const answer: Canned = switch (self.reply) {
+                    .mcp_call => .{ .body = sse_mcp },
+                    .scripted => if (n < self.script.len) self.script[n] else .{ .body = sse_end },
+                    else => .{ .body = sse },
                 };
-                w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{body.len}) catch return;
-                w.interface.writeAll(body) catch return;
+                w.interface.print("HTTP/1.1 {s}\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{ answer.status, answer.body.len }) catch return;
+                w.interface.writeAll(answer.body) catch return;
                 w.interface.flush() catch return;
             },
             .slow_text => {

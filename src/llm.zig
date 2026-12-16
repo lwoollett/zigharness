@@ -75,15 +75,19 @@ pub const Error = error{
 } || std.http.Client.RequestError || std.http.Client.Request.ReceiveHeadError || std.Io.Writer.Error;
 
 /// Callbacks for one streaming call. All run synchronously on the caller's
-/// thread, inside `stream` — except `tick`, see there.
+/// thread, inside `stream` — except `tick`, see there. The text they are
+/// given is only good until they return.
 pub const Handler = struct {
     ctx: *anyopaque = undefined,
     /// Each text delta, in order. Never called when the model only calls tools.
     on_text: *const fn (ctx: *anyopaque, text: []const u8) void = ignoreText,
     /// Reasoning/thinking deltas, where the model exposes them.
     on_reason: *const fn (ctx: *anyopaque, text: []const u8) void = ignoreReason,
-    /// Progress for a busy indicator: "retry 2/8", "HTTP 503".
+    /// Progress for a busy indicator: "retry 2/8 after HTTP 503: …".
     on_status: *const fn (ctx: *anyopaque, msg: []const u8) void = ignoreStatus,
+    /// Why the call is about to fail, in the API's own words, on one line.
+    /// Not called when the error's name is all there is to say.
+    on_error: *const fn (ctx: *anyopaque, msg: []const u8) void = ignoreStatus,
     /// Polled between chunks, throughout retry sleeps and while the model
     /// is silent, so the caller can abort. That last one is the watchdog's
     /// thread: look at atomics here and nothing else.
@@ -233,6 +237,8 @@ pub const Accumulator = struct {
     calls: std.ArrayList(Call) = .empty,
     finish_reason: ?[]const u8 = null,
     usage: ?Usage = null,
+    /// What the API said when `feed` fails on an error it sent.
+    api_error: ?[]const u8 = null,
 
     const Call = struct {
         id: []const u8 = "",
@@ -249,6 +255,7 @@ pub const Accumulator = struct {
         }
         self.calls.deinit(alloc);
         if (self.finish_reason) |f| alloc.free(f);
+        if (self.api_error) |m| alloc.free(m);
         self.* = .{};
     }
 
@@ -260,7 +267,9 @@ pub const Accumulator = struct {
         }) catch return error.BadJson;
         if (chunk.usage) |u| self.usage = u;
         if (chunk.@"error") |e| {
-            std.debug.print("llm: api error {s}: {s}\n", .{ e.type, e.message });
+            if (self.api_error) |old| alloc.free(old);
+            self.api_error = null;
+            self.api_error = try alloc.dupe(u8, if (e.message.len > 0) e.message else e.type);
             return if (isContextLengthError(e.message)) error.ContextLengthExceeded else error.HttpStatus;
         }
         if (chunk.choices.len == 0) return .{}; // usage-only trailer
@@ -356,8 +365,13 @@ pub fn stream(
 
     const url = try std.fmt.allocPrint(alloc, "{s}/chat/completions", .{cfg.base_url});
     defer alloc.free(url);
+    // What went wrong with the latest attempt, when there is more to say
+    // than the error's name.
+    var why: std.ArrayList(u8) = .empty;
+    defer why.deinit(alloc);
     const uri = std.Uri.parse(url) catch |e| {
-        std.debug.print("llm: bad base url {s}: {s}\n", .{ cfg.base_url, @errorName(e) });
+        try why.print(alloc, "bad base url {s}: {s}", .{ cfg.base_url, @errorName(e) });
+        handler.on_error(handler.ctx, why.items);
         return error.HttpStatus;
     };
     const auth = try std.fmt.allocPrint(alloc, "Bearer {s}", .{cfg.api_key});
@@ -366,17 +380,21 @@ pub fn stream(
     var attempt: usize = 0;
     while (true) {
         attempt += 1;
-        return streamOnce(alloc, io, uri, auth, body, handler, cfg) catch |e| {
+        why.clearRetainingCapacity();
+        return streamOnce(alloc, io, uri, auth, body, handler, cfg, &why) catch |e| {
             // An interrupt cuts a blocked call by closing its socket, and
             // what that surfaces as here is only the symptom.
             try handler.tick(handler.ctx);
             const transient = (e == error.HttpStatus and (last_status == 429 or last_status == 503)) or
                 (e == error.Stall and !delivered_any);
-            if (!transient or attempt >= cfg.max_retries) return e;
+            if (!transient or attempt >= cfg.max_retries) {
+                if (why.items.len > 0) handler.on_error(handler.ctx, why.items);
+                return e;
+            }
             const scale: u6 = @intCast(@min(attempt - 1, 16));
             const delay_ms: i64 = @min(cfg.retry_base_ms << scale, cfg.retry_max_ms);
-            var buf: [96]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "retry {d}/{d} after {s}", .{ attempt, cfg.max_retries, @errorName(e) }) catch "retrying";
+            const msg = try std.fmt.allocPrint(alloc, "retry {d}/{d} after {s}", .{ attempt, cfg.max_retries, if (why.items.len > 0) why.items else @errorName(e) });
+            defer alloc.free(msg);
             handler.on_status(handler.ctx, msg);
             try sleepSlices(io, delay_ms, handler);
             continue;
@@ -404,6 +422,7 @@ fn streamOnce(
     body: []u8,
     handler: Handler,
     cfg: Config,
+    why: *std.ArrayList(u8),
 ) Error!Reply {
     var client: std.http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
@@ -441,22 +460,6 @@ fn streamOnce(
         @tagName(response.head.content_encoding),
         @tagName(response.head.transfer_encoding),
     });
-    if (response.head.status != .ok) {
-        var tb: [4096]u8 = undefined;
-        const r = response.reader(&tb);
-        var text: std.ArrayList(u8) = .empty;
-        defer text.deinit(alloc);
-        r.appendRemainingUnlimited(alloc, &text) catch {};
-        for (text.items) |*c| {
-            if (c.* == '\n') c.* = ' ';
-        }
-        const snippet = text.items[0..@min(text.items.len, 512)];
-        var buf: [600]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "HTTP {d}: {s}", .{ @backingInt(response.head.status), snippet }) catch "HTTP error";
-        handler.on_status(handler.ctx, msg);
-        return if (isContextLengthError(text.items)) error.ContextLengthExceeded else error.HttpStatus;
-    }
-
     // A single SSE line (one JSON chunk, possibly carrying a large
     // arguments fragment) must fit the reader's buffer.
     const transfer_buffer = try alloc.alloc(u8, 256 * 1024);
@@ -470,6 +473,16 @@ fn streamOnce(
     defer if (decompress_buffer.len > 0) alloc.free(decompress_buffer);
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(transfer_buffer, &decompress, decompress_buffer);
+
+    if (response.head.status != .ok) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        reader.appendRemainingUnlimited(alloc, &text) catch {};
+        try why.print(alloc, "HTTP {d}: ", .{@backingInt(response.head.status)});
+        const said = apiMessage(alloc, text.items);
+        try appendLine(alloc, why, if (said.len > 0) said else response.head.status.phrase() orelse "no reason given");
+        return if (isContextLengthError(text.items)) error.ContextLengthExceeded else error.HttpStatus;
+    }
 
     var acc: Accumulator = .{};
     defer acc.deinit(alloc);
@@ -497,7 +510,10 @@ fn streamOnce(
             saw_done = true;
             break;
         }
-        const d = try acc.feed(alloc, data);
+        const d = acc.feed(alloc, data) catch |e| {
+            if (acc.api_error) |m| try appendLine(alloc, why, m);
+            return e;
+        };
         if (d.text) |t| {
             delivered_any = true;
             handler.on_text(handler.ctx, t);
@@ -578,6 +594,35 @@ const Watchdog = struct {
 
 fn clockMs(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toMilliseconds();
+}
+
+/// The message in an error response. Where it sits depends on the API
+/// (OpenAI's `error.message`, Ollama's `error`, Google's array of one,
+/// FastAPI's `detail`); a body of any other shape is its own message.
+pub fn apiMessage(alloc: std.mem.Allocator, body: []const u8) []const u8 {
+    var v = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{}) catch return body;
+    if (v == .array and v.array.items.len > 0) v = v.array.items[0];
+    for ([_][]const u8{ "error", "message", "detail" }) |key| {
+        if (v == .object) v = v.object.get(key) orelse continue;
+    }
+    return if (v == .string and v.string.len > 0) v.string else body;
+}
+
+/// Append `text` as one line for people: its words, single spaces between
+/// them, cut where it would fill more than a few rows.
+fn appendLine(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    const max = out.items.len + 300;
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        try out.appendSlice(alloc, word);
+        if (out.items.len > max) break;
+        if (words.peek() != null) try out.append(alloc, ' ');
+    }
+    if (out.items.len <= max) return;
+    var cut = max;
+    while (out.items[cut] & 0xC0 == 0x80) cut -= 1; // not inside a character
+    out.shrinkRetainingCapacity(cut);
+    try out.appendSlice(alloc, "…");
 }
 
 /// Error-body sniff for "too long" refusals; gateways word it many ways.
