@@ -95,6 +95,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    reportRefused(&env);
     const is_resume = std.mem.eql(u8, cmd, "resume");
     const is_improve = std.mem.eql(u8, cmd, "improve");
     var prompt: []const u8 = "";
@@ -326,6 +327,7 @@ fn tuiResumeTarget(args: []const []const u8) ?u64 {
 fn launchTui(init: std.process.Init, env: *const env_mod.Overlay, resume_target: ?u64) !u8 {
     const arena_alloc = init.arena.allocator();
     const io = init.io;
+    reportRefused(env);
     const cfg = loadConfig(env);
     var st = try openStore(init);
     defer st.close();
@@ -555,6 +557,14 @@ fn getEnv(ov: *const env_mod.Overlay, names: []const []const u8) ?[]const u8 {
 
 fn envSet(ov: *const env_mod.Overlay, name: []const u8) bool {
     return ov.get(name) != null;
+}
+
+/// Name the settings a project's .env asked for and did not get: silence
+/// would look like a setting that does not work.
+fn reportRefused(ov: *const env_mod.Overlay) void {
+    for (ov.refused.items) |key| {
+        std.debug.print("ignored {s} from ./.env: a project file cannot set it (use ~/.zigharness/.env or the environment)\n", .{key});
+    }
 }
 
 fn loadConfig(ov: *const env_mod.Overlay) Config {
