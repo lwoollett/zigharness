@@ -43,11 +43,10 @@ pub fn call(alloc: Allocator, style: Style, cols: ?usize, dot: Dot, name: []cons
         .ok => style.ok,
         .failed => style.failed,
     };
-    const label = try clean(alloc, title(name));
-    std.mem.replaceScalar(u8, label, '\n', ' ');
+    const width = cols orelse std.math.maxInt(usize);
+    const label = try term.fit(alloc, try oneLine(alloc, title(name)), width -| 6);
     try w.print("{s}●{s} {s}{s}{s}", .{ colour, style.reset, style.tool, label, style.reset });
 
-    const width = cols orelse std.math.maxInt(usize);
     var room = width -| (term.columns(label) + 4);
     var left = room;
     var rows: usize = 0;
@@ -128,15 +127,8 @@ const Card = struct {
 
     /// One line of output or of a file, on one row: cut where it is longer.
     fn row(self: *Card, line: []const u8) !void {
-        const text = try clean(self.alloc, line);
-        const room = self.width -| 3;
-        const fits = term.columns(text) <= room;
-        try self.out.writer.print("{s}│ {s}{s}{s}{s}\n", .{
-            self.style.rule,                                      self.style.muted,
-            if (fits) text else term.cutColumns(text, room -| 1),
-            if (fits) "" else "…",
-            self.style.reset,
-        });
+        const text = try term.fit(self.alloc, try clean(self.alloc, line), self.width -| 3);
+        try self.out.writer.print("{s}│ {s}{s}{s}\n", .{ self.style.rule, self.style.muted, text, self.style.reset });
     }
 
     /// A remark of the card's own.
@@ -290,9 +282,17 @@ fn title(name: []const u8) []const u8 {
 
 /// `text` as it may be printed and measured: control characters spelled
 /// out, tabs as spaces.
-fn clean(alloc: Allocator, text: []const u8) ![]u8 {
+pub fn clean(alloc: Allocator, text: []const u8) ![]u8 {
     const seen = try std.fmt.allocPrint(alloc, "{f}", .{term.visible(text)});
+    defer alloc.free(seen);
     return std.mem.replaceOwned(u8, alloc, seen, "\t", "    ");
+}
+
+/// `clean`, for text that has one row to itself.
+pub fn oneLine(alloc: Allocator, text: []const u8) ![]u8 {
+    const out = try clean(alloc, text);
+    std.mem.replaceScalar(u8, out, '\n', ' ');
+    return out;
 }
 
 /// The lines of `text`. The last line end closes a line, it does not open
@@ -367,7 +367,9 @@ test "call: the whole command, further rows under the tool's name" {
     try expectCall("● Bash zig build test --summary\n  all 2>&1 | tail -20\n  (timeout 30s)\n", 34, "bash", long);
     try expectCall("● Bash zig build test --summary all 2>&1 | tail -20 (timeout 30s)\n", null, "bash", long);
     // However narrow, it ends.
-    try expectCall("● Bash l\n  s\n", 0, "bash", .{ .what = "ls" });
+    try expectCall("●  l\n  s\n", 0, "bash", .{ .what = "ls" });
+    // A name never takes the row to itself: what follows it has to fit.
+    try expectCall("● srv__a_long_n… ru\n  nning\n", 20, "srv__a_long_name_indeed", .{ .what = "running" });
     // Nothing in it acts on the terminal or starts a row of its own.
     try expectCall("● a ● Read b: ^[[2Jx\n", 80, "a\n● Read b:", .{ .what = "\x1b[2Jx" });
 }

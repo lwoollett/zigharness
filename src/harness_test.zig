@@ -586,12 +586,11 @@ test "tui: a failed call says why in the API's words; a retry shows its reason, 
 
     // Seen live: "error: HttpStatus", and nothing about why.
     try tui_pty.send("one\r");
-    const retry = try tui_pty.expectPos(a, 0, "retry 1/8 after HTTP 503: Overloaded: please wait", 60);
-    const end = try tui_pty.expectPos(a, retry, "\r\n", 20);
-    const row = tui_pty.out.items[std.mem.lastIndexOfScalar(u8, tui_pty.out.items[0..retry], 'K').? + 1 .. end];
-    try testing.expect(try std.unicode.utf8CountCodepoints(row) < 80);
+    const seen = try tui_pty.screen(a, 0, "Retry 1/8 after HTTP 503: Overloaded: please wait", 60);
+    const row = try seen.line(a, try seen.promptRow(a) - 2);
+    try testing.expect(std.mem.indexOf(u8, row, "Retry 1/8") != null);
     try testing.expect(std.mem.indexOf(u8, row, "… (") != null); // cut, and the clock still there
-    var at = try tui_pty.expectPos(a, end, "error: HTTP 401: Incorrect API key. See the keys page. — session", 100);
+    var at = try tui_pty.expectPos(a, 0, "error: HTTP 401: Incorrect API key. See the keys page. — session", 100);
 
     for ([_][]const u8{
         "error: HTTP 502: Bad Gateway — session",
@@ -681,9 +680,11 @@ test "KeyDecoder: bracketed paste is one payload even when split across reads" {
     defer dec.deinit(a);
     var keys: std.ArrayList(term.Key) = .empty;
     defer freeKeys(a, &keys);
-    try decode(a, &dec, &keys, &.{ "\x1b[200~two\r\nli", "nes\x1b[201~x" });
+    // Many terminals send a line end in a paste as CR, the key that enters
+    // one. Seen live: left as it was, it garbled the prompt.
+    try decode(a, &dec, &keys, &.{ "\x1b[200~two\r\nli", "nes\rmore\r\r\n\x1b[201~x" });
     try testing.expectEqual(@as(usize, 2), keys.items.len);
-    try testing.expectEqualStrings("two\r\nlines", keys.items[0].paste);
+    try testing.expectEqualStrings("two\nlines\nmore\n\n", keys.items[0].paste);
     try testing.expectEqual(@as(u21, 'x'), keys.items[1].char);
 }
 
@@ -748,27 +749,39 @@ test "Input: motion is by code point; kill-word and history behave" {
     try testing.expectEqualStrings("draft", in.buf.items);
 }
 
-test "windowing counts code points and follows the cursor" {
-    var arena = testArena();
-    defer arena.deinit();
-    const a = arena.allocator();
-    try testing.expectEqual(@as(usize, 3), term.columnsBefore("a\xc3\xa9\n", 4));
-
-    var aw: std.Io.Writer.Allocating = .init(a);
-    try testing.expectEqual(@as(usize, 4), try term.writeWindowed(&aw.writer, "hello world", 6, 4));
-    try testing.expectEqualStrings("worl", aw.written());
-
-    var aw2: std.Io.Writer.Allocating = .init(a);
-    _ = try term.writeWindowed(&aw2.writer, "a\nb", 0, 10);
-    try testing.expectEqualStrings("a⏎b", aw2.written());
-
-    // A prefix cut on a code point, never mid-sequence.
+test "cutColumns: whole characters, no more than fit" {
     try testing.expectEqualStrings("a·b", term.cutColumns("a\xc2\xb7bc", 3));
     try testing.expectEqualStrings("a", term.cutColumns("a\xc2\xb7bc", 1));
     try testing.expectEqualStrings("", term.cutColumns("abc", 0));
     try testing.expectEqualStrings("abc", term.cutColumns("abc", 99));
     // Half of a wide character does not fit.
     try testing.expectEqualStrings("a日", term.cutColumns("a日本", 4));
+}
+
+test "view: the cursor stays in the row, at the column the terminal has it" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eleven = "hello world";
+    for ([_]struct { text: []const u8, cursor: usize, room: usize, row: []const u8, col: usize }{
+        .{ .text = "", .cursor = 0, .room = 10, .row = "", .col = 0 },
+        .{ .text = eleven, .cursor = 11, .room = 12, .row = eleven, .col = 11 },
+        // A column is kept for the cursor behind the last character.
+        .{ .text = eleven, .cursor = 11, .room = 5, .row = "orld", .col = 4 },
+        .{ .text = eleven, .cursor = 0, .room = 5, .row = "hello", .col = 0 },
+        .{ .text = eleven, .cursor = 6, .room = 5, .row = "llo w", .col = 4 },
+        // Seen live: every character counted as one column, so behind wide
+        // ones the cursor was in the wrong place, and a pasted tab or line
+        // end took the row with it.
+        .{ .text = "日本語", .cursor = 9, .room = 20, .row = "日本語", .col = 6 },
+        .{ .text = "日本語", .cursor = 9, .room = 6, .row = "本語", .col = 4 },
+        .{ .text = "a\tb\nc\x1b\xc2\x9b", .cursor = 8, .room = 20, .row = "a⇥b⏎c\u{FFFD}\u{FFFD}", .col = 7 },
+        .{ .text = "ab", .cursor = 2, .room = 0, .row = "", .col = 0 },
+    }) |c| {
+        const seen = term.view(c.text, c.cursor, c.room);
+        try testing.expectEqualStrings(c.row, try std.fmt.allocPrint(a, "{f}", .{term.OneRow{ .text = seen.text }}));
+        try testing.expectEqual(c.col, seen.col);
+    }
 }
 
 test "columns: wide characters are two, marks none, colour codes none" {
@@ -780,6 +793,7 @@ test "columns: wide characters are two, marks none, colour codes none" {
         .{ 1, "✓" },
         .{ 1, "e\u{301}" },
         .{ 2, "❤\u{FE0F}" }, // a narrow sign asked to be a picture
+        .{ 4, "🇳🇿👍🏽" }, // two letters make a flag; a skin tone is no sign of its own
         .{ 3, "\x1b[38;5;214mabc\x1b[0m" },
         .{ 3, "a\x80\x81" }, // not UTF-8: a column for each byte
         .{ 6, "\x80\x80\x80\x80\x80\x80" },
@@ -820,7 +834,7 @@ test "KeyDecoder: tab is its own key, not ctrl-i" {
     try testing.expectEqual(term.Key.tab, keys.items[1]);
 }
 
-// ---- tui.zig: the slash menu and the info bar (pure state; the pty
+// ---- tui.zig: the slash menu and the footer (pure state; the pty
 // tests below drive the real keys)
 
 test "Picker: prefix filter (case-insensitive), ↑/↓ wrap, dismiss stays until the text changes" {
@@ -882,50 +896,71 @@ test "Picker.isCommand: names and aliases, exact only" {
     try testing.expect(!tui.Picker.isCommand("quits"));
 }
 
-test "context bar: a ten-cell gauge, compact counts, warn past 75% and hot past 90%" {
+test "gauge: how full the window is, bold past 75% and red past 90%; compact counts" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
-
-    var aw: std.Io.Writer.Allocating = .init(a);
-    try tui.contextBar(&aw.writer, 0, 128_000, .{ .dim = "<d>", .warn = "<w>", .hot = "<h>", .reset = "<r>" });
-    try testing.expectEqualStrings("<d>ctx ▏          0/128k 0%<r>", aw.written());
-
-    // Half full: five solid cells, the sixth empty; the dim colour.
-    var aw2: std.Io.Writer.Allocating = .init(a);
-    try tui.contextBar(&aw2.writer, 64_000, 128_000, .{ .dim = "<d>", .warn = "<w>", .hot = "<h>", .reset = "<r>" });
-    try testing.expectEqualStrings("<d>ctx █████      64k/128k 50%<r>", aw2.written());
-
-    // A partial cell: 0.3 of a cell is the third block.
-    var aw3: std.Io.Writer.Allocating = .init(a);
-    try tui.contextBar(&aw3.writer, 3_840, 128_000, .{});
-    try testing.expectEqualStrings("ctx ▍          3.8k/128k 3%", aw3.written());
-
-    var aw4: std.Io.Writer.Allocating = .init(a);
-    try tui.contextBar(&aw4.writer, 100_000, 128_000, .{ .dim = "<d>", .warn = "<w>", .hot = "<h>", .reset = "<r>" });
-    try testing.expect(std.mem.startsWith(u8, aw4.written(), "<w>ctx ")); // 78%
-    var aw5: std.Io.Writer.Allocating = .init(a);
-    try tui.contextBar(&aw5.writer, 120_000, 128_000, .{ .dim = "<d>", .warn = "<w>", .hot = "<h>", .reset = "<r>" });
-    try testing.expect(std.mem.startsWith(u8, aw5.written(), "<h>ctx ")); // 93%
-    // Over the window: full bar, capped at 100%, never a divide by zero.
-    var aw6: std.Io.Writer.Allocating = .init(a);
-    try tui.contextBar(&aw6.writer, 200_000, 128_000, .{});
-    try testing.expect(std.mem.endsWith(u8, aw6.written(), "██████████ 200k/128k 100%"));
-    var aw7: std.Io.Writer.Allocating = .init(a);
-    try tui.contextBar(&aw7.writer, 5, 0, .{});
-    try testing.expect(std.mem.endsWith(u8, aw7.written(), "5/0 0%"));
+    const style = markdown.Style{ .bold = "<b>", .busy = "<amber>", .failed = "<red>", .reset = "<r>" };
+    for ([_]struct { usize, usize, []const u8 }{
+        .{ 0, 128_000, "<amber>○ 0/128k (0%)<r>" },
+        .{ 2_400, 128_000, "<amber>○ 2.4k/128k (1%)<r>" },
+        .{ 32_000, 128_000, "<amber>◔ 32k/128k (25%)<r>" },
+        .{ 64_000, 128_000, "<amber>◑ 64k/128k (50%)<r>" },
+        .{ 100_000, 128_000, "<b><amber>◕ 100k/128k (78%)<r>" },
+        .{ 120_000, 128_000, "<b><red>● 120k/128k (93%)<r>" },
+        // Over the window: no more than 100%. No window: no divide by zero.
+        .{ 200_000, 128_000, "<b><red>● 200k/128k (100%)<r>" },
+        .{ 5, 0, "<amber>○ 5/0 (0%)<r>" },
+    }) |c| {
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try tui.gauge(&aw.writer, style, c[0], c[1]);
+        try testing.expectEqualStrings(c[2], aw.written());
+    }
 
     var buf: [16]u8 = undefined;
-    try testing.expectEqualStrings("999", tui.shortCount(&buf, 999));
-    try testing.expectEqualStrings("1.0k", tui.shortCount(&buf, 1000));
-    try testing.expectEqualStrings("1.2k", tui.shortCount(&buf, 1234));
-    try testing.expectEqualStrings("3.8k", tui.shortCount(&buf, 3840));
-    try testing.expectEqualStrings("9.9k", tui.shortCount(&buf, 9949));
-    try testing.expectEqualStrings("10k", tui.shortCount(&buf, 9950));
-    try testing.expectEqualStrings("12k", tui.shortCount(&buf, 12_300));
-    try testing.expectEqualStrings("128k", tui.shortCount(&buf, 128_000));
-    try testing.expectEqualStrings("999k", tui.shortCount(&buf, 999_400));
-    try testing.expectEqualStrings("1000k", tui.shortCount(&buf, 999_600));
+    for ([_]struct { usize, []const u8 }{
+        .{ 999, "999" },
+        .{ 1000, "1.0k" },
+        .{ 1234, "1.2k" },
+        .{ 3840, "3.8k" },
+        .{ 9949, "9.9k" },
+        .{ 9950, "10k" },
+        .{ 12_300, "12k" },
+        .{ 128_000, "128k" },
+        .{ 999_400, "999k" },
+        .{ 999_600, "1.0M" },
+        .{ 1_250_000, "1.3M" },
+        .{ 12_300_000, "12M" },
+    }) |c| try testing.expectEqualStrings(c[1], tui.shortCount(&buf, c[0]));
+}
+
+test "gitBranch: from a subdirectory, a worktree and a detached head; null outside a repository" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(a, &.{ try std.process.currentPathAlloc(io, a), ".zig-cache/tmp", &tmp.sub_path });
+    try tmp.dir.createDirPath(io, "repo/.git/worktrees/side");
+    try tmp.dir.createDirPath(io, "repo/src/deep");
+    try tmp.dir.createDirPath(io, "side");
+    try tmp.dir.createDirPath(io, "near");
+    try tmp.dir.createDirPath(io, "odd");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/fix/a-b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/worktrees/side/HEAD", .data = "0123456789abcdef0123456789abcdef01234567\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "side/.git", .data = try std.fmt.allocPrint(a, "gitdir: {s}/repo/.git/worktrees/side\n", .{root}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "near/.git", .data = "gitdir: ../repo/.git\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "odd/.git", .data = "something else\n" });
+    var buf: [256]u8 = undefined;
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "repo", "fix/a-b" },
+        .{ "repo/src/deep", "fix/a-b" },
+        .{ "side", "0123456" },
+        .{ "near", "fix/a-b" },
+        .{ "odd", null },
+    }) |c| try testing.expectEqualDeep(c[1], tui.gitBranch(io, try std.fs.path.join(a, &.{ root, c[0] }), &buf));
+    try testing.expectEqual(null, tui.gitBranch(io, "/", &buf));
 }
 
 // ---- tools.zig: the session directory
@@ -1888,6 +1923,11 @@ test "trim: the model is offered it, and a call drops the older turns from the n
         .sink = .{ .ctx = &sink, .emit = RecordingSink.emit },
     });
     try testing.expectEqual(@as(usize, 2), budget.omitted);
+    // A UI hears how many tokens are in use before each call and after it:
+    // the budget is not its to read while the turn runs.
+    var heard: std.ArrayList([2]usize) = .empty;
+    for (sink.events.items) |ev| if (ev == .meter) try heard.append(a, .{ ev.meter.calls, ev.meter.omitted });
+    try testing.expectEqualSlices([2]usize, &.{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 2 }, .{ 2, 2 } }, heard.items);
     {
         mock.body_mutex.lock();
         defer mock.body_mutex.unlock();
@@ -2727,6 +2767,16 @@ const PtyTui = struct {
         return std.mem.indexOfPos(u8, self.out.items, from, needle).?;
     }
 
+    /// The screen once `needle`, at or after `from`, has been drawn and
+    /// the frame it is in is complete.
+    fn screen(self: *PtyTui, a: std.mem.Allocator, from: usize, needle: []const u8, rounds_max: usize) !Screen {
+        const at = try self.expectPos(a, from, needle, rounds_max);
+        const end = try self.expectPos(a, at, term.ansi.frame_end, rounds_max);
+        var s = Screen.init();
+        s.feed(self.out.items[0..end]);
+        return s;
+    }
+
     /// Read a while longer without looking for anything.
     fn settle(self: *PtyTui, a: std.mem.Allocator, rounds: usize) void {
         for (0..rounds) |_| _ = self.drain(a, 20);
@@ -2833,15 +2883,11 @@ test "tui: keys typed while a reply streams are echoed at once; /btw when idle i
     // is still mid-reply. Before the fix the live block stayed cleared
     // for the whole stream, so the echo could only arrive with the next
     // redraw, after "line two" (the end of the reply).
-    try tui_pty.expect(a, "line one", 100);
-    // Before any key: the prompt row is back under the text (it used to
+    // Before any key: the prompt is back under the text (it used to
     // stay cleared until the stream paused, which is what made typing
     // look disabled).
-    const line_one_at = std.mem.indexOf(u8, tui_pty.out.items, "line one").?;
-    try tui_pty.expect(a, "❯ \x1b[3G", 10); // (already present: the idle prompt)
-    while (std.mem.indexOfPos(u8, tui_pty.out.items, line_one_at, "❯ \x1b[3G") == null) {
-        if (tui_pty.drain(a, 50).eof) return error.TestChildGone;
-    }
+    const seen = try tui_pty.screen(a, 0, "line one", 100);
+    try testing.expectEqual(try seen.rowOf(a, "line one") + 4, try seen.promptRow(a));
     try tui_pty.send("abc");
     try tui_pty.expect(a, "❯ abc", 20);
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "line two") == null);
@@ -2874,7 +2920,7 @@ test "tui: keys typed while a reply streams are echoed at once; /btw when idle i
     try testing.expect(std.mem.indexOf(u8, mock.last_body.items, "the second question") != null);
 }
 
-test "tui: the cursor returns to the input, not the chevron, after a spinner tick" {
+test "tui: the cursor stays at the input while the spinner and the highlight move" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
@@ -2892,49 +2938,50 @@ test "tui: the cursor returns to the input, not the chevron, after a spinner tic
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
     defer tui_pty.abort(io); // a failed expectation must not leak the TUI
     try tui_pty.send("hello\r");
-    // Mid-reply, with the stream held open for MockLlm.pause_ms: the
-    // live block (status row over the prompt row) is on screen.
+    // Mid-reply, with the stream held open for MockLlm.pause_ms.
     try tui_pty.expect(a, "line one", 100);
 
-    // Type-ahead "abc": after the echo the cursor belongs at column 6
-    // (3 for `❯ ` plus three characters), and every spinner tick that
-    // rewrites the status row above must put it back there. Before the
-    // fix the tick's trailing newline left the cursor at column 1 — on
-    // the chevron — until the next keystroke.
+    // Type-ahead "abc", and then several ticks (one every 80 ms) while the
+    // reply is still held open. In every frame since the cursor is behind
+    // the `c`: it used to be left on the chevron until the next keystroke.
     try tui_pty.send("abc");
-    try tui_pty.expect(a, "❯ abc\x1b[6G", 20);
-    const abc_at = std.mem.indexOf(u8, tui_pty.out.items, "❯ abc\x1b[6G").?;
-
-    // Let several ticks land (one every 80 ms) while the reply is still
-    // held open, then inspect every status-row rewrite since the echo.
-    tui_pty.settle(a, 20); // ~400 ms: about five ticks
+    var from = try tui_pty.expectPos(a, 0, "❯ abc", 20);
+    tui_pty.settle(a, 20);
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "line two") == null);
-    var rest: []const u8 = tui_pty.out.items[abc_at..];
+    var screen = Screen.init();
+    var fed: usize = 0;
     var ticks: usize = 0;
-    while (std.mem.indexOf(u8, rest, "\x1b[1A\r\x1b[K")) |at| {
-        // The tick is: up one row, rewrite the status row, newline
-        // (landing at column 1, on the chevron), then the park. A redraw
-        // of the prompt row (\r\x1b[K) would have come first had the
-        // cursor been left there — the park must come first.
-        const after = rest[at + "\x1b[1A\r\x1b[K".len ..];
-        const nl = std.mem.indexOfScalar(u8, after, '\n') orelse return error.TestUnexpectedResult;
-        try testing.expect(std.mem.startsWith(u8, after[nl + 1 ..], "\x1b[6G"));
-        ticks += 1;
-        rest = after;
+    var moves: usize = 0;
+    var lit: ?usize = null;
+    while (std.mem.indexOfPos(u8, tui_pty.out.items, from, term.ansi.frame_end)) |end| : (ticks += 1) {
+        screen.feed(tui_pty.out.items[fed..end]);
+        fed = end;
+        from = end + 1;
+        const y = try screen.promptRow(a);
+        try testing.expectEqualStrings("❯ abc", try screen.line(a, y));
+        try testing.expectEqual(@as(usize, 5), screen.x);
+        const at = std.mem.indexOfScalar(u21, &screen.rows[y + 1], '━').?;
+        if (lit != null and lit != at) moves += 1;
+        lit = at;
     }
-    try testing.expect(ticks >= 3);
-    try tui_pty.expect(a, "line two", 100);
+    try testing.expect(ticks >= 4);
+    try testing.expect(moves >= 3);
+
     // Idle by quiescence before quitting: `/quit` while the turn winds
     // down is type-ahead, and the "abc" still in the buffer would be
     // submitted with it as a prompt.
+    try tui_pty.expect(a, "line two", 100);
     try tui_pty.expectQuiet(a, 400);
+    screen.feed(tui_pty.out.items[fed..]);
+    const y = try screen.promptRow(a);
+    try testing.expect(std.mem.indexOfScalar(u21, &screen.rows[y + 1], '━') == null);
     try tui_pty.send("\x15"); // ctrl-u: clear the type-ahead
     tui_pty.settle(a, 5);
     try tui_pty.expectQuiet(a, 400);
     try tui_pty.finish(a, io);
 }
 
-test "tui: the spinner survives a tool call — the block redraws under the output and the ticks continue" {
+test "tui: a call shows while it runs, then once with its result; the rows below come back every time" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
@@ -2955,37 +3002,26 @@ test "tui: the spinner survives a tool call — the block redraws under the outp
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
     defer tui_pty.abort(io); // a failed expectation must not leak the TUI
     try tui_pty.send("go\r");
-    const tool_at = try tui_pty.expectPos(a, 0, "● Bash sleep 0.15", 100);
-    _ = try tui_pty.expectPos(a, tool_at, "╰─ ✓ no output · 0.1", 40);
 
-    // Let several round-trips pass (~2 s: each is a 150 ms sleep plus
-    // a request). Before the fix the busy block was cleared by the
-    // tool event and never redrawn: the ticks stopped, and the
-    // `thinking…` status before every later model call landed nowhere
-    // — the turn ran on with a screen frozen on the tool output, which
-    // reads as a hang (and gets the process killed, losing the turn).
-    tui_pty.settle(a, 100);
-
-    // A status row came back under the tool output and keeps coming:
-    // distinct elapsed seconds across the later round-trips.
-    var rest: []const u8 = tui_pty.out.items[tool_at..];
-    var secs: usize = 0;
-    var last_sec: []const u8 = "";
-    while (std.mem.indexOf(u8, rest, "thinking… (")) |at| {
-        const after = rest[at + "thinking… (".len ..];
-        const end = std.mem.indexOfScalar(u8, after, 's') orelse break;
-        if (!std.mem.eql(u8, after[0..end], last_sec)) {
-            secs += 1;
-            last_sec = after[0..end];
-        }
-        rest = after;
+    // Seen live: the rows were cleared by the tool event and never came
+    // back, so the turn ran on with a screen frozen on the tool's output,
+    // which reads as a hang (and gets the process killed, losing the turn).
+    var at: usize = 0;
+    for (0..3) |round| {
+        // Seen live: it said `thinking…` while a tool ran.
+        const seen = try tui_pty.screen(a, at, "Running bash… (0.1s)", 60);
+        const y = try seen.promptRow(a);
+        try testing.expectEqualStrings("● Bash sleep 0.15", try seen.line(a, y - 4));
+        try testing.expectEqualStrings("", try seen.line(a, y - 3));
+        try testing.expectEqual(round + 1, try seen.count(a, "● Bash sleep 0.15"));
+        at = 1 + try tui_pty.expectPos(a, at, "● Bash sleep 0.15\r\n╰─ ✓ no output · 0.1", 60);
     }
-    try testing.expect(secs >= 2);
 
     // The turn is still running (the loop calls tools forever):
     // interrupt, let it wind down, and quit.
     try tui_pty.send("\x1b");
-    try tui_pty.expect(a, "⨯ interrupted", 200);
+    const seen = try tui_pty.screen(a, at, "⨯ interrupted", 200);
+    try testing.expectEqual(try seen.count(a, "● Bash"), try seen.count(a, "╰─"));
     try tui_pty.expectQuiet(a, 400);
     try tui_pty.finish(a, io);
 }
@@ -3026,22 +3062,16 @@ test "tui: a reply that ends without a newline leaves no stale thinking row; its
     const idle_at = tui_pty.out.items.len;
     try tui_pty.finish(a, io);
 
-    // Replay and read the screen the user is left with.
+    // Replay and read the screen the user is left with: the reply whole
+    // and in order, right under it a blank row and the prompt, and no
+    // status row left over, above it or anywhere.
     var screen = ScreenOf(49, 214).init();
     screen.feed(tui_pty.out.items[0..idle_at]);
-    // The status row was erased, not scrolled into history.
-    for (0..49) |r| {
-        const text = try screen.line(a, r);
-        try testing.expect(std.mem.indexOf(u8, text, "thinking") == null);
-    }
-    // The reply is whole and in order, directly above the prompt, with
-    // no blank row between and nothing overwritten.
-    const one = try screen.rowOf(a, "line one");
-    const two = try screen.rowOf(a, "pushed ok");
-    try testing.expectEqual(one + 1, two);
-    try testing.expect(std.mem.startsWith(u8, try screen.line(a, two + 1), "❯"));
-    try testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, try screen.line(a, two + 2), " "), "ctx"));
-    try testing.expectEqual(two + 1, screen.y);
+    const y = try screen.promptRow(a);
+    try testing.expectEqual(y - 4, try screen.rowOf(a, "line one"));
+    try testing.expectEqual(y - 3, try screen.rowOf(a, "pushed ok"));
+    try testing.expectEqualStrings("", try screen.line(a, y - 2));
+    try testing.expectEqual(@as(usize, 0), try screen.count(a, "Thinking"));
 }
 
 test "tui: a retry status printed by later ticks stays intact — the slice outlives the stack frame that made it" {
@@ -3152,7 +3182,7 @@ test "tui: ↑ goes back through every line, slash commands included; ctrl+c dro
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try tui_pty.child.wait(io));
 }
 
-test "tui: the info bar shows context usage; / opens the slash menu, ↓ moves in place, tab completes, esc closes" {
+test "tui: the footer shows what is used; / opens the slash menu, ↓ moves in place, tab completes, esc closes" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
@@ -3170,41 +3200,33 @@ test "tui: the info bar shows context usage; / opens the slash menu, ↓ moves i
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
     defer tui_pty.abort(io); // a failed expectation must not leak the TUI
 
-    // The info bar sits under the idle prompt: the context gauge at
-    // zero, the window size, and the cursor parked back on the input.
-    try tui_pty.expect(a, "ctx ▏          0/128k 0%", 10);
+    // The footer under the idle prompt: the folder and its branch (a commit
+    // where the tests run on one), the model, the context window, empty.
+    var seen = try tui_pty.screen(a, 0, "○ 0/128k (0%)", 10);
+    var y = try seen.promptRow(a);
+    try testing.expect(std.mem.startsWith(u8, try seen.line(a, y + 2), &tui_pty.home.sub_path));
+    try testing.expectEqualStrings("○ 0/128k (0%)", try seen.line(a, y + 3));
 
-    // `/` opens the menu: every command is listed, the first one
+    // `/` opens the menu under it: every command is listed, the first one
     // highlighted, and the input reads `/`.
     const before_menu = tui_pty.out.items.len;
     try tui_pty.send("/");
-    try tui_pty.expect(a, "● new ", 20);
-    for (tui.slash_commands) |c| try tui_pty.expect(a, c.name, 5);
-    try tui_pty.expect(a, "❯ /", 5);
-    const menu_at = std.mem.indexOfPos(u8, tui_pty.out.items, before_menu, "● new ").?;
-    // The rows end with the cursor back on the prompt row, after the `/`.
-    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[menu_at..], "\x1b[4G") != null);
+    seen = try tui_pty.screen(a, before_menu, "● new ", 20);
+    y = try seen.promptRow(a);
+    try testing.expectEqualStrings("❯ /", try seen.line(a, y));
+    try testing.expectEqual(@as(usize, 3), seen.x);
+    for (tui.slash_commands, y + 4..) |c, r| {
+        try testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, try seen.line(a, r), " ●"), c.name));
+    }
 
-    // ↓ moves the highlight in place: no erase of the block (a full
-    // repaint would start with the cursor stepping down through the
-    // live rows to clear them, then climb with `CUU` erasing), just
-    // down to the rows, a rewrite, and back up. The steps down are
-    // newlines (`CUD` is a no-op on the terminal's last row, where the
-    // prompt can be); the pty's output post-processing shows each as
-    // `CR LF`.
+    // ↓ moves the highlight in place: the two rows it leaves and lands on
+    // are written again, and no other.
     const before_down = tui_pty.out.items.len;
     try tui_pty.send("\x1b[B");
-    try tui_pty.expect(a, "● resume", 20);
-    const down_out = tui_pty.out.items[before_down..];
-    try testing.expect(std.mem.startsWith(u8, down_out, "\r\n\r\n"));
-    try testing.expect(std.mem.indexOf(u8, down_out, "● new ") == null);
-    // No clear of the block: `clearLive` is an erase followed by a
-    // climb, and neither happens before the rows are rewritten.
-    const resume_at = std.mem.indexOf(u8, down_out, "\xe2\x97\x8f resume").?;
-    try testing.expect(std.mem.indexOf(u8, down_out[0..resume_at], "\x1b[1A") == null);
-    // The menu is still 12 rows on screen: the cursor comes back up
-    // over the bar and all of them.
-    try testing.expect(std.mem.indexOf(u8, down_out, "\x1b[1A\x1b[1A\x1b[1A\x1b[1A") != null);
+    seen = try tui_pty.screen(a, before_down, "● resume", 20);
+    try testing.expectEqual(y, try seen.promptRow(a));
+    try testing.expectEqual(@as(usize, 1), try seen.count(a, "●"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, tui_pty.out.items[before_down..], "\x1b[K"));
 
     // esc closes the menu and leaves the `/`; ↑ reopens it.
     try tui_pty.send("\x1b");
@@ -3238,20 +3260,19 @@ test "tui: the info bar shows context usage; / opens the slash menu, ↓ moves i
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "unknown command") == null);
     try tui_pty.expectQuiet(a, 400);
 
-    // A turn with a measured usage: the bar's estimate moves off zero
-    // once the transcript holds the exchange (the block redraw after the
-    // reply carries the new text).
-    try tui_pty.expectQuiet(a, 400);
-    const bar_before = lastBar(tui_pty.out.items);
+    // A turn with a measured usage: the context moves off zero, and what
+    // went up and down is counted.
+    const before_turn = tui_pty.out.items.len;
     try tui_pty.send("hello\r");
-    try tui_pty.expect(a, "line two", 200);
+    _ = try tui_pty.expectPos(a, before_turn, "line two", 200);
     try tui_pty.expectQuiet(a, 400);
-    try tui_pty.send("\x15"); // ctrl-u: clear the type-ahead
-    tui_pty.settle(a, 5);
-    try tui_pty.expectQuiet(a, 400);
-    const bar_after = lastBar(tui_pty.out.items);
-    try testing.expect(!std.mem.eql(u8, bar_before, bar_after));
-    try testing.expect(std.mem.indexOf(u8, bar_after, "/128k ") != null);
+    seen = try tui_pty.screen(a, before_turn, "line two", 1);
+    _ = try tui_pty.expectPos(a, before_turn, "/128k (0%) · ↑10 ↓5", 1);
+    var last = Screen.init();
+    last.feed(tui_pty.out.items);
+    const tokens = try last.line(a, try last.promptRow(a) + 3);
+    try testing.expect(!std.mem.startsWith(u8, tokens, "○ 0/"));
+    try testing.expect(std.mem.endsWith(u8, tokens, "/128k (0%) · ↑10 ↓5"));
     try tui_pty.finish(a, io);
 }
 
@@ -3273,13 +3294,11 @@ test "tui: !command runs in bash here, prints with a status line only on failure
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
     defer tui_pty.abort(io); // a failed expectation must not leak the TUI
 
-    // Clean exit: the echoed line, the spinner on `bash`, the output,
-    // no `exit 0` line, the prompt back. (The pty runs NO_COLOR, so
-    // the colours — the echo in user cyan, the output dim — are not
-    // pinned here.)
+    // Clean exit: the echoed line, the output, no `exit 0` line, the
+    // prompt back. (The pty runs NO_COLOR, so the colours — the echo in
+    // user cyan, the output dim — are not pinned here.)
     try tui_pty.send("!echo hi\r");
     const echo1 = try tui_pty.expectPos(a, 0, "❯ !echo hi\r\n", 40);
-    try tui_pty.expect(a, " bash (", 40);
     const hi_at = try tui_pty.expectPos(a, echo1, "hi\r\n", 40); // after the echo
     try tui_pty.expectQuiet(a, 400);
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "exit") == null);
@@ -3296,7 +3315,7 @@ test "tui: !command runs in bash here, prints with a status line only on failure
     try tui_pty.send("!\r");
     _ = try tui_pty.expectPos(a, before_usage, "usage: !<command>", 20);
     try tui_pty.expectQuiet(a, 400);
-    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_usage..], " bash (") == null);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_usage..], "Running bash") == null);
 
     // `  !echo x` (a leading space) is a model prompt, not a command:
     // the line goes to the turn as typed, and nothing ran.
@@ -3343,14 +3362,14 @@ test "tui: !command mid-turn prints between deltas and the reply goes on below i
     // Mid-stream (line one on screen, line two held for pause_ms): a
     // `!` is never type-ahead — it runs now and its output lands
     // between the deltas; the reply goes on below it. The turn's status
-    // keeps the row: no `bash` label while the turn runs.
+    // keeps the row: no word of `bash` there while the turn runs.
     try tui_pty.send("hello\r");
     const one_at = try tui_pty.expectPos(a, 0, "line one\r\n", 100);
     const before_side = tui_pty.out.items.len;
     try tui_pty.send("!echo side\r");
     const echo_at = try tui_pty.expectPos(a, before_side, "❯ !echo side\r\n", 40);
     const side_at = try tui_pty.expectPos(a, echo_at, "side\r\n", 40);
-    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_side..], " bash (") == null);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before_side..], "Running bash") == null);
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "line two") == null);
     const two_at = try tui_pty.expectPos(a, side_at, "line two\r\n", 100);
     try testing.expect(one_at < side_at and side_at < two_at);
@@ -3434,7 +3453,7 @@ test "tui: a second !command is refused while one runs; !output is capped at 4 M
     // is not echoed as a run, and the first is still what esc stops.
     try tui_pty.send("!sleep 30 # zh-one-at-a-time\r");
     try tui_pty.expect(a, "❯ !sleep 30 # zh-one-at-a-time\r\n", 20);
-    try tui_pty.expect(a, " bash (", 40);
+    try tui_pty.expect(a, "Running bash… (", 40);
     const before2 = tui_pty.out.items.len;
     try tui_pty.send("!echo second\r");
     _ = try tui_pty.expectPos(a, before2, "a ! command is already running (esc interrupts)\r\n", 20);
@@ -3464,7 +3483,7 @@ test "tui: a second !command is refused while one runs; !output is capped at 4 M
     // the process exits cleanly and promptly, and the command died.
     const before4 = tui_pty.out.items.len;
     try tui_pty.send("!sleep 30 # zh-quit-marker\r");
-    _ = try tui_pty.expectPos(a, before4, " bash (", 20);
+    _ = try tui_pty.expectPos(a, before4, "Running bash… (", 20);
     tui_pty.settle(a, 3);
     const started = zom.wallClockMillis();
     try tui_pty.finish(a, io);
@@ -3473,84 +3492,26 @@ test "tui: a second !command is refused while one runs; !output is capped at 4 M
     try testing.expect(!pgrep.term.success());
 }
 
-/// The info bar text as last drawn: the final `ctx …%` run in `out`.
-fn lastBar(out: []const u8) []const u8 {
-    const at = std.mem.lastIndexOf(u8, out, "ctx ").?;
-    const rest = out[at..];
-    const end = std.mem.indexOfScalar(u8, rest, '%') orelse rest.len;
-    return rest[0 .. end + 1];
-}
-
 /// A minimal terminal screen: what a real terminal would show for the
-/// bytes the TUI wrote. The pty tests assert on byte patterns, and a
+/// bytes the TUI wrote. The pty tests could assert on byte patterns, and a
 /// pattern can be exactly right while the screen is wrong — the info
 /// bar once erased the prompt row it was drawn under, so the chevron
 /// and the typed text were never visible, and every test passed. This
-/// replays a capture (CR, LF, `ESC[K`, `ESC[nA/B/G`; SGR and other
-/// escapes are skipped) onto a grid so a test can read the screen.
-/// A terminal screen that replays the TUI's byte stream. Sized: the
-/// pty tests that read the bottom margin must replay at the pty's own
-/// geometry (a 24-row screen scrolling a 49-row stream loses the rows
-/// the bug lands on). `Screen` is the usual 24x80.
+/// replays a capture (CR, LF, `ESC[K/J`, `ESC[nA/B/G/H`, wrapping at the edge
+/// unless told not to; SGR and other escapes are skipped) onto a grid so a test can read
+/// the screen. Sized: a test that reads the bottom margin must replay at
+/// the pty's own geometry (a 24-row screen scrolling a 49-row stream loses
+/// the rows the bug lands on). `Screen` is the usual 24x80.
 fn ScreenOf(comptime n_rows: usize, comptime n_cols: usize) type {
     return struct {
         const Self = @This();
         rows: [n_rows][n_cols]u21,
         x: usize = 0,
         y: usize = 0,
+        wraps: bool = true,
 
         fn init() Self {
             return .{ .rows = @splat(@splat(' ')) };
-        }
-
-        /// True for a CSI token (`ESC[` through its final byte). A text token
-        /// is one letter too — `AGENTS` ends in `A`, then `G` — so "ends with
-        /// `A`" alone does not make a row-up.
-        fn isCsi(tok: []const u8) bool {
-            return tok.len >= 3 and tok[0] == 0x1b and tok[1] == '[';
-        }
-
-        /// Split a capture into tokens a test can step through: each CSI
-        /// sequence is one token, every other byte is one token (so the
-        /// letter `A` of a word is not mistaken for a row-up, and `\r`
-        /// followed by `ESC[K` — the erase a redraw starts with — is two
-        /// tokens). A trailing partial sequence is dropped.
-        fn tokens(self: *const Self, a: std.mem.Allocator, bytes: []const u8) !std.ArrayList([]const u8) {
-            _ = self;
-            var out: std.ArrayList([]const u8) = .empty;
-            var i: usize = 0;
-            while (i < bytes.len) {
-                if (bytes[i] == 0x1b) {
-                    if (i + 1 >= bytes.len) break;
-                    if (bytes[i + 1] != '[') {
-                        try out.append(a, bytes[i .. i + 2]);
-                        i += 2;
-                        continue;
-                    }
-                    // The scan starts after the `[`: `[` is itself in the
-                    // final-byte range, so starting at it would end the
-                    // sequence at `ESC[` and print the rest as text.
-                    var j = i + 2;
-                    while (j < bytes.len and !(bytes[j] >= 0x40 and bytes[j] <= 0x7e)) : (j += 1) {}
-                    if (j >= bytes.len) break;
-                    try out.append(a, bytes[i .. j + 1]);
-                    i = j + 1;
-                    continue;
-                }
-                // A UTF-8 character is one token: `feed` drops a partial
-                // sequence, so the bytes of `❯` fed one at a time never
-                // reach the screen.
-                const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
-                const end = @min(i + len, bytes.len);
-                if (std.unicode.utf8ValidateSlice(bytes[i..end])) {
-                    try out.append(a, bytes[i..end]);
-                    i = end;
-                } else {
-                    try out.append(a, bytes[i .. i + 1]);
-                    i += 1;
-                }
-            }
-            return out;
         }
 
         /// Apply `bytes` to the screen. Unhandled escapes are skipped to
@@ -3580,10 +3541,21 @@ fn ScreenOf(comptime n_rows: usize, comptime n_cols: usize) type {
                             i += 1;
                             continue;
                         };
-                        if (self.x < self.rows[0].len) {
-                            self.rows[self.y][self.x] = cp;
-                            self.x += 1;
+                        // The last column can be written to; it is the next
+                        // character that goes to a new row.
+                        const n = term.columns(bytes[i .. i + len]);
+                        if (self.x + n > n_cols) {
+                            if (!self.wraps) {
+                                i += len;
+                                continue;
+                            }
+                            self.x = 0;
+                            self.lineFeed();
                         }
+                        self.rows[self.y][self.x] = cp;
+                        // A wide one takes the next cell too.
+                        if (n == 2) self.rows[self.y][self.x + 1] = 0;
+                        self.x += n;
                         i += len;
                     },
                 }
@@ -3619,6 +3591,18 @@ fn ScreenOf(comptime n_rows: usize, comptime n_cols: usize) type {
             const final = bytes[j];
             switch (final) {
                 'K' => @memset(self.rows[self.y][self.x..], ' '),
+                'J' => {
+                    const from = if (n == 2) 0 else self.y + 1;
+                    for (self.rows[from..]) |*row| row.* = @splat(' ');
+                    if (n != 2) @memset(self.rows[self.y][self.x..], ' ');
+                },
+                'H' => {
+                    self.x = 0;
+                    self.y = 0;
+                },
+                'h', 'l' => if (n == 7) {
+                    self.wraps = final == 'h';
+                },
                 'A' => self.y -= @min(self.y, if (has_n) n else 1),
                 'B' => self.y += @min(self.rows.len - 1 - self.y, if (has_n) n else 1),
                 'G' => self.x = if (has_n and n > 0) @min(n - 1, self.rows[0].len - 1) else 0,
@@ -3635,6 +3619,7 @@ fn ScreenOf(comptime n_rows: usize, comptime n_cols: usize) type {
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(a);
             for (row[0..end]) |cp| {
+                if (cp == 0) continue;
                 var buf: [4]u8 = undefined;
                 const n = try std.unicode.utf8Encode(cp, &buf);
                 try out.appendSlice(a, buf[0..n]);
@@ -3653,6 +3638,32 @@ fn ScreenOf(comptime n_rows: usize, comptime n_cols: usize) type {
                 if (std.mem.indexOf(u8, text, needle) != null) return r;
             }
             return error.RowNotFound;
+        }
+
+        /// How many rows contain `needle`.
+        fn count(self: *const Self, a: std.mem.Allocator, needle: []const u8) !usize {
+            var n: usize = 0;
+            for (0..n_rows) |r| n += @intFromBool(std.mem.indexOf(u8, try self.line(a, r), needle) != null);
+            return n;
+        }
+
+        /// The prompt's row, in a frame that is whole: the lines above and
+        /// below it, the footer under that, and no other line of a frame
+        /// left over anywhere. The cursor is on the row.
+        fn promptRow(self: *const Self, a: std.mem.Allocator) !usize {
+            errdefer for (0..n_rows) |r| std.debug.print("{d:>3}│{s}\n", .{ r, self.line(a, r) catch "" });
+            const y = self.y;
+            try testing.expect(y >= 1 and y + 3 < n_rows);
+            for ([_]usize{ y - 1, y + 1 }) |r| {
+                const row = try self.line(a, r);
+                for (0..n_cols - 1) |i| try testing.expect(self.rows[r][i] == '─' or self.rows[r][i] == '━');
+                try testing.expectEqual(n_cols - 1, try std.unicode.utf8CountCodepoints(row));
+            }
+            try testing.expectEqual(@as(usize, 2), try self.count(a, "────"));
+            try testing.expect(std.mem.startsWith(u8, try self.line(a, y), "❯"));
+            try testing.expect(std.mem.endsWith(u8, try self.line(a, y + 2), " m")); // the model
+            try testing.expect(std.mem.indexOf(u8, try self.line(a, y + 3), "/128k (") != null);
+            return y;
         }
     };
 }
@@ -3683,6 +3694,113 @@ test "Screen: the model replays CR, LF, erase, cursor moves and skips SGR" {
     try testing.expectEqualStrings("bar", try s.line(a, 1));
     try testing.expectEqual(@as(usize, 4), s.x);
     try testing.expectEqual(@as(usize, 0), s.y);
+    // Erase all that is below the cursor, and everything.
+    s.feed("\x1b[J");
+    try testing.expectEqualStrings("❯", try s.line(a, 0));
+    try testing.expectEqualStrings("", try s.line(a, 1));
+    s.feed("\n\nx\x1b[2J\x1b[H");
+    for (0..24) |r| try testing.expectEqualStrings("", try s.line(a, r));
+    try testing.expectEqual([2]usize{ 0, 0 }, [2]usize{ s.x, s.y });
+
+    // A row is full before the next character wraps, and half of a wide one
+    // is not left at the edge.
+    var narrow = ScreenOf(4, 5).init();
+    narrow.feed("abcde");
+    try testing.expectEqual([2]usize{ 5, 0 }, [2]usize{ narrow.x, narrow.y });
+    narrow.feed("fghi日本");
+    try testing.expectEqualStrings("fghi", try narrow.line(a, 1));
+    try testing.expectEqualStrings("日本", try narrow.line(a, 2));
+    try testing.expectEqual([2]usize{ 4, 2 }, [2]usize{ narrow.x, narrow.y });
+}
+
+test "Block: only what changed is written, and it comes off without a trace" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var aw: std.Io.Writer.Allocating = .init(a);
+    const w = &aw.writer;
+    // At the bottom of the screen, where going down has to make room.
+    var s = ScreenOf(6, 20).init();
+    s.feed("one\ntwo\nthree\nfour\nfive\n");
+    const size = term.Size{ .rows = 6, .cols = 20 };
+
+    const first = term.Block{ .rows = &.{ "status", "❯ ab", "footer" }, .at = 1, .col = 5, .size = size };
+    try (term.Block{ .size = size }).update(w, first);
+    s.feed(aw.written());
+    for ([_][]const u8{ "three", "four", "five", "status", "❯ ab", "footer" }, 0..) |want, r| try testing.expectEqualStrings(want, try s.line(a, r));
+    try testing.expectEqual([2]usize{ 4, 4 }, [2]usize{ s.x, s.y });
+
+    // Nothing changed, nothing written.
+    aw.clearRetainingCapacity();
+    try first.update(w, first);
+    try testing.expectEqualStrings("", aw.written());
+    // The cursor alone; then the rows around it, and back to it.
+    var next = first;
+    next.col = 4;
+    try first.update(w, next);
+    try testing.expectEqualStrings("\x1b[4G", aw.written());
+    s.feed(aw.written());
+    aw.clearRetainingCapacity();
+    const second = term.Block{ .rows = &.{ "busy", "❯ ab", "foot" }, .at = 1, .col = 4, .size = size };
+    try next.update(w, second);
+    try testing.expectEqualStrings("\x1b[1A\r\x1b[K\x1b[?7lbusy\x1b[?7h\n\n\r\x1b[K\x1b[?7lfoot\x1b[?7h\x1b[1A\x1b[4G", aw.written());
+    s.feed(aw.written());
+    for ([_][]const u8{ "busy", "❯ ab", "foot" }, 3..) |want, r| try testing.expectEqualStrings(want, try s.line(a, r));
+    try testing.expectEqual([2]usize{ 3, 4 }, [2]usize{ s.x, s.y });
+
+    // A row wider than the window stays one row: it is still 20 columns
+    // when the window was made narrower and we have not heard.
+    aw.clearRetainingCapacity();
+    const too_wide = term.Block{ .rows = &.{ "busy", "❯ ab", "0123456789012345678901234" }, .at = 1, .col = 4, .size = size };
+    try second.update(w, too_wide);
+    try too_wide.update(w, second);
+    s.feed(aw.written());
+    for ([_][]const u8{ "busy", "❯ ab", "foot" }, 3..) |want, r| try testing.expectEqualStrings(want, try s.line(a, r));
+
+    // Fewer rows, then none: the output above is as it was, and the cursor
+    // is where the next of it goes.
+    aw.clearRetainingCapacity();
+    const third = term.Block{ .rows = &.{"❯ "}, .col = 3, .size = size };
+    try second.update(w, third);
+    s.feed(aw.written());
+    for ([_][]const u8{ "three", "four", "five", "❯", "", "" }, 0..) |want, r| try testing.expectEqualStrings(want, try s.line(a, r));
+    aw.clearRetainingCapacity();
+    try third.update(w, .{ .size = size });
+    s.feed(aw.written());
+    for ([_][]const u8{ "three", "four", "five", "", "", "" }, 0..) |want, r| try testing.expectEqualStrings(want, try s.line(a, r));
+    try testing.expectEqual([2]usize{ 0, 3 }, [2]usize{ s.x, s.y });
+}
+
+test "Block: in a window made narrower the rows it wrapped come off too" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Seen live: shrinking the window left the old rows behind. 19 columns
+    // fill two rows of 10; the prompt fills two, and the cursor is on one of
+    // them, or behind the last character: that did not wrap, so there the
+    // terminal leaves it on the second row.
+    const line = comptime times("─", 19);
+    for ([_]struct { col: usize, on: []const u8, up: usize }{
+        .{ .col = 10, .on = "❯ 01234567", .up = 4 },
+        .{ .col = 11, .on = "89abcdefgh", .up = 3 },
+        .{ .col = 21, .on = "89abcdefgh", .up = 3 },
+    }) |c| {
+        const block = term.Block{ .rows = &.{ "", line, "❯ 0123456789abcdefgh", line, "foot" }, .at = 2, .col = c.col, .size = .{ .rows = 14, .cols = 24 } };
+        var s = ScreenOf(14, 10).init();
+        s.feed("above\n");
+        for (block.rows, 0..) |row, i| {
+            if (i > 0) s.feed("\n");
+            s.feed(row);
+        }
+        s.feed(try std.fmt.allocPrint(a, "\x1b[{d}A", .{c.up}));
+        try testing.expectEqualStrings(c.on, try s.line(a, s.y));
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try block.erase(&aw.writer, 10);
+        s.feed(aw.written());
+        try testing.expectEqualStrings("above", try s.line(a, 0));
+        for (1..14) |r| try testing.expectEqualStrings("", try s.line(a, r));
+        try testing.expectEqual([2]usize{ 0, 1 }, [2]usize{ s.x, s.y });
+    }
 }
 
 /// A one-connection-per-request SSE "model": every POST is answered
@@ -3708,6 +3826,8 @@ const MockLlm = struct {
     /// What answers the first requests, in order, for `.scripted`; any
     /// after them get `sse_end`.
     script: []const Canned = &.{},
+    /// What `.slow_text` sends before its pause.
+    first: []const u8 = text_first,
     /// The last request body, for assertions about what the model was
     /// sent. Written on the server thread, read on the test thread once
     /// the reply has landed: guarded, so the hand-off is defined.
@@ -3746,12 +3866,11 @@ const MockLlm = struct {
     }
 
     fn start(io: std.Io) !MockLlm {
-        var port: u16 = 41000;
-        while (port < 41020) : (port += 1) {
-            const address = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
-            if (address.listen(io, .{})) |server| return .{ .server = server, .port = port } else |_| {}
-        }
-        return error.NoPort;
+        // Whichever is free: one that was used stays taken for a minute, so
+        // with twenty to choose from a second run in a row failed.
+        const address = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        const server = try address.listen(io, .{});
+        return .{ .server = server, .port = server.socket.address.getPort() };
     }
 
     /// Wake the (blocked) accept and end the serve loop.
@@ -3846,7 +3965,7 @@ const MockLlm = struct {
             },
             .slow_text => {
                 w.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n") catch return;
-                chunk(&w.interface, text_first);
+                chunk(&w.interface, self.first);
                 (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(pause_ms), .clock = .boot } }).sleep(io) catch {};
                 chunk(&w.interface, text_second);
                 chunk(&w.interface, text_done);
@@ -3942,7 +4061,7 @@ const PipeCloser = struct {
     }
 };
 
-test "tui: the prompt row stays on screen — typed text, the bar under it, the menu under that" {
+test "tui: the prompt stays on screen — what is typed, the footer and the menu under it; quitting takes it down" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
@@ -3960,76 +4079,73 @@ test "tui: the prompt row stays on screen — typed text, the bar under it, the 
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
     defer tui_pty.abort(io); // a failed expectation must not leak the TUI
 
-    // Read the screen, not the bytes: the bar was once cleared over the
-    // prompt row it belongs under, and the byte stream still held the
-    // right sequences in the right order. Replay the whole capture.
-    var screen = Screen.init();
-    try tui_pty.expect(a, "ctx ▏          0/128k 0%", 10);
-    try tui_pty.expectQuiet(a, 300);
-    screen.feed(tui_pty.out.items);
-    // The last block is at the bottom of what was written: find the bar
-    // row, the prompt is the row above it.
-    const bar_row = try screen.rowOf(a, "ctx ▏          0/128k 0%");
-    try testing.expectEqualStrings("❯", try screen.line(a, bar_row - 1));
-    try testing.expectEqual(bar_row - 1, screen.y);
-    try testing.expectEqual(@as(usize, 2), screen.x);
+    // Read the screen, not the bytes: the footer was once drawn over the
+    // prompt it belongs under, and the byte stream still held the right
+    // sequences in the right order.
+    var seen = try tui_pty.screen(a, 0, "○ 0/128k (0%)", 10);
+    const y = try seen.promptRow(a);
+    try testing.expectEqualStrings("❯", try seen.line(a, y));
+    try testing.expectEqual(@as(usize, 2), seen.x);
 
-    // Typing shows on the prompt row; nothing else moves.
-    try tui_pty.send("hi");
-    _ = try tui_pty.expectPos(a, tui_pty.out.items.len - 1, "hi", 10);
-    try tui_pty.expectQuiet(a, 300);
-    screen.feed(tui_pty.out.items);
-    const bar_row2 = try screen.rowOf(a, "ctx ▏          0/128k 0%");
-    try testing.expectEqualStrings("❯ hi", try screen.line(a, bar_row2 - 1));
-    try testing.expectEqual(bar_row2 - 1, screen.y);
-    try testing.expectEqual(@as(usize, 4), screen.x);
+    // Typing shows on the prompt row, the cursor behind it; nothing else
+    // moves. A wide character is two columns.
+    var from = tui_pty.out.items.len;
+    try tui_pty.send("hi 日本");
+    seen = try tui_pty.screen(a, from, "❯ hi 日本", 10);
+    try testing.expectEqual(y, try seen.promptRow(a));
+    try testing.expectEqualStrings("❯ hi 日本", try seen.line(a, y));
+    try testing.expectEqual(@as(usize, 9), seen.x);
 
-    // The menu opens under the bar: prompt, bar, then the rows.
+    // The menu opens under the footer, and goes without a trace.
+    from = tui_pty.out.items.len;
     try tui_pty.send("\x15/"); // ctrl-u, then `/`
-    _ = try tui_pty.expectPos(a, tui_pty.out.items.len - 1, "● new ", 20);
-    try tui_pty.expectQuiet(a, 300);
-    screen.feed(tui_pty.out.items);
-    const bar_row3 = try screen.rowOf(a, "ctx ▏          0/128k 0%");
-    try testing.expectEqualStrings("❯ /", try screen.line(a, bar_row3 - 1));
-    try testing.expect(std.mem.startsWith(u8, try screen.line(a, bar_row3 + 1), "  ● new "));
-    try testing.expectEqual(bar_row3 - 1, screen.y);
+    seen = try tui_pty.screen(a, from, "● new ", 20);
+    const open = try seen.promptRow(a);
+    try testing.expectEqualStrings("❯ /", try seen.line(a, open));
+    try testing.expect(std.mem.startsWith(u8, try seen.line(a, open + 4), "  ● new "));
+    from = tui_pty.out.items.len;
+    try tui_pty.send("\x7f");
+    seen = try tui_pty.screen(a, from, "○ 0/128k (0%)", 20);
+    try testing.expectEqual(open, try seen.promptRow(a));
+    for (open + 4..24) |r| try testing.expectEqualStrings("", try seen.line(a, r));
 
-    // A submit echoes the user block, then the busy block: status row,
-    // the prompt (`❯` alone) and the bar, with the cursor on the prompt.
-    // (The menu is still open on `/`: close it and clear the line first.)
-    try tui_pty.send("\x1b");
-    try tui_pty.expectQuiet(a, 300);
-    try tui_pty.send("\x15hello\r");
-    _ = try tui_pty.expectPos(a, 0, "line one", 200);
-    try tui_pty.expectQuiet(a, 50);
-    screen.feed(tui_pty.out.items);
-    // The busy block, bottom-up: bar, the prompt (`❯` alone), the
-    // status row; the cursor rests on the prompt. The echoed user block
-    // and the reply so far scroll above it — found by content, not by a
-    // fixed offset, since `line one` lands between them.
-    const bar_row4 = try screen.rowOf(a, "ctx ▏");
-    const prompt_row4 = bar_row4 - 1;
-    try testing.expectEqualStrings("❯", try screen.line(a, prompt_row4));
-    try testing.expect(std.mem.indexOf(u8, try screen.line(a, prompt_row4 - 1), " thinking… (") != null);
-    try testing.expect((try screen.rowOf(a, "❯ hello")) < prompt_row4 - 1);
-    try testing.expectEqual(prompt_row4, screen.y);
+    // ctrl+l: an empty screen, and the prompt at the top of it.
+    from = tui_pty.out.items.len;
+    try tui_pty.send("\x0c");
+    seen = try tui_pty.screen(a, from, "○ 0/128k (0%)", 20);
+    try testing.expectEqual(@as(usize, 1), try seen.promptRow(a));
+
+    // A submit: the echo, the reply so far, a blank row, the status, and
+    // the prompt under that.
+    from = tui_pty.out.items.len;
+    try tui_pty.send("hello\r");
+    seen = try tui_pty.screen(a, from, "line one", 200);
+    const busy = try seen.promptRow(a);
+    for ([_][]const u8{ "❯ hello", "", "line one", "" }, 0..) |want, r| try testing.expectEqualStrings(want, try seen.line(a, r));
+    try testing.expect(std.mem.indexOf(u8, try seen.line(a, 4), " Thinking… (") != null);
+    try testing.expectEqual(@as(usize, 6), busy);
+
+    // Seen live: the footer stayed behind after quitting, under the shell's
+    // own prompt.
+    try tui_pty.expectQuiet(a, 400);
     try tui_pty.finish(a, io);
+    var left = Screen.init();
+    left.feed(tui_pty.out.items);
+    try testing.expectEqual(try left.rowOf(a, "line two") + 1, left.y);
+    for (left.y..24) |r| try testing.expectEqualStrings("", try left.line(a, r));
 }
 
-test "tui: the prompt row is the prompt at every redraw of a long reply, at the bottom margin included; turn end leaves no stale status" {
+test "tui: every frame of a long reply is whole, at the bottom margin included; nothing is left of the status at the end" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
     const io = testing.io;
 
-    // The regression this pins, seen live: a long reply's last chunk was
-    // an EMPTY delta carrying only `finish_reason`. Its render cleared the
-    // live block (status, prompt, bar) and, with nothing to draw, left
-    // the cursor one row too high — so the next status was printed over
-    // the reply's last line and the idle prompt under it, a blank row
-    // between. On a full screen the block's descent also stepped past the
-    // bottom margin, which on some terminals (`CUD` at the last row is a
-    // no-op) put the bar over the prompt.
+    // Seen live: a long reply's last chunk was an EMPTY delta carrying only
+    // `finish_reason`, and the rows under the output were redrawn one row
+    // off: the status over the reply's last line, the prompt under it, a
+    // blank row between. At the bottom of the screen, where a terminal
+    // scrolls, they ended up over each other.
     var mock = try MockLlm.start(io);
     mock.reply = .paired_text;
     defer mock.server.deinit(io);
@@ -4041,177 +4157,206 @@ test "tui: the prompt row is the prompt at every redraw of a long reply, at the 
 
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
     defer tui_pty.abort(io); // a failed expectation must not leak the TUI
-    // Type-ahead through the reply. Each two-line delta redraws the block
-    // from a different row, so over twenty deltas the block visits every
-    // row the screen has, the bottom one included; the keys in between
-    // redraw the prompt row under those very blocks.
+    // Type-ahead through the reply, from before it scrolls until after.
     try tui_pty.send("hello\r");
-    var typed: std.ArrayList(u8) = .empty;
     try tui_pty.expect(a, "r 00", 100);
-    try tui_pty.expect(a, "r 20", 100); // delta 7: the reply is scrolling
-    for ("ab") |k| {
-        try typed.append(a, k);
+    for ("abcde", 1..) |k, n| {
         try tui_pty.send(&.{k});
-        try tui_pty.expect(a, try std.fmt.allocPrint(a, "❯ {s}", .{typed.items}), 20);
+        try tui_pty.expect(a, try std.fmt.allocPrint(a, "❯ {s}", .{"abcde"[0..n]}), 20);
+        try tui_pty.expect(a, try std.fmt.allocPrint(a, "r {d:0>2}", .{n * 6}), 100);
     }
-    try tui_pty.expect(a, "r 32", 200);
-    for ("cde") |k| {
-        try typed.append(a, k);
-        try tui_pty.send(&.{k});
-        try tui_pty.expect(a, try std.fmt.allocPrint(a, "❯ {s}", .{typed.items}), 20);
-    }
-    try tui_pty.expect(a, "r 29", 200);
-    // Clear the type-ahead BEFORE the reply ends: left pending it would
-    // go out as the next prompt the moment the turn ends (that is what
-    // type-ahead is), and the idle screen this test reads would already
-    // be gone. Backspace edits the type-ahead buffer while busy (ctrl-u
-    // is not bound there); each key rewrites the prompt row in place.
-    for (0..5) |_| {
-        try tui_pty.send("\x7f");
-        try tui_pty.expect(a, "\x1b[K❯ ", 20);
-    }
-    try tui_pty.expect(a, "\x1b[K❯ \x1b[3G", 20);
+    // Cleared again before the turn ends: backspace edits the type-ahead
+    // while one runs (ctrl-u is not bound there).
+    try tui_pty.send("\x7f\x7f\x7f\x7f\x7f");
     try tui_pty.expect(a, "r 41", 200);
     try tui_pty.expectQuiet(a, 400);
-    const idle_at = tui_pty.out.items.len; // the capture ends at the idle screen
-    try tui_pty.finish(a, io);
 
-    // Replay the capture and read the screen at every block END and at
-    // the clear that opens the next redraw.
-    //
-    // A block draw ends with the cursor parked on the prompt row: the
-    // bar is written, then `CUU`s bring the cursor back up to the prompt
-    // and `CHA` parks it at the input column. (The prompt's own `CHA`
-    // is NOT the end: the bar follows it.) At that park the screen is
-    // what the user sees between redraws, so that is where the block's
-    // shape is read: the cursor row is the `❯` row, the bar is directly
-    // under it, and while busy the status is directly above it.
-    //
-    // The next redraw opens with `clearLive`: a descent of newlines to
-    // the bottom of the block (while busy; a newline scrolls exactly one
-    // row, `CUD` did not move at the bottom margin — the bug), then
-    // erases upward — `CR`, `EL`, (`CUU`, `CR`, `EL`)* — and must end on
-    // the row the status (or, idle, the prompt) is about to be written
-    // on: the prompt row, less one when a status row was cleared. A
-    // clear that ends anywhere else writes the block over the wrong row.
     var screen = Screen.init();
-    var at_bottom: usize = 0; // blocks sitting in the screen's last rows
-    var descents: usize = 0; // clears that descended under the prompt
-    var checked: usize = 0;
-    const toks = try screen.tokens(a, tui_pty.out.items[0..idle_at]);
-    var i: usize = 0;
-    while (i < toks.items.len) : (i += 1) {
-        const t = toks.items[i];
-        const is_park = Screen.isCsi(t) and std.mem.endsWith(u8, t, "G");
-        const after_up = i > 0 and Screen.isCsi(toks.items[i - 1]) and std.mem.endsWith(u8, toks.items[i - 1], "A");
-        if (!(is_park and after_up)) {
-            screen.feed(t);
-            continue;
+    var fed: usize = 0;
+    var frames: usize = 0;
+    var at_bottom: usize = 0;
+    while (std.mem.indexOfPos(u8, tui_pty.out.items, fed, term.ansi.frame_end)) |end| : (frames += 1) {
+        screen.feed(tui_pty.out.items[fed..end]);
+        fed = end + term.ansi.frame_end.len;
+        const y = try screen.promptRow(a);
+        at_bottom += @intFromBool(y + 3 == 23);
+        // One status row, in its place, or none.
+        if (screen.rowOf(a, "Thinking…")) |r| try testing.expectEqual(y - 2, r) else |_| {}
+        try testing.expect(try screen.count(a, "Thinking…") <= 1);
+        // The reply above is all there, in order, nothing printed over.
+        var last: ?usize = null;
+        for (0..y) |r| {
+            const text = try screen.line(a, r);
+            if (!std.mem.startsWith(u8, text, "r ")) continue;
+            const n = try std.fmt.parseInt(usize, text[2..], 10);
+            if (last) |before| try testing.expectEqual(before + 1, n);
+            last = n;
         }
-        screen.feed(t);
-        // The block as the user sees it.
-        const pr = screen.y;
-        const prompt = try screen.line(a, pr);
-        const below = if (pr + 1 < screen.rows.len) try screen.line(a, pr + 1) else "";
-        const above = if (pr > 0) try screen.line(a, pr - 1) else "";
-        if (std.mem.trimStart(u8, below, " ").len == 0) continue; // no block under it: the exit, or a stray park
-        const has_status = std.mem.indexOf(u8, above, "thinking… (") != null;
-        if (!std.mem.startsWith(u8, prompt, "❯ ") and !std.mem.eql(u8, prompt, "❯")) {
-            std.debug.print("block {d}: the cursor rests on row {d}, which reads {s}; under it: {s}\n", .{ checked + 1, pr, prompt, below });
-            return error.CursorOffPromptRow;
-        }
-        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, below, " "), "ctx")) {
-            std.debug.print("block {d}: row under the prompt reads {s}\n", .{ checked + 1, below });
-            return error.BarNotUnderPrompt;
-        }
-        if (has_status and std.mem.indexOf(u8, above, "thinking") == null) {
-            std.debug.print("block {d}: row above the prompt is neither status nor text: {s}\n", .{ checked + 1, above });
-            return error.BlankAbovePrompt;
-        }
-        // The clear that opens the next redraw of the block. Between the
-        // park and it there may be spinner ticks (`CUU`, rewrite the
-        // status row, `\n`, park: faster than deltas) and keystrokes
-        // (`CR`, `EL`, `❯ …`, park: in place). `clearLive` is told apart
-        // by its shape: an optional descent of newlines, `CR`, `EL`, and
-        // then a climb (`CUU`, `CR`, `EL`)* — a tick climbs FIRST, a
-        // keystroke never climbs. The descent is the newlines directly
-        // before the `CR`.
-        var j = i + 1;
-        var newlines: usize = 0;
-        var found = false;
-        while (j + 1 < toks.items.len) : (j += 1) {
-            const u = toks.items[j];
-            if (std.mem.eql(u8, u, "\n")) {
-                newlines += 1;
-            } else {
-                if (std.mem.eql(u8, u, "\r") and std.mem.eql(u8, toks.items[j + 1], "\x1b[K") and
-                    j + 2 < toks.items.len and Screen.isCsi(toks.items[j + 2]) and std.mem.endsWith(u8, toks.items[j + 2], "A"))
-                {
-                    found = true;
-                    break;
-                }
-                if (!std.mem.eql(u8, u, "\r")) newlines = 0;
-            }
-            screen.feed(u);
-        }
-        if (!found) {
-            i = j - 1; // the exit
-            continue;
-        }
-        if (!has_status) {
-            // The submit: the echoed prompt becomes history and the clear
-            // climbs past the prompt row. Not a redraw of the block.
-            while (j < toks.items.len) : (j += 1) {
-                const u = toks.items[j];
-                const is_erase = std.mem.eql(u8, u, "\r") or std.mem.eql(u8, u, "\x1b[K") or (Screen.isCsi(u) and std.mem.endsWith(u8, u, "A"));
-                if (!is_erase) break;
-                screen.feed(u);
-            }
-            i = j - 1;
-            continue;
-        }
-        // Consume the erase run; where it ends is where the status is
-        // written: the row above the prompt.
-        while (j < toks.items.len) : (j += 1) {
-            const u = toks.items[j];
-            const is_erase = std.mem.eql(u8, u, "\r") or std.mem.eql(u8, u, "\x1b[K") or (Screen.isCsi(u) and std.mem.endsWith(u8, u, "A"));
-            if (!is_erase) break;
-            screen.feed(u);
-        }
-        checked += 1;
-        if (newlines > 0) descents += 1;
-        // A block drawn with its bar on the last row: the bar's trailing
-        // newline scrolls the screen, the cursor parks a row higher than
-        // it would have, and the clear's descent below it runs at the
-        // bottom margin — where `CUD` was a no-op and the next block
-        // landed over the reply (the live bug). Those blocks are the
-        // ones with the status in the screen's last three rows.
-        const scrolled = newlines > 0 and pr + 1 + newlines > screen.rows.len - 1;
-        if (pr + 1 >= screen.rows.len - 2) at_bottom += 1;
-        const want = pr - @intFromBool(has_status) - @intFromBool(scrolled);
-        if (screen.y != want) {
-            std.debug.print("redraw {d}: the clear ends on row {d}, the status row is {d} (prompt {d}, newlines {d}, scrolled {})\n", .{ checked, screen.y, want, pr, newlines, scrolled });
-            return error.ClearEndedOffStatusRow;
-        }
-        i = j - 1;
     }
-    try testing.expect(checked > 10);
-    try testing.expect(descents > 0); // the descent path was exercised
-    try testing.expect(at_bottom > 0); // blocks at the bottom margin were checked
+    try testing.expect(frames > 20);
+    try testing.expect(at_bottom > 10);
+    try testing.expectEqual(try screen.rowOf(a, "r 41") + 3, try screen.promptRow(a));
+    try testing.expectEqual(@as(usize, 0), try screen.count(a, "Thinking"));
+    try tui_pty.finish(a, io);
+}
 
-    // The turn's end, as the screen shows it: the reply's last line is
-    // intact, the idle prompt sits directly under it (no blank row, no
-    // stale `thinking…` left above by an erase that climbed one row too
-    // far), the bar is under the prompt, and the cursor is on the prompt.
-    const last_row = screen.rowOf(a, "r 41") catch {
-        for (0..24) |r| std.debug.print("  {d}: [{s}]\n", .{ r, try screen.line(a, r) });
-        std.debug.print("the reply's last line is not on the idle screen\n", .{});
-        return error.RowNotFound;
+test "tui: a call too tall for the rows below is printed when it starts, and named again if something came between" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .scripted;
+    mock.script = &.{
+        .{ .body = try MockLlm.toolCall(a, "bash", .{ .command = "cat > /dev/null <<'E'\n" ++ comptime times("x\n", 20) ++ "E\nsleep 0.6; echo slept" }) },
+        .{ .body = try MockLlm.toolCall(a, "bash", .{ .command = "sleep 0.6; echo short" }) },
     };
-    try testing.expectEqualStrings("❯", try screen.line(a, last_row + 1));
-    try testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, try screen.line(a, last_row + 2), " "), "ctx"));
-    try testing.expect(std.mem.indexOf(u8, try screen.line(a, last_row - 1), "thinking") == null);
-    try testing.expectEqual(last_row + 1, screen.y);
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io);
+
+    // All of it, while it runs: what is being done is never cut short.
+    try tui_pty.send("go\r");
+    const call = "● Bash cat > /dev/null <<'E'\r\n" ++ comptime times("  x\r\n", 20) ++ "  E\r\n  sleep 0.6; echo slept\r\n";
+    var at = try tui_pty.expectPos(a, 0, call, 60);
+    var seen = try tui_pty.screen(a, at, "Running bash… (", 20);
+    _ = try seen.promptRow(a);
+    try tui_pty.send("!echo side\r");
+    at = try tui_pty.expectPos(a, at + call.len, "❯ !echo side\r\n", 20) + "❯ !echo side".len;
+    at = try tui_pty.expectPos(a, at, "side\r\n", 20);
+    at = try tui_pty.expectPos(a, at, "● Bash cat > /dev/null <<'E' …\r\n│ slept\r\n╰─ ✓ 1 line · 0.6s\r\n", 60);
+
+    // One that fits stays below what is printed meanwhile, and is printed
+    // once.
+    at = try tui_pty.expectPos(a, at, "Running bash… (", 60);
+    const before = tui_pty.out.items.len;
+    try tui_pty.send("!echo again\r");
+    const echo = try tui_pty.expectPos(a, before, "❯ !echo again\r\n", 20);
+    seen = try tui_pty.screen(a, echo + "❯ !echo again".len, "again\r\n", 20);
+    try testing.expectEqual(try seen.promptRow(a) - 4, try seen.rowOf(a, "● Bash sleep 0.6; echo short"));
+    seen = try tui_pty.screen(a, at, "the end", 100);
+    try testing.expectEqual(try seen.rowOf(a, "again") + 2, try seen.rowOf(a, "● Bash sleep 0.6; echo short"));
+    try testing.expectEqual(@as(usize, 1), try seen.count(a, "● Bash sleep 0.6; echo short"));
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+}
+
+extern "c" fn ioctl(fd: std.posix.fd_t, request: c_ulong, ...) c_int;
+
+test "tui: a low window keeps the prompt in sight, the menu too; a new size is drawn in once it has settled" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tui_pty = try PtyTui.spawnSized(a, io, "http://127.0.0.1:1", 10, 80);
+    defer tui_pty.abort(io);
+
+    // Seen live: the twelve rows of the menu pushed the prompt off a screen
+    // of ten. As many as fit, the highlighted one among them.
+    try tui_pty.send("/");
+    for (0..tui.slash_commands.len - 1) |_| try tui_pty.send("\x1b[B");
+    const end = try tui_pty.expectPos(a, try tui_pty.expectPos(a, 0, "● quit", 20), term.ansi.frame_end, 20);
+    var low = ScreenOf(10, 80).init();
+    low.feed(tui_pty.out.items[0..end]);
+    try testing.expectEqualStrings("❯ /", try low.line(a, low.y));
+    try testing.expect(std.mem.startsWith(u8, try low.line(a, low.y + 1), "○ 0/128k"));
+    try testing.expectEqual(@as(usize, 9), try low.rowOf(a, "● quit"));
+    try tui_pty.send("\x1b");
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.send("\x7f");
+
+    // Seen live: lines of a reply were lost while a window was dragged
+    // wider. The terminal moves the rows at once and we hear of it later,
+    // so what is drawn meanwhile lands elsewhere: nothing is, until the
+    // size has settled.
+    const from = tui_pty.out.items.len;
+    for ([_]u16{ 60, 80, 100 }) |cols| {
+        const ws = std.posix.winsize{ .row = 24, .col = cols, .xpixel = 0, .ypixel = 0 };
+        try testing.expectEqual(@as(c_int, 0), ioctl(tui_pty.master, @intCast(std.posix.T.IOCSWINSZ), &ws));
+        try tui_pty.send("x");
+        tui_pty.settle(a, 3);
+        try testing.expectEqual(from, tui_pty.out.items.len);
+    }
+    _ = try tui_pty.expectPos(a, from, "\n" ++ comptime times("─", 99) ++ "\r\n❯ xxx\r\n", 20);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+}
+
+test "tui: the prompt is whole while the model reasons, and after a trim" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .slow_text;
+    mock.first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"First I read the file and see what it is that the failing test wants of it, \"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"then I change it.\\n\\nThat may be\"}}]}\n\n";
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io);
+
+    // Seen live: a key typed while a line of reasoning was being written
+    // erased it, and the prompt was nowhere. A row is printed when it is
+    // full or the line ends; the last one waits for what follows it.
+    try tui_pty.send("\x12go\r"); // ctrl+r: show it
+    const full = "First I read the file and see what it is that the failing test wants of it, then";
+    var seen = try tui_pty.screen(a, 0, "I change it.", 100);
+    _ = try seen.promptRow(a);
+    const from = tui_pty.out.items.len;
+    try tui_pty.send("abc");
+    seen = try tui_pty.screen(a, from, "❯ abc", 20);
+    try testing.expectEqual(try seen.promptRow(a) - 5, try seen.rowOf(a, full[0 .. full.len - 5]));
+    try testing.expectEqual(@as(usize, 0), try seen.count(a, "That may be"));
+    seen = try tui_pty.screen(a, from, "line two", 100);
+    const y = try seen.promptRow(a);
+    const last = try seen.rowOf(a, "line two");
+    for ([_][]const u8{ "I change it.", "", "That may be", "", "line two" }, last - 4..) |want, r| {
+        try testing.expect(std.mem.endsWith(u8, try seen.line(a, r), want));
+    }
+    try testing.expect(y > last);
+    try tui_pty.expectQuiet(a, 400);
+
+    // Seen live: once older turns had been dropped to fit, the prompt and
+    // the footer were gone until the reply began.
+    mock.script = &.{ .{ .body = "" }, .{ .status = "400 Bad Request", .body = "{\"error\":{\"message\":\"This model's maximum context length is 8192 tokens\"}}" } };
+    mock.reply = .scripted;
+    try tui_pty.send("\x15more\r");
+    seen = try tui_pty.screen(a, from, "[context] omitted 1 earlier turn(s)", 100);
+    _ = try seen.promptRow(a);
+    _ = try tui_pty.expectPos(a, from, "the end", 100);
+    try tui_pty.expectQuiet(a, 400);
+    try tui_pty.finish(a, io);
+}
+
+test "tui: piped in, a line waits for the !command before it" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    var env = procMap(a);
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{home.sub_path}));
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("ZIGHARNESS_BASE_URL", "http://127.0.0.1:1");
+    try env.put("ZIGHARNESS_API_KEY", "k");
+    // Seen live: the second was refused because the first still ran, and the
+    // end of the input stopped that one before it had printed anything.
+    const r = try std.process.run(a, io, .{ .argv = &.{ "/bin/sh", "-c", "printf '!sleep 0.3; echo one\\n!sleep 0.3; echo two\\n' | \"$0\" tui", try harnessBin(a) }, .environ_map = &env });
+    try testing.expect(r.term.success());
+    try testing.expect(std.mem.endsWith(u8, r.stdout, "\n\n❯ !sleep 0.3; echo one\none\n\n❯ !sleep 0.3; echo two\ntwo\n"));
+    // Nothing is drawn where there is no terminal.
+    try testing.expect(std.mem.indexOfScalar(u8, r.stdout, 0x1b) == null);
 }
 
 test "tui: a failed render waits for the agent thread before returning" {
