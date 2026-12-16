@@ -21,6 +21,7 @@ const agent = @import("agent.zig");
 const env_mod = @import("env.zig");
 const term = @import("term.zig");
 const tui = @import("tui.zig");
+const card = @import("card.zig");
 const mcp = @import("mcp.zig");
 
 const writeOut = term.writeOut;
@@ -239,12 +240,27 @@ const CliSink = struct {
     alloc: std.mem.Allocator,
     session: u64,
     show_reasoning: bool = false,
-    /// Markdown renderer for the reply in flight. Piped output gets no
-    /// colour, so this only shapes blocks (fence bars, list markers).
+    /// Markdown renderer for the reply in flight; null when the output is
+    /// not a terminal. No colour here, so it only shapes blocks (fence
+    /// bars, list markers).
     md: ?*markdown.Stream = null,
+    /// The message in flight had text, whose last line may still be open.
+    in_text: bool = false,
+    /// A tool call was the last thing printed: a blank line goes before
+    /// what follows it.
+    after_card: bool = false,
 
     fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
         const self: *CliSink = @ptrCast(@alignCast(ctx));
+        const prints = switch (ev) {
+            .text, .interrupted, .conventions, .trimmed, .failed => true,
+            .reasoning => self.show_reasoning,
+            else => false,
+        };
+        if (prints and self.after_card) {
+            self.after_card = false;
+            try writeOut(self.io, "\n");
+        }
         if (self.md) |md| switch (ev) {
             .text => |t| {
                 const out = try md.feed(t);
@@ -278,20 +294,28 @@ const CliSink = struct {
                 try writeOut(self.io, p);
                 try writeOut(self.io, "\n");
             },
-            .text => |t| try writeOut(self.io, t),
-            .text_end => try writeOut(self.io, "\n"),
-            .tool_start => |e| {
-                try self.print("[tool {f}]\n", .{term.visible(e.name)});
-                // A code block like the TUI's; with no renderer (piped
-                // output) the default style draws the bars as plain text.
-                const style: markdown.Style = if (self.md) |m| m.style else .{};
-                const block = try markdown.codeBlock(self.alloc, style, e.display);
-                if (block.len > 0) try writeOut(self.io, block);
+            .text => |t| {
+                self.in_text = true;
+                try writeOut(self.io, t);
             },
-            .tool_end => |e| {
-                // The summary is a first line without its newline: add one,
-                // or the next tool's label is glued onto the failure.
-                if (e.failed) try self.print("[tool {f}] failed: {f}\n", .{ term.visible(e.name), term.visible(e.summary) });
+            .text_end => {
+                if (self.in_text) try writeOut(self.io, "\n");
+                self.in_text = false;
+            },
+            .tool_start, .tool_end => {
+                var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                defer scratch.deinit();
+                // Wrapped for a terminal only: in a file a line is a line.
+                const cols = if (self.md != null) term.terminalWidth() else null;
+                switch (ev) {
+                    .tool_start => |e| {
+                        try writeOut(self.io, "\n");
+                        try writeOut(self.io, try card.call(scratch.allocator(), .{}, cols, .running, e.name, e.shown));
+                    },
+                    .tool_end => |e| try writeOut(self.io, try card.result(scratch.allocator(), .{}, cols, e)),
+                    else => unreachable,
+                }
+                self.after_card = true;
             },
             .status => |s| std.debug.print("llm: {f}\n", .{term.visible(s)}),
             .persisted => {},

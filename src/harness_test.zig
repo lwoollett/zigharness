@@ -399,7 +399,6 @@ test "visible: control characters are spelled out, text and line ends are left a
     // The renderer adds its own codes; the text's are spelled out, inside
     // a code block and out, and CRLF text has no stray CR.
     const style = markdown.Style{ .code = "<c>", .reset = "<r>" };
-    try testing.expectEqualStrings("│<r>\n│ <c>echo a^Mecho b<r>\n│ <c>c<r>\n│<r>\n", try markdown.codeBlock(a, style, "echo a\recho b\r\nc"));
     try testing.expectEqualStrings("x^[[2J <c>y^[]0;z^G<r>\n\n│<r>\n│ <c>  ^[c<r>\n│<r>\n", try markdown.render(a, style, "x\x1b[2J `y\x1b]0;z\x07`\r\n```\r\n  \x1bc\r\n```\r\n"));
 }
 
@@ -441,9 +440,9 @@ test "tui: escape codes in what a model sends are shown, not obeyed" {
     for ([_][]const u8{
         "^[[97;41mreason",
         "^[[97;41mtext",
-        "[tool ^[[97;41mname]",
-        "key: one^M^[[97;41mvalue",
-        "↳ failed: Cannot read ^[[97;41mpath",
+        "● ^[[97;41mname key: one^M^[[97;41mvalue",
+        "● Read ^[[97;41mpath",
+        "✗ Cannot read ^[[97;41mpath",
     }) |shown| at = try tui_pty.expectPos(a, at, shown, 1);
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "\x1b[97;41m") == null);
     try tui_pty.finish(a, io);
@@ -768,6 +767,44 @@ test "windowing counts code points and follows the cursor" {
     try testing.expectEqualStrings("a", term.cutColumns("a\xc2\xb7bc", 1));
     try testing.expectEqualStrings("", term.cutColumns("abc", 0));
     try testing.expectEqualStrings("abc", term.cutColumns("abc", 99));
+    // Half of a wide character does not fit.
+    try testing.expectEqualStrings("a日", term.cutColumns("a日本", 4));
+}
+
+test "columns: wide characters are two, marks none, colour codes none" {
+    for ([_]struct { usize, []const u8 }{
+        .{ 0, "" },
+        .{ 5, "a ❯─●" },
+        .{ 4, "日本" },
+        .{ 2, "✅" },
+        .{ 1, "✓" },
+        .{ 1, "e\u{301}" },
+        .{ 2, "❤\u{FE0F}" }, // a narrow sign asked to be a picture
+        .{ 3, "\x1b[38;5;214mabc\x1b[0m" },
+        .{ 3, "a\x80\x81" }, // not UTF-8: a column for each byte
+        .{ 6, "\x80\x80\x80\x80\x80\x80" },
+    }) |c| try testing.expectEqual(c[0], term.columns(c[1]));
+}
+
+test "Wrap: rows break at a space where there is one, whole characters only" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { usize, []const u8, []const u8 }{
+        .{ 10, "", "" },
+        .{ 10, "0123456789", "0123456789" },
+        .{ 10, "0123456789 ab", "0123456789|ab" },
+        .{ 10, "run zig build now", "run zig|build now" },
+        // A space too early to break at: the long word starts here.
+        .{ 10, "a https://example.com", "a https://|example.co|m" },
+        .{ 3, "日本語", "日|本|語" },
+        .{ 0, "ab", "a|b" },
+    }) |c| {
+        var got: std.ArrayList([]const u8) = .empty;
+        var wrap = term.Wrap.init(c[1]);
+        while (wrap.next(c[0])) |row| try got.append(a, row);
+        try testing.expectEqualStrings(c[2], try std.mem.join(a, "|", got.items));
+    }
 }
 
 test "KeyDecoder: tab is its own key, not ctrl-i" {
@@ -1215,6 +1252,69 @@ test "a cloned repo's .env neither starts a program nor receives the API key" {
     try testing.expect(std.mem.indexOf(u8, list.stdout, "project-model") != null);
 }
 
+test "run: what a tool did is on screen, not only what it was asked; piped, a row is a line" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .scripted;
+    const long = "# " ++ comptime times("a long command ", 12);
+    mock.script = &.{
+        .{ .body = try MockLlm.toolCall(a, "write", .{ .path = "n.txt", .content = "a\nb\n" }) },
+        .{ .body = try MockLlm.toolCall(a, "edit", .{ .path = "n.txt", .oldText = "a\nb\n", .newText = "a\nc\n" }) },
+        // Reasoning that isn't shown leaves no blank line of its own.
+        .{ .body = try std.mem.concat(a, u8, &.{ "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hm\"}}]}\n\n", try MockLlm.toolCall(a, "bash", .{ .command = "cat n.txt; exit 3 " ++ long }) }) },
+    };
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), ".zig-cache/tmp", &tmp.sub_path });
+    var env = procMap(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("ZIGHARNESS_BASE_URL", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    try env.put("ZIGHARNESS_API_KEY", "k");
+    const r = try std.process.run(a, io, .{ .argv = &.{ try harnessBin(a), "run", "hi" }, .cwd = .{ .path = home }, .environ_map = &env });
+    // The times vary.
+    var text: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    while (lines.next()) |line| {
+        const end = if (std.mem.startsWith(u8, line, "╰─")) std.mem.lastIndexOf(u8, line, " · ").? else line.len;
+        try text.print(a, "{s}\n", .{line[0..end]});
+    }
+    // A successful command printed nothing but its own text before, so its
+    // output was never seen; an edit was the old text, then the new one.
+    try testing.expectEqualStrings(
+        \\> hi
+        \\
+        \\● Write n.txt
+        \\│ a
+        \\│ b
+        \\╰─ ✓ 2 lines
+        \\
+        \\● Edit n.txt
+        \\│   a
+        \\│ - b
+        \\│ + c
+        \\╰─ ✓ +1 −1
+        \\
+    ++ "\n● Bash cat n.txt; exit 3 " ++ long ++ "\n" ++
+        \\│ a
+        \\│ c
+        \\╰─ ✗ exited with code 3
+        \\
+        \\the end
+        \\
+        \\
+    , text.items);
+}
+
 // ---- agent.zig: steering (/btw) and the turn limit
 
 const RecordingSink = struct {
@@ -1339,39 +1439,29 @@ test "steering: an empty note is ignored; the queue is safe to push after a drai
     try testing.expectEqual(@as(usize, 0), sink.count(.steered));
 }
 
-test "toolDisplay: the human-readable content, not the JSON envelope; newlines intact" {
+test "toolDisplay: what a call is about, for a person, not its JSON" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
-
-    // bash: the command as written, a heredoc keeps all its lines. The
-    // timeout arg is ms and displays in seconds.
-    const sh = agent.toolDisplay(a, "bash", "{\"command\":\"cat <<'EOF'\\nhello\\nEOF\",\"timeout\":30000}");
-    try testing.expectEqualStrings("cat <<'EOF'\nhello\nEOF\n# timeout 30s", sh);
-    const frac = agent.toolDisplay(a, "bash", "{\"command\":\"ls\",\"timeout\":1500}");
-    try testing.expectEqualStrings("ls\n# timeout 1.500s", frac);
-
-    // read: path, plus the window when paged.
-    try testing.expectEqualStrings("src/main.zig", agent.toolDisplay(a, "read", "{\"path\":\"src/main.zig\"}"));
-    try testing.expectEqualStrings("src/main.zig   offset 10 · limit 5", agent.toolDisplay(a, "read", "{\"path\":\"src/main.zig\",\"offset\":10,\"limit\":5}"));
-
-    // edit: path then a diff-shaped old/new, multi-line texts intact.
-    const ed = agent.toolDisplay(a, "edit", "{\"path\":\"a.zig\",\"oldText\":\"x\\n\",\"newText\":\"y\\n  z\"}");
-    try testing.expectEqualStrings("a.zig\n--- old\nx\n+++ new\ny\n  z", ed);
-    // Only ONE trailing newline is dropped: a genuinely blank last line stays.
-    const blank = agent.toolDisplay(a, "edit", "{\"path\":\"a.zig\",\"oldText\":\"x\\n\\n\",\"newText\":\"y\"}");
-    try testing.expectEqualStrings("a.zig\n--- old\nx\n\n+++ new\ny", blank);
-
-    // write: path then the content.
-    const wr = agent.toolDisplay(a, "write", "{\"path\":\"n.txt\",\"content\":\"a\\nb\\n\"}");
-    try testing.expectEqualStrings("n.txt\na\nb\n", wr);
-
-    // Unknown / MCP tool: key: value lines, numbers bare, objects as JSON.
-    const other = agent.toolDisplay(a, "srv__find", "{\"q\":\"x\",\"n\":3,\"opts\":{\"deep\":true}}");
-    try testing.expectEqualStrings("q: x\nn: 3\nopts: {\"deep\":true}", other);
-
-    // Unparseable arguments: the raw bytes, never a crash.
-    try testing.expectEqualStrings("{nope", agent.toolDisplay(a, "bash", "{nope"));
+    const Case = struct { []const u8, []const u8, agent.Shown };
+    for ([_]Case{
+        // The command as written: a heredoc keeps all its lines. The time
+        // limit arrives in milliseconds.
+        .{ "bash", "{\"command\":\"cat <<'EOF'\\nhello\\nEOF\",\"timeout\":30000}", .{ .what = "cat <<'EOF'\nhello\nEOF", .note = "timeout 30s" } },
+        .{ "bash", "{\"command\":\"ls\",\"timeout\":\"1500\"}", .{ .what = "ls", .note = "timeout 1.500s" } },
+        // Which lines of a file, not how many to skip.
+        .{ "read", "{\"path\":\"src/main.zig\"}", .{ .what = "src/main.zig" } },
+        .{ "read", "{\"path\":\"m\",\"offset\":10,\"limit\":5}", .{ .what = "m", .note = "lines 10–14" } },
+        .{ "read", "{\"path\":\"m\",\"offset\":10}", .{ .what = "m", .note = "from line 10" } },
+        .{ "read", "{\"path\":\"m\",\"offset\":10,\"limit\":1}", .{ .what = "m", .note = "line 10" } },
+        .{ "read", "{\"path\":\"m\",\"offset\":-4}", .{ .what = "m" } },
+        .{ "edit", "{\"path\":\"a.zig\",\"oldText\":\"x\\n\",\"newText\":\"y\\n  z\"}", .{ .what = "a.zig", .old = "x\n", .new = "y\n  z" } },
+        .{ "write", "{\"path\":\"n.txt\",\"content\":\"a\\nb\\n\"}", .{ .what = "n.txt", .new = "a\nb\n" } },
+        // Any other tool: key: value lines, numbers bare, objects as JSON.
+        .{ "srv__find", "{\"q\":\"x\",\"n\":3,\"opts\":{\"deep\":true}}", .{ .what = "q: x\nn: 3\nopts: {\"deep\":true}" } },
+        // Arguments that do not parse are shown as they came.
+        .{ "bash", "{nope", .{ .what = "{nope" } },
+    }) |c| try testing.expectEqualDeep(c[2], agent.toolDisplay(a, c[0], c[1]));
 }
 
 // ---- agent.zig: project conventions (AGENTS.md)
@@ -2865,8 +2955,8 @@ test "tui: the spinner survives a tool call — the block redraws under the outp
     var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
     defer tui_pty.abort(io); // a failed expectation must not leak the TUI
     try tui_pty.send("go\r");
-    try tui_pty.expect(a, "[tool bash]", 100);
-    const tool_at = try tui_pty.expectPos(a, 0, "sleep 0.15", 100);
+    const tool_at = try tui_pty.expectPos(a, 0, "● Bash sleep 0.15", 100);
+    _ = try tui_pty.expectPos(a, tool_at, "╰─ ✓ no output · 0.1", 40);
 
     // Let several round-trips pass (~2 s: each is a 150 ms sleep plus
     // a request). Before the fix the busy block was cleared by the
@@ -3647,6 +3737,13 @@ const MockLlm = struct {
     const text_done = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
         "data: [DONE]\n\n";
     const pause_ms: i64 = 1500;
+
+    /// The answer that calls one tool, for `script`.
+    fn toolCall(a: std.mem.Allocator, name: []const u8, args: anytype) ![]const u8 {
+        const arguments = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(args, .{})});
+        const chunk_json = .{ .choices = .{.{ .index = 0, .delta = .{ .tool_calls = .{.{ .index = 0, .id = "call_1", .type = "function", .function = .{ .name = name, .arguments = arguments } }} }, .finish_reason = "tool_calls" }} };
+        return std.fmt.allocPrint(a, "data: {f}\n\ndata: [DONE]\n\n", .{std.json.fmt(chunk_json, .{})});
+    }
 
     fn start(io: std.Io) !MockLlm {
         var port: u16 = 41000;

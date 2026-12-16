@@ -594,7 +594,8 @@ fn reapIfExited(child: *std.process.Child) ?std.process.Child.Term {
     return std.Io.Threaded.statusToTerm(@bitCast(status));
 }
 
-fn nowMs(io: std.Io) i64 {
+/// For durations: it never jumps, as the time of day can.
+pub fn nowMs(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 

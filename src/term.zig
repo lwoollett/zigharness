@@ -411,17 +411,104 @@ pub fn writeWindowed(w: *std.Io.Writer, buf: []const u8, start_col: usize, max_c
     return written;
 }
 
-/// The first `max_cols` code points of `buf` (a prefix that fits a
-/// column budget without splitting a code point).
+/// The start of `buf` that fits in `max_cols` columns, whole characters
+/// only.
 pub fn cutColumns(buf: []const u8, max_cols: usize) []const u8 {
     var i: usize = 0;
     var col: usize = 0;
-    while (i < buf.len and col < max_cols) {
-        i = nextStart(buf, i);
-        col += 1;
+    while (i < buf.len) {
+        const end = nextStart(buf, i);
+        col += charColumns(buf[i..end]);
+        if (col > max_cols) break;
+        i = end;
     }
     return buf[0..i];
 }
+
+// ---- columns and rows ---------------------------------------------------
+
+/// Characters two columns wide: East Asian scripts, and the emoji that are
+/// drawn as pictures without being asked to.
+const wide = [_][2]u21{
+    .{ 0x1100, 0x115F },   .{ 0x231A, 0x231B },   .{ 0x2329, 0x232A },   .{ 0x23E9, 0x23EC },   .{ 0x23F0, 0x23F0 },   .{ 0x23F3, 0x23F3 },
+    .{ 0x25FD, 0x25FE },   .{ 0x2614, 0x2615 },   .{ 0x2648, 0x2653 },   .{ 0x267F, 0x267F },   .{ 0x2693, 0x2693 },   .{ 0x26A1, 0x26A1 },
+    .{ 0x26AA, 0x26AB },   .{ 0x26BD, 0x26BE },   .{ 0x26C4, 0x26C5 },   .{ 0x26CE, 0x26CE },   .{ 0x26D4, 0x26D4 },   .{ 0x26EA, 0x26EA },
+    .{ 0x26F2, 0x26F3 },   .{ 0x26F5, 0x26F5 },   .{ 0x26FA, 0x26FA },   .{ 0x26FD, 0x26FD },   .{ 0x2705, 0x2705 },   .{ 0x270A, 0x270B },
+    .{ 0x2728, 0x2728 },   .{ 0x274C, 0x274C },   .{ 0x274E, 0x274E },   .{ 0x2753, 0x2755 },   .{ 0x2757, 0x2757 },   .{ 0x2795, 0x2797 },
+    .{ 0x27B0, 0x27B0 },   .{ 0x27BF, 0x27BF },   .{ 0x2B1B, 0x2B1C },   .{ 0x2B50, 0x2B50 },   .{ 0x2B55, 0x2B55 },   .{ 0x2E80, 0x303E },
+    .{ 0x3041, 0xA4CF },   .{ 0xA960, 0xA97F },   .{ 0xAC00, 0xD7A3 },   .{ 0xF900, 0xFAFF },   .{ 0xFE10, 0xFE19 },   .{ 0xFE30, 0xFE6F },
+    .{ 0xFF00, 0xFF60 },   .{ 0xFFE0, 0xFFE6 },   .{ 0x1F004, 0x1F004 }, .{ 0x1F0CF, 0x1F0CF }, .{ 0x1F18E, 0x1F18E }, .{ 0x1F191, 0x1F19A },
+    .{ 0x1F1E6, 0x1FAFF }, .{ 0x20000, 0x3FFFD },
+};
+
+/// Marks drawn over the character before them, and joiners: no column.
+const zero = [_][2]u21{
+    .{ 0x0300, 0x036F }, .{ 0x1AB0, 0x1AFF }, .{ 0x1DC0, 0x1DFF }, .{ 0x200B, 0x200F },
+    .{ 0x20D0, 0x20FF }, .{ 0xFE00, 0xFE0E }, .{ 0xFE20, 0xFE2F }, .{ 0xE0100, 0xE01EF },
+};
+
+/// Columns one character takes on the terminal. Where terminals differ
+/// (emoji made of several characters) this is the larger count: a row cut
+/// a little early does no harm, while one that is longer than it was said
+/// to be wraps, and pushes out of place whatever is drawn below it.
+fn charColumns(char: []const u8) usize {
+    if (char.len == 1) return 1;
+    if (!std.unicode.utf8ValidateSlice(char)) return char.len;
+    const c = std.unicode.utf8Decode(char) catch unreachable;
+    for (zero) |r| if (c >= r[0] and c <= r[1]) return 0;
+    for (wide) |r| if (c >= r[0] and c <= r[1]) return 2;
+    return 1;
+}
+
+/// Columns `text` takes on one row. Colour codes take none.
+pub fn columns(text: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            i = (std.mem.indexOfScalarPos(u8, text, i, 'm') orelse text.len - 1) + 1;
+            continue;
+        }
+        const end = nextStart(text, i);
+        n += charColumns(text[i..end]);
+        i = end;
+    }
+    return n;
+}
+
+/// A line cut into rows, at a space where there is one in the row's second
+/// half and anywhere otherwise. The space itself is left out.
+pub const Wrap = struct {
+    rest: ?[]const u8,
+
+    pub fn init(line: []const u8) Wrap {
+        return .{ .rest = line };
+    }
+
+    /// The next row, at most `cols` columns of it. An empty line is one
+    /// empty row.
+    pub fn next(self: *Wrap, cols: usize) ?[]const u8 {
+        const line = self.rest orelse return null;
+        var i: usize = 0;
+        var col: usize = 0;
+        var space: ?usize = null;
+        while (i < line.len) {
+            const end = nextStart(line, i);
+            const n = charColumns(line[i..end]);
+            // At least one character a row, however narrow: it has to end.
+            if (i > 0 and col + n > cols) {
+                const cut = if (line[i] == ' ') i else space orelse i;
+                self.rest = line[if (line[cut] == ' ') cut + 1 else cut..];
+                return line[0..cut];
+            }
+            if (line[i] == ' ' and col >= cols / 2) space = i;
+            col += n;
+            i = end;
+        }
+        self.rest = null;
+        return line;
+    }
+};
 
 // ---- terminal mode ------------------------------------------------------
 

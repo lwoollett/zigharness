@@ -519,8 +519,9 @@ pub const Event = union(enum) {
     text: []const u8,
     /// The assistant message is complete (final answer, or tool calls follow).
     text_end: void,
-    tool_start: struct { name: []const u8, summary: []const u8, display: []const u8 },
-    tool_end: struct { name: []const u8, summary: []const u8, failed: bool },
+    tool_start: struct { name: []const u8, shown: Shown },
+    /// `text` is what the model gets to read; `ms` is how long it took.
+    tool_end: struct { name: []const u8, shown: Shown, text: []const u8, failed: bool, ms: i64 },
     /// Progress for a busy indicator: "thinking…", "retry 2/8", "bash".
     status: []const u8,
     /// A turn was persisted; `turns` is the session's new turn count.
@@ -728,15 +729,17 @@ pub fn runTurn(t: Turn) !void {
                 return;
             }
             const name = try alloc.dupe(u8, call.name);
+            const shown = toolDisplay(alloc, name, call.arguments_json);
             try activateConventions(&t, call);
-            try t.sink.emit(t.sink.ctx, .{ .tool_start = .{ .name = name, .summary = brief(call.arguments_json), .display = toolDisplay(alloc, name, call.arguments_json) } });
+            try t.sink.emit(t.sink.ctx, .{ .tool_start = .{ .name = name, .shown = shown } });
+            const started = tools.nowMs(t.io);
             const res = if (std.mem.eql(u8, name, "trim"))
                 trim(&t, tctx, resArgs(call.arguments_json))
             else if (t.mcp_servers.dispatch(alloc, name, resArgs(call.arguments_json))) |r|
                 r
             else
                 tools.dispatch(tctx, name, resArgs(call.arguments_json));
-            try t.sink.emit(t.sink.ctx, .{ .tool_end = .{ .name = name, .summary = firstLine(res.text), .failed = res.failed } });
+            try t.sink.emit(t.sink.ctx, .{ .tool_end = .{ .name = name, .shown = shown, .text = res.text, .failed = res.failed, .ms = tools.nowMs(t.io) - started } });
             const m = model.Message{
                 .role = .tool,
                 .content = res.text,
@@ -958,69 +961,35 @@ fn resArgs(arguments_json: []const u8) []const u8 {
     return if (arguments_json.len == 0) "{}" else arguments_json;
 }
 
-/// First line of a tool result, capped: what a busy indicator can show.
-fn firstLine(text: []const u8) []const u8 {
-    const end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
-    return text[0..@min(end, 400)];
-}
+/// What a tool call is about, for a person to read rather than as JSON.
+pub const Shown = struct {
+    /// The command, the path, or `key: value` lines; line ends and
+    /// indentation as they are.
+    what: []const u8,
+    /// An aside to it: a time limit, or which lines of a file.
+    note: []const u8 = "",
+    /// `edit`: the text it takes out.
+    old: []const u8 = "",
+    /// `edit` and `write`: the text it puts in.
+    new: []const u8 = "",
+};
 
-/// Tool arguments, capped, for a one-line "about to run" display.
-fn brief(arguments_json: []const u8) []const u8 {
-    return arguments_json[0..@min(arguments_json.len, 120)];
-}
-
-/// What a tool call is about, as text a human reads rather than JSON:
-/// the command for `bash`, the path (and line window) for `read`, the
-/// path with old/new texts for `edit`, the path with content for
-/// `write`. Anything else shows `key: value` lines. The result keeps
-/// its newlines and indentation, so a UI can show it in a code block
-/// that is exactly as tall as the content needs. Never null; falls
-/// back to the raw arguments when they do not parse.
-pub fn toolDisplay(alloc: std.mem.Allocator, name: []const u8, arguments_json: []const u8) []const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, resArgs(arguments_json), .{}) catch
-        return brief(arguments_json);
-    if (parsed != .object) return brief(arguments_json);
+/// `Shown` for a call. Never fails: arguments that do not parse are shown
+/// as they came, capped.
+pub fn toolDisplay(alloc: std.mem.Allocator, name: []const u8, arguments_json: []const u8) Shown {
+    const raw = Shown{ .what = arguments_json[0..@min(arguments_json.len, 120)] };
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, resArgs(arguments_json), .{}) catch return raw;
+    if (parsed != .object) return raw;
     const obj = parsed.object;
     const eql = std.mem.eql;
     if (eql(u8, name, "bash")) {
-        if (argString(obj, "command")) |c| {
-            if (scalar(alloc, obj, "timeout")) |t| {
-                // The arg is milliseconds; show seconds (the tool schema
-                // documents ms, but `timeout 5000s` in a summary reads as
-                // five thousand seconds).
-                const ms = std.fmt.parseInt(i64, t, 10) catch {
-                    return std.fmt.allocPrint(alloc, "{s}\n# timeout {s}ms", .{ c, t }) catch c;
-                };
-                if (@rem(ms, 1000) == 0) {
-                    return std.fmt.allocPrint(alloc, "{s}\n# timeout {d}s", .{ c, @divTrunc(ms, 1000) }) catch c;
-                }
-                const whole = @divTrunc(ms, 1000);
-                var frac_buf: [4]u8 = undefined;
-                const frac = std.fmt.bufPrint(&frac_buf, "{d:0>3}", .{@as(u32, @intCast(@mod(ms, 1000)))}) catch "000";
-                return std.fmt.allocPrint(alloc, "{s}\n# timeout {d}.{s}s", .{ c, whole, frac }) catch c;
-            }
-            return c;
-        }
+        if (argString(obj, "command")) |c| return .{ .what = c, .note = timeLimit(alloc, scalar(alloc, obj, "timeout")) };
     } else if (eql(u8, name, "read")) {
-        if (argString(obj, "path")) |p| {
-            const off = scalar(alloc, obj, "offset");
-            const lim = scalar(alloc, obj, "limit");
-            if (off != null or lim != null) {
-                return std.fmt.allocPrint(alloc, "{s}   offset {s} · limit {s}", .{ p, off orelse "-", lim orelse "-" }) catch p;
-            }
-            return p;
-        }
+        if (argString(obj, "path")) |p| return .{ .what = p, .note = lineRange(alloc, scalar(alloc, obj, "offset"), scalar(alloc, obj, "limit")) };
     } else if (eql(u8, name, "edit")) {
-        const path = argString(obj, "path") orelse "";
-        // One trailing newline ends a text; it is not an extra blank line
-        // in the display (oldText "x\n" is one line, not two).
-        const old = dropTrailingNewline(argString(obj, "oldText") orelse "");
-        const new = dropTrailingNewline(argString(obj, "newText") orelse "");
-        return std.fmt.allocPrint(alloc, "{s}\n--- old\n{s}\n+++ new\n{s}", .{ path, old, new }) catch brief(arguments_json);
+        return .{ .what = argString(obj, "path") orelse "", .old = argString(obj, "oldText") orelse "", .new = argString(obj, "newText") orelse "" };
     } else if (eql(u8, name, "write")) {
-        const path = argString(obj, "path") orelse "";
-        const content = argString(obj, "content") orelse "";
-        return std.fmt.allocPrint(alloc, "{s}\n{s}", .{ path, content }) catch brief(arguments_json);
+        return .{ .what = argString(obj, "path") orelse "", .new = argString(obj, "content") orelse "" };
     }
     // Everything else (trim, MCP tools): key: value lines.
     var w: std.Io.Writer.Allocating = .init(alloc);
@@ -1030,11 +999,30 @@ pub fn toolDisplay(alloc: std.mem.Allocator, name: []const u8, arguments_json: [
         writeValue(&w.writer, e.value_ptr.*) catch break;
         w.writer.writeAll("\n") catch break;
     }
-    return std.mem.trimEnd(u8, w.written(), "\n");
+    return .{ .what = std.mem.trimEnd(u8, w.written(), "\n") };
 }
 
-fn dropTrailingNewline(s: []const u8) []const u8 {
-    return if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s;
+/// The argument is in milliseconds. Shown in seconds, as a person counts.
+fn timeLimit(alloc: std.mem.Allocator, timeout: ?[]const u8) []const u8 {
+    const ms = std.fmt.parseInt(u64, timeout orelse return "", 10) catch return "";
+    const text = if (ms % 1000 == 0)
+        std.fmt.allocPrint(alloc, "timeout {d}s", .{ms / 1000})
+    else
+        std.fmt.allocPrint(alloc, "timeout {d}.{d:0>3}s", .{ ms / 1000, ms % 1000 });
+    return text catch "";
+}
+
+/// `offset` and `limit` as the lines they come to.
+fn lineRange(alloc: std.mem.Allocator, offset: ?[]const u8, limit: ?[]const u8) []const u8 {
+    if (offset == null and limit == null) return "";
+    const first = std.fmt.parseInt(u32, offset orelse "1", 10) catch return "";
+    const n = std.fmt.parseInt(u32, limit orelse
+        return std.fmt.allocPrint(alloc, "from line {d}", .{first}) catch "", 10) catch return "";
+    const text = if (n == 1)
+        std.fmt.allocPrint(alloc, "line {d}", .{first})
+    else
+        std.fmt.allocPrint(alloc, "lines {d}–{d}", .{ first, @as(u64, first) + n -| 1 });
+    return text catch "";
 }
 
 /// A string or number field as display text: the model may send a

@@ -15,6 +15,7 @@ const agent = @import("agent.zig");
 const term = @import("term.zig");
 const mcp = @import("mcp.zig");
 const markdown = @import("markdown.zig");
+const card = @import("card.zig");
 
 const Key = term.Key;
 const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
@@ -23,9 +24,6 @@ const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", 
 /// heading, so a prompt never reads as a title. Used by the echoed
 /// prompt, the live input chevron and the /btw echo alike.
 const user_color = term.ansi.bold ++ "\x1b[96m";
-
-/// The tool-call label colour, apart from both user and heading.
-const tool_color = term.ansi.bold ++ "\x1b[33m";
 
 // ---- slash-command picker ------------------------------------------------
 
@@ -338,6 +336,10 @@ const ShellWorker = struct {
 /// flows).
 pub const shell_max_output_bytes: usize = 4 * 1024 * 1024;
 
+/// What was printed last. Two different things get a blank line between
+/// them, and so do two calls or two prompts.
+const Printed = enum { nothing, note, prompt, shell, reasoning, card, reply };
+
 const Ui = struct {
     io: std.Io,
     session_alloc: std.mem.Allocator,
@@ -375,6 +377,7 @@ const Ui = struct {
     /// prompt, bar; the cursor rests on the prompt row.
     live: usize = 0,
     status: []const u8 = "thinking…",
+    printed: Printed = .nothing,
     /// The status row as last drawn; a tick that changes neither the
     /// spinner frame nor the elapsed second rewrites nothing.
     frame: usize = 0,
@@ -420,6 +423,11 @@ const Ui = struct {
 
     fn paint(self: *Ui, code: []const u8) []const u8 {
         return if (self.colors) code else "";
+    }
+
+    /// The width to wrap at; null when no terminal shows the output.
+    fn cardWidth(self: *Ui) ?usize {
+        return if (self.tty_out) term.terminalWidth() orelse 80 else null;
     }
 
     // ---- output
@@ -471,14 +479,26 @@ const Ui = struct {
     fn releaseHeld(self: *Ui) !void {
         const out = try self.md.finish();
         defer self.ui_alloc.free(out);
-        if (out.len > 0) try term.writeOut(self.io, out);
+        if (out.len > 0) {
+            try self.begin(.reply);
+            try term.writeOut(self.io, out);
+        }
         self.streaming = false;
         self.reasoning_shown = false;
     }
 
+    /// Before printing: the live block out of the way, and a blank line
+    /// where one is due.
+    fn begin(self: *Ui, what: Printed) !void {
+        try self.clearLive();
+        const more = self.printed == what and what != .prompt and what != .card;
+        if (self.printed != .nothing and !more) try term.writeOut(self.io, "\n");
+        self.printed = what;
+    }
+
     /// A fixed line that scrolls into the transcript.
     fn line(self: *Ui, comptime fmt: []const u8, args: anytype) !void {
-        try self.clearLive();
+        try self.begin(.note);
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         try aw.writer.print(fmt, args);
@@ -822,6 +842,7 @@ const Ui = struct {
                 // missing (a bare blank row where they were) until the
                 // next event, and that draw landed one row too low.
                 if (out.len > 0) {
+                    try self.begin(.reply);
                     try term.writeOut(self.io, out);
                 }
                 if (self.tty_out) try self.drawStatus();
@@ -841,6 +862,7 @@ const Ui = struct {
                 const out = try self.md.finish();
                 defer self.ui_alloc.free(out);
                 if (out.len > 0) {
+                    try self.begin(.reply);
                     try term.writeOut(self.io, out);
                 } else if (self.reasoning_shown) {
                     try term.writeOut(self.io, "\n");
@@ -861,26 +883,29 @@ const Ui = struct {
                 try self.line("{s}[context] omitted {d} earlier turn(s) to fit (~{d} tokens){s}\n", .{ self.paint(term.ansi.dim), x.omitted, x.est_tokens, self.paint(term.ansi.reset) });
             },
             .tool_start => |e| {
-                if (self.streaming) try term.writeOut(self.io, "\n");
                 self.streaming = false;
-                // The call as a code block: the label on its own line, then
-                // exactly as many lines as the content needs — a one-line
-                // command is one line, a heredoc is all of it.
-                try self.clearLive();
-                try self.line("{s}[tool {f}]{s}\n", .{ self.paint(tool_color), term.visible(e.name), self.paint(term.ansi.reset) });
-                const block = try markdown.codeBlock(self.ui_alloc, self.md.style, e.display);
-                defer self.ui_alloc.free(block);
-                if (block.len > 0) try term.writeOut(self.io, block);
-                // The turn continues after the call: the model reads the
-                // result and thinks again. Put the block back under the
-                // output (as `.text` does), or the spinner is gone for
-                // the rest of the turn — the screen then sits frozen on
-                // the tool output while the model works, which reads as
-                // a hang even though the turn is running fine.
+                var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                defer scratch.deinit();
+                const text = try card.call(scratch.allocator(), self.md.style, self.cardWidth(), .running, e.name, e.shown);
+                try self.begin(.card);
+                try term.writeOut(self.io, text);
+                // The turn goes on after the call, so the block comes back
+                // under it. Left down, the screen sat frozen on the tool's
+                // output while the model worked, and that reads as a hang.
                 if (self.running() and self.tty_out and self.menu_rows == 0) try self.drawStatus();
             },
             .tool_end => |e| {
-                if (e.failed) try self.line("{s}  ↳ failed: {f}{s}\n", .{ self.paint(term.ansi.red), term.visible(e.summary), self.paint(term.ansi.reset) });
+                var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                defer scratch.deinit();
+                const a = scratch.allocator();
+                // Something else was printed since (a `!command`, say): say
+                // again whose result this is.
+                if (self.printed != .card) {
+                    try self.begin(.card);
+                    try term.writeOut(self.io, try card.call(a, self.md.style, self.cardWidth(), if (e.failed) .failed else .ok, e.name, e.shown));
+                } else try self.clearLive();
+                try term.writeOut(self.io, try card.result(a, self.md.style, self.cardWidth(), e));
+                if (self.running() and self.tty_out and self.menu_rows == 0) try self.drawStatus();
             },
             .status => |s| {
                 self.status = s;
@@ -919,7 +944,7 @@ const Ui = struct {
                 try self.line("{s}error: {f} — session {d} is resumable{s}\n", .{ self.paint(term.ansi.red), term.visible(name), self.session_serial, self.paint(term.ansi.reset) });
             },
             .conventions => |paths| {
-                try self.clearLive();
+                try self.begin(.note);
                 var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
                 defer aw.deinit();
                 try aw.writer.print("{s}conventions: +", .{self.paint(term.ansi.dim)});
@@ -932,8 +957,8 @@ const Ui = struct {
                 // then the status line when the exit was not clean. The
                 // event owns its arena: one free site, here.
                 defer e.arena.deinit();
-                try self.clearLive();
                 if (self.streaming) try self.releaseHeld();
+                try self.begin(.shell);
                 const dim = self.paint(term.ansi.dim);
                 const reset = self.paint(term.ansi.reset);
                 var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
@@ -1222,7 +1247,7 @@ const Ui = struct {
         // A block of its own, in its own colour: bold cyan, chevron,
         // continuation lines aligned beneath the text. A heading is
         // magenta with a `▌` — the two can no longer be confused.
-        try self.clearLive();
+        try self.begin(.prompt);
         const block = try markdown.userBlock(self.ui_alloc, self.md.style, text);
         defer self.ui_alloc.free(block);
         try term.writeOut(self.io, block);
@@ -1273,11 +1298,12 @@ const Ui = struct {
         // Mid-stream, the renderer holds a partial line: flush it, so
         // the output lands below the text that came before it and the
         // paragraph continues on a new line after.
-        try self.clearLive();
         if (self.streaming) try self.releaseHeld();
+        try self.begin(.prompt);
         const block = try markdown.userBlock(self.ui_alloc, self.md.style, echoed);
         defer self.ui_alloc.free(block);
         try term.writeOut(self.io, block);
+        self.printed = .shell; // its output goes right under it
         const owned = try self.gpa.dupe(u8, command);
         self.shell_state = .{
             .io = self.io,
@@ -1406,7 +1432,7 @@ const Ui = struct {
             try self.line("{s}no AGENTS.md found above {s}{s}\n", .{ self.paint(term.ansi.dim), self.cwd, self.paint(term.ansi.reset) });
             return;
         }
-        try self.clearLive();
+        try self.begin(.note);
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         try aw.writer.print("{s}conventions:", .{self.paint(term.ansi.dim)});
@@ -1423,7 +1449,7 @@ const Ui = struct {
             try self.line("{s}no skills (dirs with SKILL.md under ./skills, ~/.zigharness/skills, ~/.agents/skills){s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             return;
         }
-        try self.clearLive();
+        try self.begin(.note);
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         for (skills) |sk| {
@@ -1559,7 +1585,15 @@ pub fn run(o: Options) !u8 {
         .dim = term.ansi.dim,
         .reset = term.ansi.reset,
         .user = user_color,
-        .tool = tool_color,
+        // 256-colour codes, picked to read on dark and light backgrounds.
+        .tool = "\x1b[1;38;5;180m",
+        .busy = "\x1b[38;5;214m",
+        .ok = "\x1b[38;5;114m",
+        .failed = "\x1b[38;5;203m",
+        .rule = "\x1b[38;5;240m",
+        .muted = "\x1b[38;5;245m",
+        .added = "\x1b[38;5;157;48;5;22m",
+        .removed = "\x1b[38;5;217;48;5;52m",
     };
     defer ui.input.deinit(o.ui_alloc);
     defer ui.decoder.deinit(o.ui_alloc);

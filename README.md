@@ -118,16 +118,26 @@ prints; a line still arriving when the turn is interrupted is printed
 as-is and an open code block is closed. Piped output is the model's
 text verbatim.
 
-Three things on screen are colour-coded so they never blur together:
-your prompt is **bright cyan** (a heading stays magenta, so the two
-cannot be confused), a tool call is a **yellow** label above a code
-block, and the model's reply is unstyled text. A tool call's block
-holds what it actually does rather than its JSON — the command for
-`bash` (every line of a heredoc), the path and line window for `read`,
-a `--- old / +++ new` diff for `edit`, the path and content for
-`write`, `key: value` lines for anything else — and is exactly as
-tall as that content, one line or fifty. `NO_COLOR` gives the same
-shape as plain text.
+Your prompt is **bright cyan** (a heading stays magenta, so the two
+cannot be confused) and the model's reply is unstyled text. A tool call
+is a card:
+
+```
+● Edit cli.py
+│       args = p.parse_args()
+│ -     print(f"{args.name}: ready")
+│ +     print(render(args))
+╰─ ✓ +1 −1 · 1ms
+```
+
+It opens with what is being done, whole however long: the command (every
+line of a heredoc), the path, `key: value` lines for a server's tool.
+Under that is what came of it: the last three lines a command printed, or
+ten if it failed; one diff for an edit, up to twenty lines; the first ten
+lines of a file it wrote. The closing row has the outcome, a count or the
+reason it failed, and the time it took. This is cut short for the screen
+only: the model gets the whole result. `NO_COLOR` gives the same shape as
+plain text, and so do `run` and `resume`.
 
 A line starting with `!` runs in bash here — the session's cwd, the
 same executor and process-group handling as the `bash` tool — and its
@@ -146,10 +156,10 @@ leading space is a prompt, as typed. `!` alone prints the usage.
 
 ```
 ❯ Read note.txt and tell me the secret word
-[tool read]
-│
-│ note.txt
-│
+
+● Read note.txt
+╰─ ✓ 1 line · 1ms
+
 The secret word is pinecone.
 
 ❯ ⠋ thinking… (12s)
