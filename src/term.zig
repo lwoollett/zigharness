@@ -101,14 +101,19 @@ pub const KeyDecoder = struct {
     /// Bytes consumed; 0 means incomplete. Appends at most one key.
     fn decode(self: *KeyDecoder, alloc: std.mem.Allocator, b: []const u8, out: *std.ArrayList(Key)) !usize {
         if (self.in_paste) {
-            if (std.mem.indexOf(u8, b, "\x1b[201~")) |end| {
+            const marker = "\x1b[201~";
+            if (std.mem.indexOf(u8, b, marker)) |end| {
                 try self.paste.appendSlice(alloc, b[0..end]);
                 self.in_paste = false;
                 try out.append(alloc, .{ .paste = try self.paste.toOwnedSlice(alloc) });
-                return end + 6;
+                return end + marker.len;
             }
-            try self.paste.appendSlice(alloc, b);
-            return b.len;
+            // Missing the marker would swallow every later key, so hold
+            // back what may be the first part of it until the rest comes.
+            var keep = @min(b.len, marker.len - 1);
+            while (!std.mem.startsWith(u8, marker, b[b.len - keep ..])) keep -= 1;
+            try self.paste.appendSlice(alloc, b[0 .. b.len - keep]);
+            return b.len - keep;
         }
         switch (b[0]) {
             0x1b => {
