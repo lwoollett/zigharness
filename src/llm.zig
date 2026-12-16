@@ -560,6 +560,3 @@ pub fn isContextLengthError(message: []const u8) bool {
     return false;
 }
 
-fn zomDebugClock(io: std.Io) i64 {
-    return std.Io.Timestamp.now(io, .real).toMilliseconds();
-}

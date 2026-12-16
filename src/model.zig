@@ -67,19 +67,9 @@ pub const Session = struct {
     turns: ?SeqRef(Turn) = null,
 };
 
-pub const Root = struct {
-    pub const zom = .{
-        .auto_ids = true,
-        .layout_version = 1,
-    };
-    /// Serial of the most recently used session (resume default).
-    last_session: i64 = 0,
-};
-
 pub fn registerAll(db: *zom.Database) !void {
     try db.registerClass(Turn);
     try db.registerClass(Session);
-    try db.registerClass(Root);
 }
 
 /// Message content as valid UTF-8, replacing invalid bytes with U+FFFD.

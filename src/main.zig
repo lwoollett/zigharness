@@ -193,8 +193,16 @@ pub fn main(init: std.process.Init) !u8 {
         try line.writer.print("[improve] session {d} · repo {s}\n", .{ session_serial, session_cwd });
         try writeOut(io, line.written());
     }
+    // ctrl+c during a one-shot run: set the turn's interrupt flag and
+    // let the turn unwind (the session is persisted as resumable and the
+    // bash tool kills its child process group) instead of the default
+    // SIGINT death, which orphaned the child and saved nothing.
+    var interrupt_flag = std.atomic.Value(bool).init(false);
+    installSigInt(&interrupt_flag);
+
     agent.runTurn(.{
         .alloc = arena_alloc,
+        .interrupt = &interrupt_flag,
         .io = io,
         .cfg = .{
             .base_url = cfg.base_url,
@@ -359,6 +367,27 @@ fn openStore(init: std.process.Init) !store_mod.Store {
 
 /// chmod 700 on the data dir (the db and .env key live there). POSIX
 /// only; on other platforms this is a no-op wrapper.
+/// SIGINT during a one-shot turn flips the flag the turn polls between
+/// steps; the handler itself does nothing else (no exit, no longjmp).
+fn installSigInt(flag: *std.atomic.Value(bool)) void {
+    if (@import("builtin").os.tag == .windows) return;
+    const Handler = struct {
+        var g_flag: ?*std.atomic.Value(bool) = null;
+        fn handle(_: std.c.SIG) callconv(.c) void {
+            if (g_flag) |f| f.store(true, .release);
+        }
+    };
+    Handler.g_flag = flag;
+    var mask: std.c.sigset_t = undefined;
+    _ = std.c.sigemptyset(&mask);
+    const act: std.c.Sigaction = .{
+        .handler = .{ .handler = Handler.handle },
+        .mask = mask,
+        .flags = 0,
+    };
+    _ = std.c.sigaction(std.c.SIG.INT, &act, null);
+}
+
 fn tightenDirPerms(io: std.Io, path: []const u8) !void {
     _ = io;
     if (@import("builtin").os.tag == .windows) return;

@@ -145,6 +145,7 @@ The secret word is pinecone.
 ❯ !ls fixtures
 fixtures/note.txt
 ❯ ⠋ bash (2s)
+```
 
 | key | |
 |---|---|
