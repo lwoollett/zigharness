@@ -4,7 +4,11 @@
 # linking the binaries into ~/.local/bin.
 set -e
 
-REPO="${ZIGHARNESS_REPO:-$HOME/repos/zigharness}"
+# Default to the checkout this script lives in, so installing from any
+# clone works; ZIGHARNESS_REPO overrides (the old ~/repos/zigharness
+# guess is the fallback when the script is run from somewhere odd).
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="${ZIGHARNESS_REPO:-$SCRIPT_DIR}"
 BIN_DIR="$HOME/.local/bin"
 DATA_DIR="$HOME/.zigharness"
 
@@ -19,13 +23,13 @@ if [ ! -d "$(dirname "$REPO")/zom" ]; then
   git clone git@github.com:lwoollett/zom.git "$(dirname "$REPO")/zom"
 fi
 
-echo "building (zig 0.17.1+, ReleaseFast)..."
+echo "building (zig 0.17.1+, ReleaseSafe)..."
 cd "$REPO"
 if ! command -v zig >/dev/null 2>&1; then
   echo "zig not on PATH — install 0.17.1+ from https://ziglang.org/download first." >&2
   exit 1
 fi
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=ReleaseSafe
 
 mkdir -p "$BIN_DIR" "$DATA_DIR"
 # Install by rename, never by overwriting in place: `cp` over an existing

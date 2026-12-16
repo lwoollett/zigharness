@@ -960,9 +960,12 @@ test "toolDisplay: the human-readable content, not the JSON envelope; newlines i
     defer arena.deinit();
     const a = arena.allocator();
 
-    // bash: the command as written, a heredoc keeps all its lines.
-    const sh = agent.toolDisplay(a, "bash", "{\"command\":\"cat <<'EOF'\\nhello\\nEOF\",\"timeout\":30}");
+    // bash: the command as written, a heredoc keeps all its lines. The
+    // timeout arg is ms and displays in seconds.
+    const sh = agent.toolDisplay(a, "bash", "{\"command\":\"cat <<'EOF'\\nhello\\nEOF\",\"timeout\":30000}");
     try testing.expectEqualStrings("cat <<'EOF'\nhello\nEOF\n# timeout 30s", sh);
+    const frac = agent.toolDisplay(a, "bash", "{\"command\":\"ls\",\"timeout\":1500}");
+    try testing.expectEqualStrings("ls\n# timeout 1.500s", frac);
 
     // read: path, plus the window when paged.
     try testing.expectEqualStrings("src/main.zig", agent.toolDisplay(a, "read", "{\"path\":\"src/main.zig\"}"));

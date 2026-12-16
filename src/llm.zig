@@ -10,7 +10,10 @@ pub const Config = struct {
     base_url: []const u8 = default_base_url,
     api_key: []const u8 = "",
     model: []const u8 = "gpt-4o-mini",
-    temperature: f64 = 0.0,
+    /// Sampling temperature; null omits the field so the provider's
+    /// default applies (a hard 0 makes some providers 400, e.g.
+    /// gpt-5-nano).
+    temperature: ?f64 = null,
     /// Retries on transient 429/503 before giving up.
     max_retries: usize = 8,
     /// Base delay for exponential backoff on transient failures.
@@ -150,7 +153,10 @@ pub fn buildRequestBody(
 
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(cfg.model, .{}, w);
-    try w.print(",\"temperature\":{d},\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"messages\":[", .{cfg.temperature});
+    if (cfg.temperature) |temp| {
+        try w.print(",\"temperature\":{d}", .{temp});
+    }
+    try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[");
     var first = true;
     if (system.len > 0) {
         try w.writeAll("{\"role\":\"system\",\"content\":");

@@ -950,7 +950,19 @@ pub fn toolDisplay(alloc: std.mem.Allocator, name: []const u8, arguments_json: [
     if (eql(u8, name, "bash")) {
         if (argString(obj, "command")) |c| {
             if (scalar(alloc, obj, "timeout")) |t| {
-                return std.fmt.allocPrint(alloc, "{s}\n# timeout {s}s", .{ c, t }) catch c;
+                // The arg is milliseconds; show seconds (the tool schema
+                // documents ms, but `timeout 5000s` in a summary reads as
+                // five thousand seconds).
+                const ms = std.fmt.parseInt(i64, t, 10) catch {
+                    return std.fmt.allocPrint(alloc, "{s}\n# timeout {s}ms", .{ c, t }) catch c;
+                };
+                if (@rem(ms, 1000) == 0) {
+                    return std.fmt.allocPrint(alloc, "{s}\n# timeout {d}s", .{ c, @divTrunc(ms, 1000) }) catch c;
+                }
+                const whole = @divTrunc(ms, 1000);
+                var frac_buf: [4]u8 = undefined;
+                const frac = std.fmt.bufPrint(&frac_buf, "{d:0>3}", .{@as(u32, @intCast(@mod(ms, 1000)))}) catch "000";
+                return std.fmt.allocPrint(alloc, "{s}\n# timeout {d}.{s}s", .{ c, whole, frac }) catch c;
             }
             return c;
         }

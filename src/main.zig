@@ -350,8 +350,21 @@ fn openStore(init: std.process.Init) !store_mod.Store {
     const home = init.environ_map.get("HOME") orelse return error.NoHome;
     const dir = try std.fmt.allocPrint(init.arena.allocator(), "{s}/.zigharness", .{home});
     try std.Io.Dir.cwd().createDirPath(init.io, dir);
+    // The dir holds the database and the .env key file: owner-only,
+    // whatever the umask was. Best-effort — a failure here is not fatal.
+    tightenDirPerms(init.io, dir) catch {};
     const path = try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}/harness.db", .{dir}, 0);
     return store_mod.Store.open(init.gpa, path);
+}
+
+/// chmod 700 on the data dir (the db and .env key live there). POSIX
+/// only; on other platforms this is a no-op wrapper.
+fn tightenDirPerms(io: std.Io, path: []const u8) !void {
+    _ = io;
+    if (@import("builtin").os.tag == .windows) return;
+    const z = try std.fmt.allocPrintSentinel(std.heap.page_allocator, "{s}", .{path}, 0);
+    defer std.heap.page_allocator.free(z);
+    if (std.c.fchmodat(std.posix.AT.FDCWD, z, 0o700, 0) != 0) return error.ChmodFailed;
 }
 
 // ---- improve: self-run improvement cycles.
@@ -371,9 +384,7 @@ const improve_protocol =
     \\6. Append a dated entry to CYCLE-NOTES.md — heading `## YYYY-MM-DD (cycle N) — title`, sections What / Learned / Tests / Next-cycle candidates — and commit it separately as `cycle-notes: cycle N — one line`. N is one more than the newest entry's.
     \\7. Found nothing safe to change? Change nothing: append a short no-op entry recording what you considered and why you rejected it, and commit only the notes.
     \\
-    \\8. Push: after both commits, run `git push origin main` (the remote is pre-authorized).
-    \\
-    \\Hard rules: never write outside the repo; never force-push; leave the working tree clean.
+    \\Hard rules: never write outside the repo; never push (the operator pushes); never force-push; leave the working tree clean.
     \\
     \\Today is {s} (UTC). Begin.
 ;
