@@ -927,3 +927,307 @@ the UI thread and the turn's worker; wrap it in
 The `!` echo/output colours were not pinned in the pty tests
 (NO_COLOR); a colour-terminal trace could confirm them. (f) Cycle 29
 (a)–(c) still stand.
+
+## 2026-12-15 (cycle 31) — no-op: the "black typing / invisible chevron" report did not reproduce
+
+**What**: Operator report: typing renders black on the background
+and the `❯` at the start of user messages cannot be seen. No source
+change: the report did not reproduce. A pty trace of the current
+binary shows the prompt row as `ESC[1m ESC[96m ❯ ␠ ESC[0m` + input,
+and the echoed prompt as `ESC[1;96m ❯ … ESC[0m` — bold bright cyan,
+no background set anywhere in the repo (the only SGRs outside
+`term.ansi` are cursor motion, erase and the italic/code/quote
+palette). The installed binary matched `zig-out` and HEAD. Ghostty's
+resolved defaults (`+show-config --default`): bright cyan `#70c0b1`
+on `#282c34`, visible; the user's config sets only window padding,
+and nothing in the repo, `install.sh` or the shell rc emits an OSC
+4/10/11 palette change. The operator ran the five-line SGR probe and
+reported all lines fine.
+
+**Learned**: (1) "Text is the background colour" is a terminal-side
+symptom the program cannot observe: confirm what the bytes *are*
+(a pty trace, cheap and decisive) before touching the palette. (2)
+`strings` cannot recover Ghostty's palette (stored as packed ints);
+`ghostty +show-config --default` prints the resolved values. (3) On
+macOS the Ghostty config lives in `~/Library/Application
+Support/com.mitchellh.ghostty/config`, not `~/.config/ghostty` — an
+empty `~/.config` does not mean "no config". (4) The live prompt row
+closes the colour after `❯ ` and writes the typed text outside it,
+while the echoed block colours chevron and text alike. Intentional
+(input stays default), but worth knowing when reading a report that
+names both.
+
+**Tests**: none added. `zig build test` exit 0, `test-direct` exit 0
+(80 tests).
+
+**Next-cycle candidates**: (a) If the report returns, ask for the
+SGR probe result first: A-only black points at bold (`bold-color`);
+all black points at a palette remapped by a leftover OSC 4 (fix:
+`ESC]104 ESC\`). A `ZIGHARNESS_USER_COLOR`-style override or dropping
+bold from `user_color` are the two smallest fixes, each one line plus
+the two tests pinning `\x1b[1;96m`. (b) Cycle 30 (a)–(f), cycle 29
+(a)–(c) still stand.
+
+## 2026-12-15 (cycle 32) — the prompt row is drawn, not erased: the bar and the menu go under it
+
+**What**: Follow-up to cycle 31. The operator still could not see
+the chevron or the text being typed, and this time the cause was in
+the repo, not the terminal. Cycle 29's info bar erased the prompt row
+it was meant to sit under: `writePrompt` parks the cursor with a
+column-absolute `ESC[nG` (the row does not change), and `writeBar`
+then began with `clear_line` (`\r ESC[K`) on that very row, painted
+the bar over the chevron and the input, and only then moved up. The
+same wrong assumption was in `writePicker`: the menu rows were
+cleared from the prompt row down, so the `/` menu covered the prompt
+and the bar. Byte for byte the old stream even looked right —
+`❯ /` was written before each erase — which is why 80 pty tests
+passed on a screen that showed nothing. Now `writeBar` steps down one
+row before clearing and comes back up two (`ESC[1B … \n ESC[1A
+ESC[1A ESC[nG`), and `writePicker` steps down two (prompt, bar, then
+the rows) and returns `menu_rows + 2` rows up; `drawPickerInPlace`
+no longer adds its own step-down. The invariant every caller relied
+on is unchanged: after a draw the cursor rests on the prompt row at
+the input column.
+
+**Learned**: (1) A byte-pattern assertion on a terminal stream
+proves the bytes, not the screen. The pty trace read correctly and
+the screen was blank; replaying the same capture through a VT model
+(pyte, then a 60-line Zig `Screen`) showed row 2 holding only the
+bar. When the question is "what does the user see", render it. (2)
+The colour red herring cost a cycle: "black text" was literally true
+(the row was erased to the background) and the palette probe was
+irrelevant. Ask for a screenshot or a screen replay before a theme
+investigation. (3) A regression test must be shown to fail: with the
+`writeBar` fix reverted the new test goes red at the idle prompt,
+and with the `writePicker` fix reverted at the menu assertion —
+checked both ways before committing. (4) An assertion written from
+memory of the format (`endsWith "thinking… ("`) failed on a correct
+screen; print the rows, then assert on what is there, by content and
+relative position rather than fixed offsets (the reply scrolls
+between the user block and the busy block). (5) `testing.allocator`
+plus a helper that returns owned strings is a leak per call; the
+house arena pattern exists for this.
+
+**Tests**: `harness_test.zig` +2: `Screen` (CR, LF, `ESC[K`,
+`ESC[nA/B/G`, SGR skipped, UTF-8 one cell per code point) and
+"the prompt row stays on screen": idle prompt `❯` above the bar with
+the cursor at the input, `❯ hi` after typing, `❯ /` with the menu
+under the bar, and after a submit the echoed block, the status row,
+the bare `❯` and the bar, cursor on the prompt. Both new tests fail
+on the pre-fix code. `zig build test` exit 0, `test-direct` exit 0,
+`All 82 tests passed.`, no leaks; pyte replay of idle, menu,
+filter, esc, busy, type-ahead and turn end all clean.
+
+**Next-cycle candidates**: (a) Fold `Screen` into `PtyTui` so every
+pty test can assert on the screen instead of byte offsets, and retire
+the byte-pattern assertions that encode cursor choreography (the
+`writePickerInPlace` prefix check still passes but no longer means
+what its comment says). (b) `drawBlock`/`writeBar`/`writePicker` each
+re-derive "where is the cursor" from conventions; an explicit
+`cursor_row` next to `cursor_col` would let every erase assert its
+row instead of trusting it. (c) The typed text on the live prompt is
+outside the user colour (only `❯ ` is coloured) while the echoed
+block colours both — intentional, but one colour for the whole row
+would be more consistent. (d) Cycle 31 (a), cycle 30 (a)–(f), cycle 29
+(a)–(c) still stand.
+
+## 2026-12-15 (cycle 33) — the block descends by newline: at the bottom margin the next draw lands on the right row
+
+**What**: The live report — a long reply whose last lines were eaten,
+a stale `⠴ thinking…` left above the prompt at the end, and keystrokes
+landing one row off once the reply had scrolled — had three causes in
+`tui.zig`, all the same wrong assumption about where the cursor is.
+(1) `clearLive` and `writeBar` stepped down with `CUD` (`ESC[1B`), a
+no-op on the terminal's last row: with the prompt on that row the bar
+was erased over the prompt, its newline scrolled the screen, and from
+then on every tick, keystroke and redraw was a row off — the status
+row wrote over the reply's last line on every delta. Both now step
+down with a newline, which moves exactly one row whether it scrolls or
+not, and the rows climbed back with `CUU` match it; `writePicker` steps
+down the same way. (2) A text delta that ended inside a line (held by
+the renderer) cleared the block and did not redraw it: the prompt and
+the bar were a bare blank row until the next event. `drawStatus` now
+runs after every delta. (3) At turn end `busy` was cleared before
+`clearLive`, so `promptRow` already said the prompt was the top row and
+the erase climbed from the wrong row — over the reply's last line — and
+stopped one short, leaving the stale status. The flag flips after the
+erase now, for the turn and for the shell job. The `writePickerInPlace`
+test's `\x1b[1B\x1b[1B` prefix (a byte pattern standing in for "in
+place, no clear") was replaced by the property: two-row descent, no
+erase-then-climb before the rows are rewritten.
+
+**Learned**: (1) A regression test must be shown to fail, and the way
+to do that for a terminal bug is a screen replay of the real binary:
+the pre-fix binary on the same mock session (14 three-line deltas, a
+key typed every six lines) loses `r 20`, `r 23`, … `r 41` and keeps the
+status row at both 24 and 10 rows; the fixed binary shows `r 22`–`r 41`
+consecutive with the prompt directly under `r 41`. (2) Deltas of an
+odd line count: with two lines per delta the block only ever visited
+alternate rows, and the bottom row was never hit. (3) Replay the whole
+capture through the model first, then instrument: the per-redraw
+detector was wrong for a while (the prompt's `CHA` park is mid-draw —
+the bar follows; a block ends at the `CHA` after `CUU`s; the bar's
+trailing newline means the bar is never *seen* on the last row at a
+park, it scrolls first), and a lost `i = j - 1` fed every tick's `CUU`
+twice, which looked exactly like the bug. A second `Screen` fed the
+same tokens in one call was the control that found it. (4) Counting
+feed sites with a bitmap beats reasoning about five `continue` paths.
+(5) No ctrl key but `c` and `r` reaches the type-ahead buffer while
+busy (`onKey`'s busy branch): ctrl-u, w, k, a, e do nothing mid-turn;
+backspace does, and the test clears type-ahead with it. (6) The user asked to keep the `max_turns` removal that was in
+the tree (commit `689b5cb`): a turn ends on a reply without tool calls,
+a failed tool, or the interrupt; the README says so.
+
+**Tests**: `harness_test.zig` +1: "the prompt row is the prompt at
+every redraw of a long reply, at the bottom margin included; turn end
+leaves no stale status" — 42 lines in fourteen 3-line deltas at 150 ms,
+keys typed between deltas (`r 20`, then `ab`; `r 32`, then `cde`),
+backspaced clean before the end so the turn ends idle; the capture is
+replayed through `Screen`, and at every block-end park the cursor row
+reads `❯`, the bar is directly under it and the status directly above
+(blocks in the screen's last three rows included, which is the
+bottom-margin geometry), every clear ends on the status row, and the
+idle screen shows `r 41` intact with the prompt directly under it,
+the bar under that and no `thinking` above. On the pre-fix `tui.zig`
+the first seven parks pass — the reply has not reached the bottom yet
+— and the eighth, the first with the block at the bottom margin, fails:
+the cursor rests on the status row, one above the prompt, where `CUD`
+stayed put. The menu test's ↓ assertion now checks
+the in-place property. `zig build test` exit 0, `test-direct` exit 0,
+`All 82 tests passed.`; the cap's own test went with the cap
+(`689b5cb`, gated on its own tree before the TUI commit).
+
+**Next-cycle candidates**: (a) `onKey` while busy: bind ctrl-u (and
+ctrl-w/k/a/e, which the idle path has) to the type-ahead buffer — the
+editing keys already work there, and "clear the line" doing nothing
+mid-turn is surprising. (b) The replay detector in the new test
+duplicates a tokenizer and park/clear recognition that `PtyTui` will
+want as soon as cycle 32 (a) is done; fold it in rather than copy it
+a third time. (c) `writeBar`'s trailing newline scrolls when the bar is
+on the last row, so the block as drawn is never the block as parked;
+the replay is right about it, but an explicit `cursor_row` (cycle 32
+(b)) would make the geometry checkable in the Ui itself rather than
+only in a test. (d) Cycle 32 (a)–(d), cycle 31 (a), cycle 30 (a)–(f),
+cycle 29 (a)–(c) still stand.
+
+## 2026-12-15 (cycle 34) — "crashing during thinking" was the spinner dying at the first tool call
+
+**What**: A live report — "seems to be crashing during thinking", three
+times in one day, turns lost from the store — turned out to be no crash
+and no hang. `sample`/`lldb` on the wedged process: main thread alive in
+its 15 ms stdin poll, agent and watchdog threads already gone, the turn
+persisted, the UI idle and healthy. The zom store's `finished_ms` values
+(timeline decoded with a standalone `zig run` tool over the store
+modules) proved the "lost" prompts had died unpersisted in the FIRST
+model call while later turns ran to completion. The repro that matched
+the user exactly: a pty at their terminal size, 49×214 — the ticks
+stopped at the first `[tool bash]` render. Root cause: `.tool_start`
+cleared the live block (`live = 0`) and never redrew it, and the
+`.status` handler — the one that says `thinking…` before every model
+call — only rewrites when `live >= 2`. After the first tool event the
+spinner was dead for the rest of the turn: ticks wrote nothing (guard
+`live < 2`), the "thinking…" before each retry landed nowhere, and the
+screen sat on stale pixels that `clearLive`'s bottom-margin erase had
+missed — which reads as a hang and gets the process killed, losing the
+in-flight turn. Fix (`d80085d`): `.tool_start` redraws the block under
+the tool output (as `.text` always did), and `.status` does a full
+`drawStatus` when the block is off-screen, so every model call restores
+the indicator.
+
+**Learned**: (1) The screen is a claim, not the truth: a frozen
+spinner is the UI's model desyncing from what it drew, and "the process
+is wedged" must be proven with `sample` — the CPU column and the thread
+list alone already separate hang (blocked threads, no CPU) from
+invisible-idle (all waits, no CPU, no threads). (2) `term.stdout_buf`
+plus `Io.File.Writer` field dumps in lldb prove whether bytes were
+written and how many; `TIOCOUTQ` on the tty proves whether the kernel
+delivered them — with `0` on both, the bytes reached the emulator and
+the app is healthy. (3) Two dead ends worth remembering: no EINTR
+signal storm (stop-on-signal in lldb disproved it), and the five
+`Io.Threaded.condWait` workers are an idle pool, not a deadlock. (4) The
+`frame variable` DWARF path on the live `tui.run` frame reads `busy`,
+`worker_state.done`, `worker`, `live`, `status` directly — the fastest
+"is the app or the display lying" check this repo has. (5) Match the
+user's terminal geometry in a repro before theorizing: 30×100 ticked
+fine for 211 s; 49×214 froze in 16 s — the row math only breaks at
+their margin. (6) Bisect costs one build: pre-cycle-33 `tui.zig` also
+froze at 2 s, which killed the "cycle 33 regression" theory in minutes.
+
+**Tests**: `harness_test.zig` +1: "the spinner survives a tool call —
+the block redraws under the output and the ticks continue" — the mock
+answers every request with a `bash sleep 0.15` call so the turn loops
+call → run → call; after the tool output, ≥2 distinct elapsed seconds
+must appear (before the fix: zero status writes after the first tool
+event). `zig build test`, `test-direct`, and the raw binary: `All 83
+tests passed`, exit 0. Live: the 49×214 pty repro against the real
+model — 99 consecutive tick seconds through a multi-tool turn, turn
+completed and persisted, where the pre-fix build stopped at 16 s.
+
+**Next-cycle candidates**: (a) `.status` events carry stack-lifetime
+strings: `llm.zig`'s retry path `bufPrint`s into a stack buffer and
+the TUI stores the slice in `self.status` — a later tick printed 20 NUL
+bytes (use-after-stack-free; the status row must dupe or the emitter
+must own it). (b) `main.zig` builds the TUI's `llm.Config` without
+`.debug`: `ZIGHARNESS_DEBUG` is silently ignored in TUI mode (pipe mode
+honors it) — it cost real time tonight. (c) The masked gate is live
+again: `zig build test` printed `failed command` and still exited 0
+("All 83 tests passed"); the raw binary is the honest gate and the
+22:23 `.ips` (an `unwrapNull` inside the info-bar/menu test) is
+intermittent and unexplained. (d) The stacked stale rows on the user's
+screen (a frozen `thinking (Ns)` per turn) should be rechecked live
+now the block is tracked again; cycle 33 (c) — `writeBar`'s trailing
+newline scrolling at the last row — is the same family. (e) The
+morning's truly lost prompts: persisting the user message at submit
+(not only at round-trip end) would make a mid-first-call kill
+resumable. (f) Cycle 33 (a)–(d), 32 (a)–(d), 31 (a), 30 (a)–(f), 29
+(a)–(c) still stand.
+
+## 2026-12-16 (cycle 35) — a stale `thinking (Ns)` per turn: `text_end` wrote the last line over the prompt before the block was cleared
+
+**What**: The user pasted their screen after a short session, and it
+showed cycle 34's candidate (d) in full: a frozen `⠸ thinking… (117s)`
+above every reply, stacked one per turn, a last one above the idle
+prompt — and a one-line reply ("Pushed.") gone altogether. The pty
+replays of the obvious flows (text, a screen-filling reply, a narrated
+tool call) at the user's 49×214 were all clean, which was the clue: the
+real model ends its content WITHOUT a trailing newline, and every mock
+in the suite ends WITH one. So at `text_end` the renderer was still
+holding the last line and released it there — with the live block
+(status, prompt, bar) on screen and the cursor parked on the prompt
+row. The line landed over the prompt, its newline stepped onto the bar,
+and the `clearLive` that followed (the turn's end) erased three rows
+from one row too low: the status row was never erased and scrolled
+into history as the stale `thinking (Ns)`, the reply's last line sat
+under it, and the next prompt was drawn a row off — over a one-line
+reply. Fix (`d72964f`): `.text_end` clears the block before writing
+the released line, as `.text` always did. The other `releaseHeld`
+callers (`.interrupted`, `.failed`, `.shell_end`) already clear first.
+
+**Learned**: (1) A pty replay that passes is only evidence for the flow
+it drives; the one property the real stream had that the mocks lacked
+— no trailing newline — was the whole bug. Mocks should share the real
+shape, or the suite proves nothing about it. (2) The screen is the
+ground truth: the pasted transcript, read top to bottom, said exactly
+where the stale row was relative to the text (above it, with text
+continuing above that), which narrows the search to "a status row that
+was never erased", not "one drawn in the wrong place". (3) The test
+suite's `Screen` is now `ScreenOf(rows, cols)` and `PtyTui.spawnSized`
+spawns at a given geometry; a repro must match the user's terminal
+before it can rule anything out (cycle 34's lesson, now cheap).
+
+**Tests**: `harness_test.zig` +1: "a reply that ends without a newline
+leaves no stale thinking row; its last line survives above the prompt"
+— mock reply `no_trailing_newline` (line one, then `pushed ok` with no
+`\n`), 49×214; before the fix the idle screen held `⠼ thinking… (0s)`
+where `pushed ok` belonged. `zig build test`, `test-direct`: `All 84
+tests passed`, exit 0.
+
+**Next-cycle candidates**: (a) The other side of the same coin: a
+reply whose last delta is a partial line followed by a TOOL call
+(`text_end` then `tool_start`) now clears twice — harmless, but the
+`.text`/`.text_end` pair could share one `clearLive`. (b) Cycle 34
+(a)–(f) still stand, in particular (a) the stack-lifetime `.status`
+strings and (b) `ZIGHARNESS_DEBUG` ignored in TUI mode. (c) Ghostty
+1.4.0 is installed here and has a `write_screen_file` action; a
+real-terminal replay of a captured pty stream would catch what the
+`Screen` model forgives — worth one experiment.

@@ -212,8 +212,6 @@ pub fn main(init: std.process.Init) !u8 {
         .budget = &budget,
         .mcp_servers = &mcp_servers,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
-        // `improve` and ordinary turns share the default (see Turn).
-        .max_turns = 60,
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch {
         // The sink already reported the failure; just fail the exit.
