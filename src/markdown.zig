@@ -8,7 +8,10 @@
 //! partial line is held until its newline arrives (so a heading is
 //! recognised before it is printed), and `finish` releases whatever is
 //! held when the message ends. The caller prints what `feed` returns.
+//! The only escape codes in there are `Style`'s: those in the text are
+//! spelled out (`term.visible`).
 const std = @import("std");
+const term = @import("term.zig");
 
 /// Escape codes for one surface. The TUI passes real ANSI; a piped run
 /// passes all-empty strings, so the output stays clean text.
@@ -136,7 +139,7 @@ pub fn codeBlock(alloc: std.mem.Allocator, style: Style, body: []const u8) ![]u8
             try w.writeAll(style.dim);
             try w.writeAll("│ ");
             try w.writeAll(style.code);
-            try w.writeAll(std.mem.trimEnd(u8, line, "\r"));
+            try term.visible(std.mem.trimEnd(u8, line, "\r")).format(w);
             try w.writeAll(style.reset);
             try w.writeAll("\n");
         }
@@ -240,9 +243,12 @@ pub const Stream = struct {
         return out.toOwnedSlice();
     }
 
-    fn emit(self: *Stream, w: *std.Io.Writer, raw: []const u8) !void {
+    fn emit(self: *Stream, w: *std.Io.Writer, source: []const u8) !void {
         const style = self.style;
-        const line = std.mem.trim(u8, raw, " \t\r");
+        // The CR of a CRLF source is not content.
+        const raw = try std.fmt.allocPrint(self.alloc, "{f}", .{term.visible(std.mem.trimEnd(u8, source, "\r"))});
+        defer self.alloc.free(raw);
+        const line = std.mem.trim(u8, raw, " \t");
 
         // Inside a fence only a closing fence is special; everything
         // else is verbatim body.
@@ -255,12 +261,11 @@ pub const Stream = struct {
                 try w.writeAll(style.reset);
                 try w.writeAll("\n");
             } else {
-                // A code body keeps its indentation: only the CR of a
-                // CRLF source is not content.
+                // A code body keeps its indentation.
                 try w.writeAll(style.dim);
                 try w.writeAll("│ ");
                 try w.writeAll(style.code);
-                try w.writeAll(std.mem.trimEnd(u8, raw, "\r"));
+                try w.writeAll(raw);
                 try w.writeAll(style.reset);
                 try w.writeAll("\n");
             }

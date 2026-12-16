@@ -516,11 +516,11 @@ const Ui = struct {
         // (the newline lands at column 1, on the chevron), and put the
         // cursor back where the user is typing.
         try w.writeAll("\x1b[1A");
-        try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
+        try w.print("{s}{s}{s} {f} ({d}s){s}\n", .{
             term.ansi.clear_line,
             self.paint(term.ansi.dim),
             spinner[frame],
-            self.status,
+            term.visible(self.status),
             sec,
             self.paint(term.ansi.reset),
         });
@@ -712,11 +712,11 @@ const Ui = struct {
         self.menu_rows = 0;
         if (self.running()) {
             const sec = @divTrunc(self.now() - self.started_ms, 1000);
-            try w.print("{s}{s}{s} {s} ({d}s){s}\n", .{
+            try w.print("{s}{s}{s} {f} ({d}s){s}\n", .{
                 term.ansi.clear_line,
                 self.paint(term.ansi.dim),
                 spinner[self.frame % spinner.len],
-                self.status,
+                term.visible(self.status),
                 sec,
                 self.paint(term.ansi.reset),
             });
@@ -846,12 +846,9 @@ const Ui = struct {
             },
             .reasoning => |t| {
                 if (!self.show_reasoning) return;
-                try self.clearLive();
                 self.streaming = true;
                 self.reasoning_shown = true;
-                try term.writeOut(self.io, self.paint(term.ansi.dim));
-                try term.writeOut(self.io, t);
-                try term.writeOut(self.io, self.paint(term.ansi.reset));
+                try self.line("{s}{f}{s}", .{ self.paint(term.ansi.dim), term.visible(t), self.paint(term.ansi.reset) });
             },
             .usage => {}, // /cost reports
             .trimmed => |x| {
@@ -866,7 +863,7 @@ const Ui = struct {
                 // exactly as many lines as the content needs — a one-line
                 // command is one line, a heredoc is all of it.
                 try self.clearLive();
-                try self.line("{s}[tool {s}]{s}\n", .{ self.paint(tool_color), e.name, self.paint(term.ansi.reset) });
+                try self.line("{s}[tool {f}]{s}\n", .{ self.paint(tool_color), term.visible(e.name), self.paint(term.ansi.reset) });
                 const block = try markdown.codeBlock(self.ui_alloc, self.md.style, e.display);
                 defer self.ui_alloc.free(block);
                 if (block.len > 0) try term.writeOut(self.io, block);
@@ -879,7 +876,7 @@ const Ui = struct {
                 if (self.running() and self.tty_out and self.menu_rows == 0) try self.drawStatus();
             },
             .tool_end => |e| {
-                if (e.failed) try self.line("{s}  ↳ failed: {s}{s}\n", .{ self.paint(term.ansi.red), e.summary, self.paint(term.ansi.reset) });
+                if (e.failed) try self.line("{s}  ↳ failed: {f}{s}\n", .{ self.paint(term.ansi.red), term.visible(e.summary), self.paint(term.ansi.reset) });
             },
             .status => |s| {
                 self.status = s;
@@ -915,14 +912,14 @@ const Ui = struct {
             .failed => |name| {
                 try self.clearLive();
                 try self.releaseHeld();
-                try self.line("{s}error: {s} — session {d} is resumable{s}\n", .{ self.paint(term.ansi.red), name, self.session_serial, self.paint(term.ansi.reset) });
+                try self.line("{s}error: {f} — session {d} is resumable{s}\n", .{ self.paint(term.ansi.red), term.visible(name), self.session_serial, self.paint(term.ansi.reset) });
             },
             .conventions => |paths| {
                 try self.clearLive();
                 var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
                 defer aw.deinit();
                 try aw.writer.print("{s}conventions: +", .{self.paint(term.ansi.dim)});
-                for (paths, 0..) |p, i| try aw.writer.print("{s}{s}", .{ if (i > 0) ", " else "", p });
+                for (paths, 0..) |p, i| try aw.writer.print("{s}{f}", .{ if (i > 0) ", " else "", term.visible(p) });
                 try aw.writer.print("{s}\n", .{self.paint(term.ansi.reset)});
                 try term.writeOut(self.io, aw.written());
             },
@@ -1409,8 +1406,8 @@ const Ui = struct {
         var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
         defer aw.deinit();
         try aw.writer.print("{s}conventions:", .{self.paint(term.ansi.dim)});
-        for (conv.names) |n| try aw.writer.print(" {s}", .{n});
-        for (self.active.items) |n| try aw.writer.print(" {s}", .{n});
+        for (conv.names) |n| try aw.writer.print(" {f}", .{term.visible(n)});
+        for (self.active.items) |n| try aw.writer.print(" {f}", .{term.visible(n)});
         try aw.writer.print("{s}\n", .{self.paint(term.ansi.reset)});
         try term.writeOut(self.io, aw.written());
     }
@@ -1431,9 +1428,9 @@ const Ui = struct {
                 on = true;
                 break;
             };
-            try aw.writer.print("{s}{s}{s}{s}\n", .{
+            try aw.writer.print("{s}{f}{s}{s}\n", .{
                 if (on) self.paint(term.ansi.bold) else self.paint(term.ansi.dim),
-                sk.name,
+                term.visible(sk.name),
                 if (on) "  (active)" else "",
                 self.paint(term.ansi.reset),
             });
@@ -1450,12 +1447,12 @@ const Ui = struct {
         for (self.active.items, 0..) |n, i| {
             if (std.mem.eql(u8, n, sk.path)) {
                 _ = self.active.orderedRemove(i);
-                try self.line("{s}skill {s} off{s}\n", .{ self.paint(term.ansi.dim), sk.name, self.paint(term.ansi.reset) });
+                try self.line("{s}skill {f} off{s}\n", .{ self.paint(term.ansi.dim), term.visible(sk.name), self.paint(term.ansi.reset) });
                 return;
             }
         }
         try self.active.append(self.ui_alloc, sk.path);
-        try self.line("{s}skill {s} on{s}\n", .{ self.paint(term.ansi.bold), sk.name, self.paint(term.ansi.reset) });
+        try self.line("{s}skill {f} on{s}\n", .{ self.paint(term.ansi.bold), term.visible(sk.name), self.paint(term.ansi.reset) });
     }
 
     fn help(self: *Ui) !void {
@@ -1604,7 +1601,7 @@ pub fn run(o: Options) !u8 {
         try ui.newSession();
     }
     try ui.line("{s}zigharness · session {d} · {s} · /help{s}\n", .{ ui.paint(term.ansi.dim), ui.session_serial, ui.cfg.model, ui.paint(term.ansi.reset) });
-    for (mcp_notes.items) |note| try ui.line("{s}{s}{s}\n", .{ ui.paint(term.ansi.dim), note, ui.paint(term.ansi.reset) });
+    for (mcp_notes.items) |note| try ui.line("{s}{f}{s}\n", .{ ui.paint(term.ansi.dim), term.visible(note), ui.paint(term.ansi.reset) });
     try ui.noticeConventions();
     if (ui.raw_in) try ui.drawPrompt();
 

@@ -108,7 +108,10 @@ leaves the text.
 Assistant replies are rendered as markdown when stdout is a terminal:
 headings, fenced and indented code (a dim `│` bar, body verbatim),
 lists, quotes, rules, and inline `code`, **bold** and *italic*.
-Anything it does not recognise passes through as text. A reply is
+Anything it does not recognise passes through as text. Control characters
+in what a model, tool or server sends are spelled out (`^[` for ESC), never
+obeyed, so a command cannot hide part of itself; only `!command` output and
+piped replies are left as they are. A reply is
 rendered line by line as it streams, so a heading is styled before it
 prints; a line still arriving when the turn is interrupted is printed
 as-is and an open code block is closed. Piped output is the model's
