@@ -32,7 +32,9 @@ is rebuilt from the stored turns on every start.
 Limits, so a refusal is never a surprise: `read`, `edit` and `write` work
 up to 16 MiB per file (`read` pages within it by line; over it, the
 result says so and names a `tail -c` that works); one tool result is at
-most 64 KB, with a marker saying where it was cut and how to continue. A
+most 64 KB, with a marker saying where it was cut and how to continue.
+Longer `bash` output keeps its start and, mostly, its end, where a build
+says what went wrong; the command itself runs on, up to 64 MiB of output. A
 `bash` command is stopped after 60 s without output or 10 minutes in all;
 a `timeout` from the model limits the whole run instead. A process it
 leaves in the background does not hold it up: the result comes back when
@@ -134,7 +136,7 @@ output lands between the model's deltas and the reply goes on below
 it. One at a time — a second is refused — and `esc` interrupts it
 together with whatever else is running, since there is one interrupt
 flag. The output is capped at 4 MiB (the command is stopped and the
-line says so); the `bash` tool's 64 KB cap is unchanged. `  !ls` with a
+line says so). `  !ls` with a
 leading space is a prompt, as typed. `!` alone prints the usage.
 
 ```

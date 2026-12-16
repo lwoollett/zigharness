@@ -1614,11 +1614,63 @@ test "runShell: the streams come back apart, with the exit status; the output ca
     try testing.expectEqualStrings("output limit exceeded", capped.term_text);
     try testing.expect(std.mem.startsWith(u8, capped.stdout, "first\ny\n"));
     try testing.expect(capped.stdout.len <= 8192);
+}
 
-    // The default cap still stops the model's own tool path.
-    const tool_capped = tools.bash(ctx, "{\"command\":\"yes | head -c 200000\"}");
-    try testing.expect(tool_capped.failed);
-    try testing.expect(std.mem.indexOf(u8, tool_capped.text, "exit: output limit exceeded\n") != null);
+/// The numbers `seq` printed, one a line, that a clipped text shows: they
+/// must run from `first` without a gap. Returns the last one.
+fn expectRun(text: []const u8, first: usize) !usize {
+    var want = first;
+    var it = std.mem.tokenizeScalar(u8, text, '\n');
+    while (it.next()) |ln| : (want += 1) try testing.expectEqual(want, try std.fmt.parseInt(usize, ln, 10));
+    return want - 1;
+}
+
+test "bash: output past the limit keeps its start and its end, and the command finishes" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = tools.Context{ .alloc = a, .io = testing.io, .cwd = "." };
+
+    // Seen live: a 134 KB build log was killed at 64 KB, so the build never
+    // finished and what the model got was the part without the error.
+    const r = tools.bash(ctx, "{\"command\":\"seq 1 40000; echo the reason >&2; exit 2\"}");
+    try testing.expect(r.failed);
+    try testing.expect(r.text.len <= tools.max_output_bytes + 1024);
+    const top = "exit: exited with code 2\n--- stdout ---\n";
+    const bottom = "--- stderr ---\nthe reason\n";
+    try testing.expect(std.mem.startsWith(u8, r.text, top));
+    try testing.expect(std.mem.endsWith(u8, r.text, bottom));
+    const out = r.text[top.len .. r.text.len - bottom.len];
+    // Whole lines on both sides of the marker, nothing missing but what
+    // it counts, and more of the end than of the start.
+    const gap = std.mem.indexOf(u8, out, "... [").?;
+    const gap_end = std.mem.indexOfScalarPos(u8, out, gap, '\n').? + 1;
+    const last_before = try expectRun(out[0..gap], 1);
+    const tail = out[gap_end..];
+    const first_after = try std.fmt.parseInt(usize, tail[0..std.mem.indexOfScalar(u8, tail, '\n').?], 10);
+    try testing.expectEqual(@as(usize, 40000), try expectRun(tail, first_after));
+    var missing: usize = 0;
+    for (last_before + 1..first_after) |n| missing += std.fmt.count("{d}\n", .{n});
+    try testing.expect(std.mem.startsWith(u8, out[gap..], try std.fmt.allocPrint(a, "... [{d} bytes omitted here; ", .{missing})));
+    try testing.expect(tail.len > 2 * gap);
+
+    // Both streams long: they share the one limit, each with its ends.
+    const both = tools.bash(ctx, "{\"command\":\"seq 1 40000; seq 1 40000 >&2\"}");
+    try testing.expect(!both.failed);
+    try testing.expect(both.text.len <= tools.max_output_bytes + 1024);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, both.text, " bytes omitted here"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, both.text, "\n40000\n"));
+
+    // One endless line has no line end to cut at.
+    const wide = tools.bash(ctx, "{\"command\":\"head -c 200000 /dev/zero | tr '\\\\0' x; echo end\"}");
+    try testing.expect(wide.text.len > tools.max_output_bytes / 2 and wide.text.len <= tools.max_output_bytes + 1024);
+    try testing.expect(std.mem.indexOf(u8, wide.text, "x\n... [") != null);
+    try testing.expect(std.mem.endsWith(u8, wide.text, "xend\n"));
+
+    // One that will print for ever is still stopped.
+    const flood = tools.bash(ctx, "{\"command\":\"yes\"}");
+    try testing.expect(flood.failed);
+    try testing.expect(std.mem.startsWith(u8, flood.text, "exit: output limit exceeded\n"));
 }
 
 // ---- mcp.zig: integration against the built echo server

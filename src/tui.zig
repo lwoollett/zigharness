@@ -328,11 +328,11 @@ const ShellWorker = struct {
     }
 };
 
-/// What a `!command` may print before it is stopped. The tool's 64 KB
-/// cap stops the command and the screen must show everything, so the
-/// display path gets a display-sized cap instead: unbounded output
-/// would buffer for the whole run (the 60 s timeout is an *inactivity*
-/// one and never fires while output flows).
+/// What a `!command` may print before it is stopped. The screen shows
+/// everything, so it does not get the tool's 64 KB of start and end but a
+/// display-sized cap: unbounded output would buffer for the whole run
+/// (the 60 s timeout is an *inactivity* one and never fires while output
+/// flows).
 pub const shell_max_output_bytes: usize = 4 * 1024 * 1024;
 
 const Ui = struct {
