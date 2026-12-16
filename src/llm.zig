@@ -75,7 +75,7 @@ pub const Error = error{
 } || std.http.Client.RequestError || std.http.Client.Request.ReceiveHeadError || std.Io.Writer.Error;
 
 /// Callbacks for one streaming call. All run synchronously on the caller's
-/// thread, inside `stream`.
+/// thread, inside `stream` — except `tick`, see there.
 pub const Handler = struct {
     ctx: *anyopaque = undefined,
     /// Each text delta, in order. Never called when the model only calls tools.
@@ -84,8 +84,9 @@ pub const Handler = struct {
     on_reason: *const fn (ctx: *anyopaque, text: []const u8) void = ignoreReason,
     /// Progress for a busy indicator: "retry 2/8", "HTTP 503".
     on_status: *const fn (ctx: *anyopaque, msg: []const u8) void = ignoreStatus,
-    /// Polled between chunks and throughout retry sleeps so a UI can
-    /// redraw and the caller can abort.
+    /// Polled between chunks, throughout retry sleeps and while the model
+    /// is silent, so the caller can abort. That last one is the watchdog's
+    /// thread: look at atomics here and nothing else.
     tick: *const fn (ctx: *anyopaque) error{Interrupted}!void = ignoreTick,
 
     fn ignoreText(_: *anyopaque, _: []const u8) void {}
@@ -366,6 +367,9 @@ pub fn stream(
     while (true) {
         attempt += 1;
         return streamOnce(alloc, io, uri, auth, body, handler, cfg) catch |e| {
+            // An interrupt cuts a blocked call by closing its socket, and
+            // what that surfaces as here is only the symptom.
+            try handler.tick(handler.ctx);
             const transient = (e == error.HttpStatus and (last_status == 429 or last_status == 503)) or
                 (e == error.Stall and !delivered_any);
             if (!transient or attempt >= cfg.max_retries) return e;
@@ -404,19 +408,17 @@ fn streamOnce(
     var client: std.http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
 
-    var req = try std.http.Client.request(&client, .POST, uri, .{
-        .redirect_behavior = .unhandled,
-        .extra_headers = &.{
-            .{ .name = "authorization", .value = auth },
-            .{ .name = "content-type", .value = "application/json" },
-            .{ .name = "accept", .value = "text/event-stream" },
-        },
-        .keep_alive = false,
-    });
+    const headers = [_]std.http.Header{
+        .{ .name = "authorization", .value = auth },
+        .{ .name = "content-type", .value = "application/json" },
+        .{ .name = "accept", .value = "text/event-stream" },
+    };
+    var req = try openRequest(&client, uri, &headers, handler);
     defer req.deinit();
     delivered_any = false;
     var watchdog = Watchdog{
         .io = io,
+        .handler = handler,
         .fd = req.connection.?.stream_reader.stream.socket.handle,
         .timeout_ms = cfg.stall_timeout_ms,
         .last_data_ms = std.atomic.Value(i64).init(clockMs(io)),
@@ -511,12 +513,45 @@ fn streamOnce(
     return acc.finish(alloc);
 }
 
-/// Ends a stream that has gone silent. The client has no read timeout
-/// and the kernel's SO_RCVTIMEO makes Io.Threaded panic on EAGAIN, so
-/// the watchdog shuts the socket down, which wakes the blocked read with
-/// a normal EOF.
+/// Connect and build the request. Name lookup, TCP connect and the TLS
+/// handshake all block before there is a socket for the watchdog to shut,
+/// so they run as a task of their own, which an interrupt cancels. (glibc's
+/// name lookup cannot be cancelled; it gives up by itself in seconds.)
+fn openRequest(client: *std.http.Client, uri: std.Uri, headers: []const std.http.Header, handler: Handler) Error!std.http.Client.Request {
+    const Open = struct {
+        fn run(c: *std.http.Client, u: std.Uri, h: []const std.http.Header, done: *std.Io.Event) std.http.Client.RequestError!std.http.Client.Request {
+            defer done.set(c.io);
+            return c.request(.POST, u, .{ .redirect_behavior = .unhandled, .extra_headers = h, .keep_alive = false });
+        }
+    };
+    const io = client.io;
+    var done: std.Io.Event = .unset;
+    // No thread to spare: connect on this one, as it always was.
+    var task = io.concurrent(Open.run, .{ client, uri, headers, &done }) catch return Open.run(client, uri, headers, &done);
+    while (true) {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(watch_ms), .clock = .boot } }) catch {};
+        if (done.isSet()) return task.await(io);
+        handler.tick(handler.ctx) catch |e| {
+            // It may still have connected at the last moment.
+            if (task.cancel(io)) |opened| {
+                var req = opened;
+                req.deinit();
+            } else |_| {}
+            return e;
+        };
+    }
+}
+
+/// How often a blocked call looks for an interrupt.
+const watch_ms: i64 = 50;
+
+/// Ends a stream that has gone silent, or that the user interrupted while
+/// it was. The client has no read timeout and the kernel's SO_RCVTIMEO
+/// makes Io.Threaded panic on EAGAIN, so the watchdog shuts the socket
+/// down, which wakes the blocked read with a normal EOF.
 const Watchdog = struct {
     io: std.Io,
+    handler: Handler,
     fd: std.posix.socket_t,
     timeout_ms: i64,
     last_data_ms: std.atomic.Value(i64),
@@ -528,10 +563,11 @@ const Watchdog = struct {
 
     fn main(w: *Watchdog) void {
         while (true) {
-            w.done.waitTimeout(w.io, .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .boot } }) catch {};
+            w.done.waitTimeout(w.io, .{ .duration = .{ .raw = .fromMilliseconds(watch_ms), .clock = .boot } }) catch {};
             if (w.done.isSet()) return;
             const idle = clockMs(w.io) - w.last_data_ms.load(.acquire);
-            if (idle >= w.timeout_ms) {
+            const interrupted = if (w.handler.tick(w.handler.ctx)) |_| false else |_| true;
+            if (interrupted or idle >= w.timeout_ms) {
                 w.fired.store(true, .release);
                 _ = std.c.shutdown(w.fd, std.posix.SHUT.RDWR);
                 return;

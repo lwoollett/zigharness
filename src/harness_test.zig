@@ -1316,6 +1316,50 @@ test "a model call returns as soon as its reply ends, not at the watchdog's next
     try testing.expect(zom.wallClockMillis() - started < 1_000);
 }
 
+test "an interrupt ends a model call that has gone silent, never answered, or is still connecting" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    // A listener whose queue is full ignores further connections, so
+    // connecting to it waits for the kernel to give up, two minutes on.
+    var full_port: u16 = 41100;
+    var full = while (full_port < 41120) : (full_port += 1) {
+        const address = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = full_port } };
+        break address.listen(io, .{ .kernel_backlog = 0 }) catch continue;
+    } else return error.NoPort;
+    defer full.deinit(io);
+    const filler = try (std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = full_port } }).connect(io, .{ .mode = .stream });
+    defer filler.close(io);
+
+    // The flag used to be read between chunks only: with no chunk coming,
+    // esc did nothing and quitting hung until the 120 s stall timeout.
+    const Case = struct { reply: MockLlm.Reply, port: u16 };
+    for ([_]Case{
+        .{ .reply = .silent, .port = mock.port },
+        .{ .reply = .mute, .port = mock.port },
+        .{ .reply = .mute, .port = full_port },
+    }) |case| {
+        mock.reply = case.reply;
+        var esc = DelayedFlag{};
+        const presser = try std.Thread.spawn(.{}, DelayedFlag.run, .{ &esc, 200 });
+        defer presser.join();
+        const started = zom.wallClockMillis();
+        const cfg = llm.Config{ .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{case.port}), .api_key = "k", .model = "m" };
+        const r = llm.stream(a, io, cfg, "system", &.{.{ .role = .user, .content = "hi" }}, &.{}, .{ .ctx = &esc, .tick = DelayedFlag.tick });
+        try testing.expectError(error.Interrupted, r);
+        const took = zom.wallClockMillis() - started;
+        try testing.expect(took >= 200 and took < 3_000);
+    }
+}
+
 fn group(alloc: std.mem.Allocator, n: usize, bytes: usize) ![]model.Message {
     const filler = try alloc.alloc(u8, bytes);
     @memset(filler, 'x');
@@ -1453,6 +1497,12 @@ const DelayedFlag = struct {
     fn run(self: *DelayedFlag, ms: i64) void {
         (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .boot } }).sleep(testing.io) catch {};
         self.flag.store(true, .release);
+    }
+
+    /// As an `llm.Handler.tick`.
+    fn tick(ctx: *anyopaque) error{Interrupted}!void {
+        const self: *DelayedFlag = @ptrCast(@alignCast(ctx));
+        if (self.flag.load(.acquire)) return error.Interrupted;
     }
 };
 
@@ -2632,11 +2682,8 @@ test "tui: !command mid-turn prints between deltas and the reply goes on below i
 
     // Interrupt while both run: esc sets the one flag — the job stops
     // ("interrupted by user" within a poll tick) and the turn ends
-    // interrupted too. The turn's own limit stands (README: "a silent
-    // model call at the next chunk"): the stream is blocked reading
-    // until the mock's pause ends, so the held chunk may land before
-    // the turn notices — but the turn does not complete normally, and
-    // there is no further model call.
+    // interrupted too, without waiting for the line the mock holds back,
+    // and there is no further model call.
     const before2 = tui_pty.out.items.len;
     try tui_pty.send("again\r");
     _ = try tui_pty.expectPos(a, before2, "line one\r\n", 100);
@@ -2647,6 +2694,7 @@ test "tui: !command mid-turn prints between deltas and the reply goes on below i
     _ = try tui_pty.expectPos(a, before2, "interrupted by user\r\n", 60); // ~1 s: 10 rounds of 50 ms + slack
     _ = try tui_pty.expectPos(a, before2, "⨯ interrupted\r\n", 100);
     try tui_pty.expectQuiet(a, 400);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[before2..], "line two") == null);
     try testing.expectEqual(@as(usize, 2), mock.requests.load(.acquire));
 
     // Nothing is left running: no `sleep 30` survived, and a fresh `!`
@@ -2659,6 +2707,39 @@ test "tui: !command mid-turn prints between deltas and the reply goes on below i
     _ = try tui_pty.expectPos(a, echo3, "after\r\n", 40);
     try tui_pty.expectQuiet(a, 400);
     try tui_pty.finish(a, io);
+}
+
+test "tui: a silent model does not hold up esc or /quit" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .silent;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tui_pty = try PtyTui.spawn(a, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    defer tui_pty.abort(io);
+
+    // Seen live: with the model silent, esc showed `interrupting…` and
+    // nothing happened, and /quit froze the terminal in raw mode, so not
+    // even ctrl+c got out.
+    try tui_pty.send("hello\r");
+    try tui_pty.expect(a, "line one", 100);
+    try tui_pty.send("\x1b");
+    try tui_pty.expect(a, "⨯ interrupted", 40);
+    try tui_pty.expectQuiet(a, 400);
+
+    const before = tui_pty.out.items.len;
+    try tui_pty.send("again\r");
+    _ = try tui_pty.expectPos(a, before, "line one", 100);
+    const started = zom.wallClockMillis();
+    try tui_pty.finish(a, io);
+    try testing.expect(zom.wallClockMillis() - started < 3_000);
 }
 
 test "tui: a second !command is refused while one runs; !output is capped at 4 MiB; quitting joins the job" {
@@ -2952,7 +3033,7 @@ const MockLlm = struct {
     body_mutex: zom.Mutex = .{},
     last_body: std.ArrayList(u8) = .empty,
 
-    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline, retry_then_ok };
+    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline, retry_then_ok, silent, mute };
 
     const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
@@ -3068,6 +3149,18 @@ const MockLlm = struct {
                 chunk(&w.interface, text_done);
                 w.interface.writeAll("0\r\n\r\n") catch return;
                 w.interface.flush() catch return;
+            },
+            .silent, .mute => {
+                // A model that goes quiet: after its first line, or
+                // without answering at all. The wait ends when the client
+                // hangs up, and is bounded so that a client which never
+                // does fails its test rather than hanging it.
+                if (self.reply == .silent) {
+                    w.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n") catch return;
+                    chunk(&w.interface, text_first);
+                }
+                var fds = [1]std.posix.pollfd{.{ .fd = conn.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.posix.poll(&fds, 10_000) catch {};
             },
             .no_trailing_newline => {
                 // The real model's shape: the content ends WITHOUT a

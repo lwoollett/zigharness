@@ -1558,6 +1558,27 @@ pub fn run(o: Options) !u8 {
     defer ui.decoder.deinit(o.ui_alloc);
     defer ui.md.deinit();
 
+    // Never leave the agent running past the UI — on ANY exit, not
+    // just a quit key. A render error (a closed terminal, a failed
+    // write) used to unwind this frame with the worker thread still
+    // live, still writing events into `ui.shared` and round-trips into
+    // the store while they were being torn down: the cycle-26
+    // segfault. Interrupt first (tools and model calls look at the flag
+    // every 100 ms or sooner), then join before the frame is invalid.
+    defer if (ui.busy) {
+        ui.shared.interrupt.store(true, .release);
+        ui.worker.?.join();
+    };
+    // The `!command` job too: the flag stops its command (the executor
+    // polls it every 100 ms), then join before the frame is invalid.
+    defer if (ui.shell_running) {
+        ui.shared.interrupt.store(true, .release);
+        ui.shell_thread.?.join();
+    };
+
+    // Declared after the joins, so it runs before them: should one have to
+    // wait (a name lookup cannot be cut short), the terminal is already
+    // out of raw mode and ctrl+c works.
     var raw = term.RawMode{};
     if (ui.raw_in) {
         try raw.enter();
@@ -1580,24 +1601,6 @@ pub fn run(o: Options) !u8 {
     for (mcp_notes.items) |note| try ui.line("{s}{s}{s}\n", .{ ui.paint(term.ansi.dim), note, ui.paint(term.ansi.reset) });
     try ui.noticeConventions();
     if (ui.raw_in) try ui.drawPrompt();
-
-    // Never leave the agent running past the UI — on ANY exit, not
-    // just a quit key. A render error (a closed terminal, a failed
-    // write) used to unwind this frame with the worker thread still
-    // live, still writing events into `ui.shared` and round-trips into
-    // the store while they were being torn down: the cycle-26
-    // segfault. Interrupt first (tools poll the flag, the stream loop
-    // checks between chunks), then join before the frame is invalid.
-    defer if (ui.busy) {
-        ui.shared.interrupt.store(true, .release);
-        ui.worker.?.join();
-    };
-    // The `!command` job too: the flag stops its command (the executor
-    // polls it every 100 ms), then join before the frame is invalid.
-    defer if (ui.shell_running) {
-        ui.shared.interrupt.store(true, .release);
-        ui.shell_thread.?.join();
-    };
 
     var events: std.ArrayList(agent.Event) = .empty;
     var keys: std.ArrayList(Key) = .empty;
