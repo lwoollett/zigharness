@@ -12,8 +12,10 @@ const model = @import("model.zig");
 /// `read` can show is one `edit` can touch.
 pub const max_read_bytes: usize = 16 * 1024 * 1024;
 /// Ceiling on one tool result fed back to the model; `read` pages within
-/// it and `bash` stops a command that floods it.
+/// it and `bash` keeps the start and the end of what a command printed.
 pub const max_output_bytes: usize = 64 * 1024;
+/// A command that has printed this much is not going to stop by itself.
+pub const max_flood_bytes: usize = 64 * 1024 * 1024;
 /// Cap on what `edit` may load and what `write` will accept: the read
 /// cap. A model emitting an endless write otherwise gets an unbounded
 /// allocation on a path where failure is invisible to it.
@@ -39,10 +41,11 @@ pub const Context = struct {
     cwd: []const u8,
     /// Polled while a command runs; set to cut it short.
     interrupt: ?*std.atomic.Value(bool) = null,
-    /// Output a `bash` command may produce on either stream before it
-    /// is stopped ("output limit exceeded"). The default is the cap on
-    /// what is fed back to the model; the TUI's `!command` path, whose
-    /// output only goes to the screen, raises it.
+    /// How much of a command's output to return. For the model's `bash`
+    /// that is both streams together, start and end, while the command
+    /// runs on. For `runShell` (the TUI's `!command`, which raises it:
+    /// that output only goes to the screen) it is what either stream may
+    /// produce before the command is stopped ("output limit exceeded").
     max_output_bytes: usize = max_output_bytes,
 };
 
@@ -355,7 +358,71 @@ pub const ShellRun = struct {
 pub const Limits = struct {
     quiet_ms: ?i64 = null,
     total_ms: ?i64 = null,
+    /// Past `ctx.max_output_bytes`, drop the middle of the output and let
+    /// the command go on, instead of stopping it.
+    keep_ends: bool = false,
 };
+
+/// Output within a budget: all of it, or its start and its end. The
+/// middle is dropped as it arrives, so memory stays bounded whatever a
+/// command prints. Three quarters go to the end: that is where a build or
+/// a test run says what went wrong.
+const Ends = struct {
+    buf: std.ArrayList(u8) = .empty,
+    /// Bytes dropped so far, all from after `startLen` of the budget.
+    dropped: usize = 0,
+    budget: usize = 0,
+
+    fn startLen(budget: usize) usize {
+        return budget / 4;
+    }
+
+    /// Cut down to `budget` bytes. Repeatable, with the same budget or a
+    /// smaller one.
+    fn squeeze(self: *Ends, budget: usize) void {
+        const b = self.buf.items;
+        if (b.len <= budget) return;
+        const start = startLen(budget);
+        const end = budget - start;
+        std.mem.copyForwards(u8, b[start..budget], b[b.len - end ..]);
+        self.dropped += b.len - budget;
+        self.budget = budget;
+        self.buf.shrinkRetainingCapacity(budget);
+    }
+
+    /// The text, with a line where the middle was. Cut at line ends where
+    /// one is near, so neither side shows half a line as if it were whole.
+    fn toText(self: *Ends, alloc: std.mem.Allocator, hint: []const u8) ![]const u8 {
+        if (self.dropped == 0) return self.buf.toOwnedSlice(alloc);
+        const b = self.buf.items;
+        const near = 4096;
+        var start: []const u8 = b[0..startLen(self.budget)];
+        var end: []const u8 = b[start.len..];
+        if (std.mem.lastIndexOfScalar(u8, start, '\n')) |i| {
+            if (start.len - i <= near) start = start[0 .. i + 1];
+        }
+        if (std.mem.indexOfScalar(u8, end, '\n')) |i| {
+            if (i < near and i + 1 < end.len) end = end[i + 1 ..];
+        }
+        const omitted = self.dropped + b.len - start.len - end.len;
+        const nl: []const u8 = if (start.len > 0 and start[start.len - 1] != '\n') "\n" else "";
+        const text = try std.fmt.allocPrint(alloc, "{s}{s}... [{d} bytes omitted here; {s}]\n{s}", .{ start, nl, omitted, hint, end });
+        self.buf.deinit(alloc);
+        self.* = .{};
+        return text;
+    }
+};
+
+/// `text` within `max` bytes, as `bash` output is kept: whole, or its
+/// start and its end.
+pub fn clip(alloc: std.mem.Allocator, text: []const u8, max: usize, hint: []const u8) ![]const u8 {
+    if (text.len <= max) return text;
+    var ends = Ends{};
+    errdefer ends.buf.deinit(alloc);
+    try ends.buf.appendSlice(alloc, text);
+    ends.squeeze(max);
+    return ends.toText(alloc, hint);
+}
 
 const BashArgs = struct {
     command: []const u8,
@@ -368,9 +435,9 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
         else => |p| return Args(BashArgs).failResult(ctx, "bash", p),
     };
     const limits: Limits = if (a.timeout) |ms|
-        .{ .total_ms = std.math.clamp(ms, 100, max_bash_timeout_ms) }
+        .{ .keep_ends = true, .total_ms = std.math.clamp(ms, 100, max_bash_timeout_ms) }
     else
-        .{ .quiet_ms = default_bash_quiet_ms, .total_ms = max_bash_timeout_ms };
+        .{ .keep_ends = true, .quiet_ms = default_bash_quiet_ms, .total_ms = max_bash_timeout_ms };
     const run = runShellLimited(ctx, a.command, limits) catch |e|
         return fail(ctx, "bash failed to start: {s}", .{explain(e)});
 
@@ -430,8 +497,9 @@ pub fn runShellLimited(ctx: Context, command: []const u8, limits: Limits) !Shell
         child.kill(ctx.io);
     };
 
-    var out = [2]std.ArrayList(u8){ .empty, .empty };
-    errdefer for (&out) |*o| o.deinit(ctx.alloc);
+    const max = ctx.max_output_bytes;
+    var out = [2]Ends{ .{}, .{} };
+    errdefer for (&out) |*o| o.buf.deinit(ctx.alloc);
     var fds: [2]std.posix.pollfd = undefined;
     for (&fds, pipes) |*fd, p| fd.* = .{ .fd = p.handle, .events = std.posix.POLL.IN, .revents = 0 };
 
@@ -454,9 +522,14 @@ pub fn runShellLimited(ctx: Context, command: []const u8, limits: Limits) !Shell
             var buf: [16 * 1024]u8 = undefined;
             const n = std.posix.read(fd.fd, &buf) catch 0; // unreadable is as good as ended
             if (n == 0) fd.fd = -1; // poll skips a negative fd
-            const room = ctx.max_output_bytes - o.items.len;
-            try o.appendSlice(ctx.alloc, buf[0..@min(n, room)]);
-            if (n > room) break :run "output limit exceeded";
+            try o.buf.appendSlice(ctx.alloc, buf[0..n]);
+            if (limits.keep_ends) {
+                if (o.buf.items.len >= 2 * max) o.squeeze(max);
+                if (o.dropped > max_flood_bytes) break :run "output limit exceeded";
+            } else if (o.buf.items.len > max) {
+                o.buf.shrinkRetainingCapacity(max);
+                break :run "output limit exceeded";
+            }
         }
         const open = fds[0].fd >= 0 or fds[1].fd >= 0;
 
@@ -483,9 +556,17 @@ pub fn runShellLimited(ctx: Context, command: []const u8, limits: Limits) !Shell
         if (limits.total_ms) |ms| if (now - started >= ms) break "timed out";
     };
 
-    const stdout = try out[0].toOwnedSlice(ctx.alloc);
+    if (limits.keep_ends) {
+        // One result holds both streams: half the room each, and what a
+        // short one leaves goes to the other.
+        for (&out) |*o| o.squeeze(max);
+        const lens = [2]usize{ out[0].buf.items.len, out[1].buf.items.len };
+        for (&out, 0..) |*o, i| o.squeeze(@max(max / 2, max -| lens[1 - i]));
+    }
+    const hint = "to see it all, run again with the output in a file (cmd >log 2>&1) and read that";
+    const stdout = try out[0].toText(ctx.alloc, hint);
     errdefer ctx.alloc.free(stdout);
-    const stderr = try out[1].toOwnedSlice(ctx.alloc);
+    const stderr = try out[1].toText(ctx.alloc, hint);
     errdefer ctx.alloc.free(stderr);
     if (stopped) |why| return .{ .stdout = stdout, .stderr = stderr, .stopped = why, .term_text = why, .failed = true };
     // Term.format, not "{t}": the tag name alone drops the exit code the
