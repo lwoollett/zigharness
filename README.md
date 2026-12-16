@@ -16,7 +16,8 @@ prompt ──► LLM ──► tool calls? ──no──► answer
 
 Assistant text streams token-by-token (SSE). Each round-trip is a `Turn`
 stored in the session's zom sequence the moment its tool results are in,
-so a failed call mid-loop leaves a session you can resume. The transcript
+so a failed call mid-loop leaves a session you can resume; the prompt and
+any text that had arrived are kept too. The transcript
 is rebuilt from the stored turns on every start.
 
 - `read` — file → numbered lines (offset/limit)
