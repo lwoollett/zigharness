@@ -315,14 +315,14 @@ const ShellWorker = struct {
             .failed = true,
         };
         w.gpa.free(w.command);
-        // After the output, the status line — only when it is not a
-        // clean 0 (the caller decides; here it is always a failure).
+        // After the output, the status line — only when there is more to
+        // say than a clean exit.
         const exit_line: []const u8 = if (res.failed) blk: {
             var aw: std.Io.Writer.Allocating = .init(a);
             var it = std.mem.splitScalar(u8, res.term_text, '\n');
             while (it.next()) |ln| aw.writer.print("{s}\n", .{ln}) catch {};
             break :blk aw.toOwnedSlice() catch "";
-        } else "";
+        } else if (res.background) "left running in the background; its further output is not shown\n" else "";
         w.shared.push(.{ .shell_end = .{ .stdout = res.stdout, .stderr = res.stderr, .exit_line = exit_line, .arena = arena } });
         w.done.store(true, .release);
     }

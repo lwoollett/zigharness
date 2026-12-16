@@ -18,7 +18,13 @@ pub const max_output_bytes: usize = 64 * 1024;
 /// cap. A model emitting an endless write otherwise gets an unbounded
 /// allocation on a path where failure is invisible to it.
 pub const max_edit_bytes: usize = max_read_bytes;
-pub const default_bash_timeout_ms: i64 = 60_000;
+/// A command with no `timeout` of its own is stopped after this long
+/// without output: a hang is caught, a long build that keeps printing
+/// is not.
+pub const default_bash_quiet_ms: i64 = 60_000;
+/// The most a `timeout` may ask for, and where a command without one is
+/// stopped however much it prints.
+pub const max_bash_timeout_ms: i64 = 600_000;
 
 pub const Result = struct {
     /// Text for the tool-result message.
@@ -47,7 +53,7 @@ pub const read_schema =
 ++ "";
 
 pub const bash_schema =
-    \\{"type":"object","properties":{"command":{"type":"string","description":"The shell command to run via bash -c."},"timeout":{"type":"integer","description":"Timeout in milliseconds (default 60000, max 600000)."}},"required":["command"]}
+    \\{"type":"object","properties":{"command":{"type":"string","description":"The shell command to run via bash -c."},"timeout":{"type":"integer","description":"Total time limit in milliseconds (max 600000). Without it the command is stopped after 60000 ms with no output, or 600000 ms in all."}},"required":["command"]}
 ++ "";
 
 pub const edit_schema =
@@ -339,6 +345,16 @@ pub const ShellRun = struct {
     term_text: []const u8,
     /// The command did not finish cleanly: stopped, or a failing status.
     failed: bool,
+    /// bash is done, but a process it left in the background still has
+    /// the output open: that process runs on, and what it prints is lost.
+    background: bool = false,
+};
+
+/// When a running command is stopped: after this long without output,
+/// and after this long altogether.
+pub const Limits = struct {
+    quiet_ms: ?i64 = null,
+    total_ms: ?i64 = null,
 };
 
 const BashArgs = struct {
@@ -351,14 +367,18 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
         .ok => |v| v,
         else => |p| return Args(BashArgs).failResult(ctx, "bash", p),
     };
-    const ms = std.math.clamp(a.timeout orelse default_bash_timeout_ms, 100, 600_000);
-    const run = runShellMs(ctx, a.command, ms) catch |e|
+    const limits: Limits = if (a.timeout) |ms|
+        .{ .total_ms = std.math.clamp(ms, 100, max_bash_timeout_ms) }
+    else
+        .{ .quiet_ms = default_bash_quiet_ms, .total_ms = max_bash_timeout_ms };
+    const run = runShellLimited(ctx, a.command, limits) catch |e|
         return fail(ctx, "bash failed to start: {s}", .{explain(e)});
 
     var aw: std.Io.Writer.Allocating = .init(ctx.alloc);
     errdefer aw.deinit();
     const w = &aw.writer;
     w.print("exit: {s}\n", .{run.term_text}) catch {};
+    if (run.background) w.writeAll("note: a background process was left running with this command's output still open. What it prints from now on is lost and may end it; to keep one alive, redirect its output (cmd >log 2>&1 &).\n") catch {};
     if (run.stdout.len > 0) {
         w.writeAll("--- stdout ---\n") catch {};
         w.writeAll(run.stdout) catch {};
@@ -373,14 +393,21 @@ pub fn bash(ctx: Context, args_json: []const u8) Result {
 }
 
 /// Run one shell line in the session cwd — the same executor the `bash`
-/// tool uses, with the tool's default timeout — for a caller that shows
-/// the output itself (the TUI's `!command`). Everything it returns is
-/// allocated from `ctx.alloc`.
+/// tool uses — for a caller that shows the output itself (the TUI's
+/// `!command`). Stopped after `default_bash_quiet_ms` without output; no
+/// limit in all, since the user is there to interrupt it. Everything it
+/// returns is allocated from `ctx.alloc`.
 pub fn runShell(ctx: Context, command: []const u8) !ShellRun {
-    return runShellMs(ctx, command, default_bash_timeout_ms);
+    return runShellLimited(ctx, command, .{ .quiet_ms = default_bash_quiet_ms });
 }
 
-fn runShellMs(ctx: Context, command: []const u8, ms: i64) !ShellRun {
+/// Run a command under `limits`, the interrupt flag and the output cap,
+/// all checked on every pass whatever the command is doing: printing
+/// without a pause, running on with its output closed, or gone with a
+/// background job still holding the pipes. (They were only checked when
+/// nothing had been printed for 100 ms, and not at all once the output
+/// was closed, so such commands could not be stopped.)
+pub fn runShellLimited(ctx: Context, command: []const u8, limits: Limits) !ShellRun {
     var child = try std.process.spawn(ctx.io, .{
         .argv = &.{ "bash", "-c", command },
         .cwd = .{ .path = ctx.cwd },
@@ -391,58 +418,97 @@ fn runShellMs(ctx: Context, command: []const u8, ms: i64) !ShellRun {
         // bash's children keep the pipes open and the read never ends.
         .pgid = 0,
     });
-    defer child.kill(ctx.io);
+    // The pipes are polled here; `child` keeps only the process to reap.
+    const pipes = [2]std.Io.File{ child.stdout.?, child.stderr.? };
+    child.stdout = null;
+    child.stderr = null;
+    defer for (pipes) |p| p.close(ctx.io);
+    // A command that is cut short dies with everything it started. One
+    // that ended by itself has been reaped, and `id` is null.
+    defer if (child.id) |id| {
+        killGroup(id);
+        child.kill(ctx.io);
+    };
 
-    var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
-    var mr: std.Io.File.MultiReader = undefined;
-    mr.init(ctx.alloc, ctx.io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer mr.deinit();
+    var out = [2]std.ArrayList(u8){ .empty, .empty };
+    errdefer for (&out) |*o| o.deinit(ctx.alloc);
+    var fds: [2]std.posix.pollfd = undefined;
+    for (&fds, pipes) |*fd, p| fd.* = .{ .fd = p.handle, .events = std.posix.POLL.IN, .revents = 0 };
 
-    // Poll in short slices so the interrupt flag is seen within ~100ms.
-    // `ms` is an inactivity timeout, as std.process.run's was.
-    var idle_ms: i64 = 0;
-    var stopped: ?[]const u8 = null;
-    while (true) {
-        mr.fill(64, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .boot } }) catch |e| switch (e) {
-            error.EndOfStream => break,
-            error.Timeout => {
-                if (ctx.interrupt) |flag| {
-                    if (flag.load(.acquire)) {
-                        stopped = "interrupted by user";
-                        break;
-                    }
-                }
-                idle_ms += 100;
-                if (idle_ms >= ms) {
-                    stopped = "timed out";
-                    break;
-                }
-                continue;
-            },
-            else => break,
-        };
-        idle_ms = 0;
-        if (mr.reader(0).buffered().len > ctx.max_output_bytes or mr.reader(1).buffered().len > ctx.max_output_bytes) {
-            stopped = "output limit exceeded";
-            break;
+    const started = nowMs(ctx.io);
+    var last_output = started;
+    var term: ?std.process.Child.Term = null;
+    var exited_at: i64 = 0;
+    var background = false;
+    var nap: i32 = 1;
+    const stopped: ?[]const u8 = run: while (true) {
+        // With both pipes at their end there is only the exit to wait
+        // for, usually a moment away: look again soon, then less often.
+        const was_open = fds[0].fd >= 0 or fds[1].fd >= 0;
+        const ready = try std.posix.poll(&fds, if (was_open) 100 else nap);
+        if (!was_open) nap = @min(nap * 2, 50);
+        const now = nowMs(ctx.io);
+        if (ready > 0) last_output = now;
+        for (&fds, &out) |*fd, *o| {
+            if (fd.revents == 0) continue;
+            var buf: [16 * 1024]u8 = undefined;
+            const n = std.posix.read(fd.fd, &buf) catch 0; // unreadable is as good as ended
+            if (n == 0) fd.fd = -1; // poll skips a negative fd
+            const room = ctx.max_output_bytes - o.items.len;
+            try o.appendSlice(ctx.alloc, buf[0..@min(n, room)]);
+            if (n > room) break :run "output limit exceeded";
         }
-    }
-    if (stopped != null) killGroup(child.id.?);
+        const open = fds[0].fd >= 0 or fds[1].fd >= 0;
 
-    const term = child.wait(ctx.io) catch std.process.Child.Term{ .unknown = 0 };
-    const stdout = mr.toOwnedSlice(0) catch "";
-    const stderr = mr.toOwnedSlice(1) catch "";
+        if (term == null) {
+            term = reapIfExited(&child);
+            exited_at = now;
+            // What bash wrote before exiting may have landed since the
+            // poll above: go round once more before deciding anything.
+            if (term != null and open) continue;
+        }
+        if (term != null) {
+            if (!open) break null;
+            // A pipe still open is held by something bash left behind.
+            // Take what is there (it may never stop printing), then go.
+            if (ready == 0 or now - exited_at > 250) {
+                background = true;
+                break null;
+            }
+            continue;
+        }
+
+        if (ctx.interrupt) |flag| if (flag.load(.acquire)) break "interrupted by user";
+        if (limits.quiet_ms) |ms| if (now - last_output >= ms) break "timed out";
+        if (limits.total_ms) |ms| if (now - started >= ms) break "timed out";
+    };
+
+    const stdout = try out[0].toOwnedSlice(ctx.alloc);
     errdefer ctx.alloc.free(stdout);
+    const stderr = try out[1].toOwnedSlice(ctx.alloc);
     errdefer ctx.alloc.free(stderr);
-
     if (stopped) |why| return .{ .stdout = stdout, .stderr = stderr, .stopped = why, .term_text = why, .failed = true };
     // Term.format, not "{t}": the tag name alone drops the exit code the
     // model needs to tell success from failure.
     var tw: std.Io.Writer.Allocating = .init(ctx.alloc);
     errdefer tw.deinit();
-    try term.format(&tw.writer);
+    try term.?.format(&tw.writer);
     const term_text = try tw.toOwnedSlice();
-    return .{ .stdout = stdout, .stderr = stderr, .stopped = null, .term_text = term_text, .failed = !term.success() };
+    return .{ .stdout = stdout, .stderr = stderr, .stopped = null, .term_text = term_text, .failed = !term.?.success(), .background = background };
+}
+
+/// The child's exit status if it has exited, without waiting for it.
+fn reapIfExited(child: *std.process.Child) ?std.process.Child.Term {
+    var status: c_int = 0;
+    const pid = std.c.waitpid(child.id.?, &status, std.posix.W.NOHANG);
+    if (pid == 0) return null;
+    child.id = null; // reaped, so not ours to kill any more
+    if (pid < 0) return .{ .unknown = 0 };
+    return std.Io.Threaded.statusToTerm(@bitCast(status));
+}
+
+fn nowMs(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
 /// SIGKILL the child's whole process group: it was spawned with pgid 0,
