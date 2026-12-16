@@ -102,10 +102,16 @@ pub const McpServers = struct {
         const conn = self.owner(name) orelse return null;
         const mcp_name = name[conn.server_name.len + 2 ..];
         const res = mcp.callTool(conn, mcp_name, args_json) catch |e| {
-            const text = std.fmt.allocPrint(alloc, "mcp {s} failed: {s}", .{ conn.server_name, @errorName(e) }) catch "mcp call failed.";
+            const why: []const u8 = switch (e) {
+                error.Timeout => "timed out waiting for the server; it may still be working on the call",
+                error.Interrupted => "interrupted by user; the server may still be working on the call",
+                else => @errorName(e),
+            };
+            const text = std.fmt.allocPrint(alloc, "mcp {s} failed: {s}", .{ conn.server_name, why }) catch "mcp call failed.";
             return .{ .text = text, .failed = true };
         };
-        return .{ .text = res.text, .failed = res.failed };
+        const text = tools.clip(alloc, res.text, tools.max_output_bytes, "ask the tool for less at a time") catch res.text;
+        return .{ .text = text, .failed = res.failed };
     }
 };
 
@@ -593,9 +599,10 @@ pub const SteerQueue = struct {
 /// leaves a session that resumes.
 pub fn runTurn(t: Turn) !void {
     const alloc = t.alloc;
-    // Tools poll the interrupt flag while they run.
+    // Tools poll the interrupt flag while they run, MCP servers' too.
     var tctx = t.tools_ctx;
     tctx.interrupt = t.interrupt;
+    for (t.mcp_servers.conns) |c| c.interrupt = t.interrupt;
     try appendMessage(t.transcript, alloc, .{ .role = .user, .content = t.prompt });
     try t.sink.emit(t.sink.ctx, .{ .prompt = t.prompt });
 

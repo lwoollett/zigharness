@@ -2,6 +2,8 @@
 //! mcp.zig speaks: newline-delimited JSON-RPC over stdio, modern-era
 //! `_meta` on every request, `server/discover` + `tools/list` +
 //! `tools/call` (one echo tool). Reads one line at a time; exits at EOF.
+//! Two more tools answer when called but are not listed: `hold`, whose
+//! reply comes late, and `big`, whose reply is as long as it is asked to be.
 const std = @import("std");
 
 pub fn main(init: std.process.Init) !u8 {
@@ -10,6 +12,7 @@ pub fn main(init: std.process.Init) !u8 {
     var in_buf: [8192]u8 = undefined;
     var fr = std.Io.File.stdin().reader(io, &in_buf);
     const r = &fr.interface;
+    var held: ?i64 = null;
 
     while (true) {
         const line_opt = r.takeDelimiter('\n') catch break;
@@ -63,7 +66,30 @@ pub fn main(init: std.process.Init) !u8 {
                 (if (n == .string) n.string else "")
             else
                 "";
-            if (std.mem.eql(u8, name, "echo")) {
+            // The reply to a held call, an error, goes out just ahead of
+            // the next reply, in the same write: one read gets both.
+            if (held) |late| {
+                try stdoutWriter(io).print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"too late\"}}}}\n", .{late});
+                held = null;
+            }
+            if (std.mem.eql(u8, name, "hold")) {
+                held = id;
+            } else if (std.mem.eql(u8, name, "big")) {
+                var size: usize = 0;
+                if (params.object.get("arguments")) |a| {
+                    if (a == .object) {
+                        if (a.object.get("size")) |n| {
+                            if (n == .integer) size = @intCast(n.integer);
+                        }
+                    }
+                }
+                var aw: std.Io.Writer.Allocating = .init(alloc);
+                defer aw.deinit();
+                try aw.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"", .{id});
+                try aw.writer.splatByteAll('r', size);
+                try aw.writer.writeAll("\"}]}}\n");
+                try writeJson(io, aw.written());
+            } else if (std.mem.eql(u8, name, "echo")) {
                 var text: []const u8 = "";
                 if (params.object.get("arguments")) |a| {
                     if (a == .object) {
@@ -99,9 +125,13 @@ pub fn main(init: std.process.Init) !u8 {
 var out_buf: [4096]u8 = undefined;
 var stdout_fw: ?std.Io.File.Writer = null;
 
-fn writeJson(io: std.Io, bytes: []const u8) !void {
+fn stdoutWriter(io: std.Io) *std.Io.Writer {
     if (stdout_fw == null) stdout_fw = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    const w = &stdout_fw.?.interface;
+    return &stdout_fw.?.interface;
+}
+
+fn writeJson(io: std.Io, bytes: []const u8) !void {
+    const w = stdoutWriter(io);
     try w.writeAll(bytes);
     try w.flush();
 }

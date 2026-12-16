@@ -1787,6 +1787,116 @@ test "mcp: unknown method is a protocol error; spawn failure is SpawnFailed" {
     try testing.expectError(error.SpawnFailed, mcp.connect(a, io, missing));
 }
 
+test "mcp: a server that does not answer is given up on, and its late reply is not taken for the next one" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var conn = try mcp.connect(a, io, .{ .name = "echo", .argv = &.{try echoServerPath(a)} });
+    defer conn.deinit();
+
+    conn.timeout_ms = 5_000; // so that a failure here is not a long wait
+
+    // Seen live: a call that never came back ignored esc, and /quit too.
+    var esc = DelayedFlag{};
+    const presser = try std.Thread.spawn(.{}, DelayedFlag.run, .{ &esc, 200 });
+    defer presser.join();
+    conn.interrupt = &esc.flag;
+    const started = zom.wallClockMillis();
+    try testing.expectError(error.Interrupted, mcp.callTool(&conn, "hold", "{}"));
+    try testing.expect(zom.wallClockMillis() - started < 3_000);
+    conn.interrupt = null;
+
+    // The reply to that call, an error, now arrives ahead of this one's.
+    const mine = try mcp.callTool(&conn, "echo", "{\"text\":\"mine\"}");
+    try testing.expectEqualStrings("mine", mine.text);
+
+    conn.timeout_ms = 300;
+    try testing.expectError(error.Timeout, mcp.callTool(&conn, "hold", "{}"));
+    const again = try mcp.callTool(&conn, "echo", "{\"text\":\"again\"}");
+    try testing.expectEqualStrings("again", again.text);
+
+    // One that has stopped reading cannot block the sending either. Cut
+    // off half way, the message would garble the next: the server is let
+    // go, and says so from then on.
+    try std.posix.kill(conn.child.id.?, .STOP);
+    const long = try a.alloc(u8, 200_000);
+    @memset(long, 'x');
+    try testing.expectError(error.Timeout, mcp.callTool(&conn, "echo", try std.fmt.allocPrint(a, "{{\"text\":\"{s}\"}}", .{long})));
+    try testing.expectError(error.ProtocolError, mcp.callTool(&conn, "echo", "{}"));
+}
+
+test "mcp: a reply over 16 KB arrives whole, the next one is not garbled, and the model gets at most 64 KB" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = try mcp.connect(a, testing.io, .{ .name = "echo", .argv = &.{try echoServerPath(a)} });
+    defer conn.deinit();
+
+    // Each request had a 16 KB buffer of its own: a longer reply failed,
+    // and what was left of it was read as the reply to the next call.
+    const big = try mcp.callTool(&conn, "big", "{\"size\":100000}");
+    try testing.expectEqual(@as(usize, 100_000), big.text.len);
+    const next = try mcp.callTool(&conn, "echo", "{\"text\":\"next\"}");
+    try testing.expectEqualStrings("next", next.text);
+
+    var conns = [_]*mcp.Connection{&conn};
+    const servers = agent.McpServers{ .conns = &conns };
+    const r = servers.dispatch(a, "echo__big", "{\"size\":100000}").?;
+    try testing.expect(!r.failed);
+    try testing.expect(r.text.len > tools.max_output_bytes / 2 and r.text.len <= tools.max_output_bytes + 1024);
+    try testing.expect(std.mem.indexOf(u8, r.text, " bytes omitted here; ") != null);
+}
+
+test "a turn's interrupt reaches the MCP call it is waiting on" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .mcp_call;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var st = try store_mod.Store.open(testing.allocator, tdb.path);
+    defer st.close();
+    var conn = try mcp.connect(a, io, .{ .name = "echo", .argv = &.{try echoServerPath(a)} });
+    defer conn.deinit();
+    conn.timeout_ms = 10_000; // so a turn that ignores the flag fails here
+    var conns = [_]*mcp.Connection{&conn};
+    const servers = agent.McpServers{ .conns = &conns };
+
+    var esc = DelayedFlag{};
+    const presser = try std.Thread.spawn(.{}, DelayedFlag.run, .{ &esc, 300 });
+    defer presser.join();
+    var sink = RecordingSink{};
+    var transcript: []model.Message = &.{};
+    const started = zom.wallClockMillis();
+    try agent.runTurn(.{
+        .alloc = a,
+        .io = io,
+        .cfg = .{ .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}), .api_key = "k", .model = "m" },
+        .store = &st,
+        .session_serial = try st.createSession("/tmp/project", "m", 1000),
+        .transcript = &transcript,
+        .prompt = "call it",
+        .mcp_servers = &servers,
+        .interrupt = &esc.flag,
+        .tools_ctx = .{ .alloc = a, .io = io, .cwd = "." },
+        .sink = .{ .ctx = &sink, .emit = RecordingSink.emit },
+    });
+    try testing.expect(zom.wallClockMillis() - started < 5_000);
+    try testing.expectEqual(@as(usize, 1), sink.count(.tool_start));
+    try testing.expectEqual(@as(usize, 1), sink.count(.interrupted));
+    // The call is answered in the transcript, so the session resumes.
+    try testing.expect(std.mem.indexOf(u8, transcript[transcript.len - 1].content, "interrupted by user") != null);
+}
+
 // ---- env.zig / mcp.zig: server config parsing and connectAll
 
 test "mcp server spec: name=command with args, semicolon separated, junk skipped" {
@@ -3085,10 +3195,14 @@ const MockLlm = struct {
     body_mutex: zom.Mutex = .{},
     last_body: std.ArrayList(u8) = .empty,
 
-    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline, retry_then_ok, silent, mute };
+    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline, retry_then_ok, silent, mute, mcp_call };
 
     const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
+        "data: [DONE]\n\n";
+
+    /// A call to the echo server's `hold`, which does not answer.
+    const sse_mcp = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo__hold\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: [DONE]\n\n";
 
     /// A plain-text answer in two lines with a long pause between them,
@@ -3188,9 +3302,10 @@ const MockLlm = struct {
         switch (self.reply) {
             // Handled above (it answers before reading the body).
             .retry_then_ok => unreachable,
-            .tool_call => {
-                w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{sse.len}) catch return;
-                w.interface.writeAll(sse) catch return;
+            .tool_call, .mcp_call => {
+                const body = if (self.reply == .tool_call) sse else sse_mcp;
+                w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{body.len}) catch return;
+                w.interface.writeAll(body) catch return;
                 w.interface.flush() catch return;
             },
             .slow_text => {
