@@ -1,6 +1,8 @@
 //! Inline terminal UI. Text streams into the normal terminal, so
-//! scrollback, selection and search keep working; only the live line —
-//! the input prompt when idle, a status/spinner when busy — is redrawn.
+//! scrollback, selection and search keep working; only a few rows under
+//! it are redrawn: what is going on, the prompt in its frame, the footer.
+//! Printing and drawing meet in one place, `flush`: text collects in
+//! `above`, the rows are composed afresh, and what differs is written.
 //! The agent runs on a worker thread so the UI never blocks on an LLM
 //! call. When stdin is not a tty the UI degrades to line-driven mode
 //! (`printf 'hi\n/quit\n' | zigharness tui`), which is also the
@@ -19,10 +21,15 @@ const card = @import("card.zig");
 
 const Key = term.Key;
 const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+/// How often what moves moves.
+const tick_ms = 80;
+/// How long a window has to keep its size before it is drawn in again.
+/// Longer than 250 ms: tmux redraws at once, and says so that often.
+const settle_ms = 300;
 
 /// The user's colour: bright cyan, deliberately NOT the magenta of a
 /// heading, so a prompt never reads as a title. Used by the echoed
-/// prompt, the live input chevron and the /btw echo alike.
+/// prompt and the /btw echo alike.
 const user_color = term.ansi.bold ++ "\x1b[96m";
 
 // ---- slash-command picker ------------------------------------------------
@@ -118,12 +125,6 @@ pub const Picker = struct {
         return slash_commands[self.matches.items[self.sel]];
     }
 
-    /// Index into `slash_commands` of the highlighted entry, if any.
-    pub fn selectedIndex(self: *const Picker) ?usize {
-        if (!self.open or self.matches.items.len == 0) return null;
-        return self.matches.items[self.sel];
-    }
-
     fn move(self: *Picker, delta: i32) void {
         if (!self.open or self.matches.items.len == 0) return;
         const n = self.matches.items.len;
@@ -154,47 +155,54 @@ pub const Picker = struct {
     }
 };
 
-// ---- info bar --------------------------------------------------------------
+// ---- footer ----------------------------------------------------------------
 
-/// A compact count: 1234 → `1.2k`, 12000 → `12k`, 123456 → `123k`,
-/// 128000 → `128k`. Below 1000 the number is shown as it is.
+/// A compact count: 1234 → `1.2k`, 12000 → `12k`, 1234567 → `1.2M`.
+/// Below 1000 the number is shown as it is.
 pub fn shortCount(out: []u8, n: usize) []const u8 {
     if (n < 1000) return std.fmt.bufPrint(out, "{d}", .{n}) catch out[0..0];
-    // One decimal below 10k (3840 → 3.8k), plain thousands above.
-    const tenths = (n + 50) / 100;
-    if (tenths < 100) return std.fmt.bufPrint(out, "{d}.{d}k", .{ tenths / 10, tenths % 10 }) catch out[0..0];
-    const k = (n + 500) / 1000;
-    return std.fmt.bufPrint(out, "{d}k", .{k}) catch out[0..0];
+    const unit: usize, const sign: u8 = if (n < 999_500) .{ 1000, 'k' } else .{ 1_000_000, 'M' };
+    // One decimal below ten of them (3840 → 3.8k), whole ones above.
+    const tenths = (n + unit / 20) / (unit / 10);
+    if (tenths < 100) return std.fmt.bufPrint(out, "{d}.{d}{c}", .{ tenths / 10, tenths % 10, sign }) catch out[0..0];
+    return std.fmt.bufPrint(out, "{d}{c}", .{ (n + unit / 2) / unit, sign }) catch out[0..0];
 }
 
-const bar_cells = [_][]const u8{ "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█" };
-
-/// The context-usage segment of the info bar: a 10-cell gauge plus
-/// `used/window` and the percentage. At 128k the bar turns yellow (the
-/// window is the budget: the last-resort trim is close) and at 90% red.
-/// Colour codes are passed in so the caller decides (NO_COLOR → "").
-pub const BarColors = struct { dim: []const u8 = "", warn: []const u8 = "", hot: []const u8 = "", reset: []const u8 = "" };
-
-pub fn contextBar(w: *std.Io.Writer, used: usize, window: usize, c: BarColors) !void {
+/// How full the context window is: `○ 2.4k/128k (1%)`. Bold past 75%: the
+/// window is the budget, so the last-resort trim is close. Red past 90%.
+pub fn gauge(w: *std.Io.Writer, style: markdown.Style, used: usize, window: usize) !void {
     const pct: usize = if (window == 0) 0 else @min(100, used * 100 / window);
-    const fill_f: f64 = if (window == 0) 0 else @min(1.0, @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(window)));
-    const cells = fill_f * 10.0;
-    const full: usize = @intFromFloat(cells);
-    // The cell after the full ones is a partial block when there is a
-    // remainder, the empty `▏` when the bar is empty, else blank.
-    const partial: usize = if (cells == 0) 0 else if (full == 10 or cells == @floor(cells)) 255 else @intFromFloat((cells - @floor(cells)) * 7.99);
+    const signs = [_][]const u8{ "○", "◔", "◑", "◕", "●" };
     var a: [16]u8 = undefined;
     var b: [16]u8 = undefined;
-    const color = if (pct >= 90) c.hot else if (pct >= 75) c.warn else c.dim;
-    try w.print("{s}ctx ", .{color});
-    for (0..10) |i| {
-        if (i < full) {
-            try w.writeAll(bar_cells[7]);
-        } else if (i == full and partial != 255) {
-            try w.writeAll(bar_cells[partial]);
-        } else try w.writeAll(" ");
+    if (pct >= 75) try w.writeAll(style.bold);
+    try w.writeAll(if (pct >= 90) style.failed else style.busy);
+    try w.print("{s} {s}/{s} ({d}%){s}", .{ signs[(pct * 4 + 50) / 100], shortCount(&a, used), shortCount(&b, window), pct, style.reset });
+}
+
+/// The branch checked out where `cwd` is, or the start of the commit when
+/// it is on none. Null outside a git repository.
+pub fn gitBranch(io: std.Io, cwd: []const u8, out: []u8) ?[]const u8 {
+    const files = std.Io.Dir.cwd();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var above: ?[]const u8 = cwd;
+    while (above) |dir| : (above = std.fs.path.dirname(dir)) {
+        const git = std.fmt.bufPrint(&buf, "{s}/.git/HEAD", .{dir}) catch return null;
+        const head = files.readFile(io, git, out) catch blk: {
+            // In a worktree or a submodule `.git` is a file, and says where
+            // the directory is.
+            const link = files.readFile(io, git[0 .. git.len - "/HEAD".len], out) catch continue;
+            if (!std.mem.startsWith(u8, link, "gitdir: ")) return null;
+            const target = std.mem.trimEnd(u8, link["gitdir: ".len..], "\r\n");
+            const from = if (std.fs.path.isAbsolute(target)) "" else dir;
+            const moved = std.fmt.bufPrint(&buf, "{s}{s}{s}/HEAD", .{ from, if (from.len > 0) "/" else "", target }) catch return null;
+            break :blk files.readFile(io, moved, out) catch return null;
+        };
+        const ref = "ref: refs/heads/";
+        const name = std.mem.trimEnd(u8, head, "\r\n");
+        return if (std.mem.startsWith(u8, name, ref)) name[ref.len..] else name[0..@min(name.len, 7)];
     }
-    try w.print(" {s}/{s} {d}%{s}", .{ shortCount(&a, used), shortCount(&b, window), pct, c.reset });
+    return null;
 }
 
 pub const Options = struct {
@@ -364,57 +372,63 @@ const Ui = struct {
     shell_state: ShellWorker = undefined,
     shell_running: bool = false,
     session_serial: u64 = 0,
+    /// The agent's while a turn runs, and so is `budget`: what the UI says
+    /// about them it takes from `meter`.
     transcript: []model.Message = &.{},
     cwd: []const u8 = "",
     turns: i64 = 0,
     busy: bool = false,
-    /// Assistant text is flowing; the live line stays out of its way.
-    streaming: bool = false,
-    /// Live rows currently on screen (0 = none): the status line while
-    /// busy, the prompt line — kept visible while busy so type-ahead
-    /// and /btw can be seen — and the info bar at the bottom; idle it
-    /// is the prompt plus the info bar. Order top to bottom: status,
-    /// prompt, bar; the cursor rests on the prompt row.
-    live: usize = 0,
-    status: []const u8 = "thinking…",
-    printed: Printed = .nothing,
-    /// The status row as last drawn; a tick that changes neither the
-    /// spinner frame nor the elapsed second rewrites nothing.
-    frame: usize = 0,
-    drawn_frame: usize = 0,
-    drawn_sec: i64 = -1,
-    /// The terminal column (1-based) the prompt row was last drawn to:
-    /// where the cursor belongs when it is put back after the status row
-    /// above it is rewritten. 3 is the position after `❯ `.
-    cursor_col: usize = 3,
-    /// Menu rows on screen below the bar (0 = the menu is closed).
-    menu_rows: usize = 0,
-    /// The highlighted entry as last drawn (an index into
-    /// `slash_commands`); a move that lands on it rewrites nothing.
-    drawn_sel: usize = 0,
-    /// The slash menu; its rows print under the info bar while open.
-    picker: Picker = .{},
-    /// When the running activity (turn, shell job) started: the
-    /// spinner's elapsed seconds.
+    /// What a turn is doing while it runs no tool.
+    status: []const u8 = "",
+    /// The tool call in progress. Its dot changes when it is done, so until
+    /// then it is one of the rows under the output, unless it was too tall
+    /// for that and is printed already.
+    call: ?@FieldType(agent.Event, "tool_start") = null,
+    call_printed: bool = false,
+    /// When the step in progress began (a model call, a tool), and the
+    /// `!command`. By `tools.nowMs`.
     started_ms: i64 = 0,
+    shell_started_ms: i64 = 0,
+
+    /// Printed since the last `flush`; whole lines.
+    above: std.Io.Writer.Allocating,
+    printed: Printed = .nothing,
+    /// The rows on screen under the output, what they are made in, and the
+    /// same for the next ones.
+    block: term.Block = .{},
+    frames: [2]std.heap.ArenaAllocator,
+    /// Something those rows show may have changed.
+    dirty: bool = true,
+    /// The size of the window when last looked at, and when it changed.
+    window: ?term.Size = null,
+    resized_ms: i64 = 0,
+    quit: bool = false,
+
+    /// The slash menu; its rows are under the footer while it is open.
+    picker: Picker = .{},
     input: term.Input = .{},
     decoder: term.KeyDecoder = .{},
     /// Nested AGENTS.md files activated by tool calls (see Turn).
     active: std.ArrayList([]const u8) = .empty,
-    /// Token accounting for /cost and the context window.
+    /// Token accounting for the context window.
     budget: agent.ContextBudget = .{},
+    /// The same for /cost and the footer, as last heard.
+    meter: agent.Meter = .{},
+    /// The git branch, for the footer.
+    branch: []const u8 = "",
+    branch_buf: [256]u8 = undefined,
     /// MCP connections, owned by run() and outliving every turn.
     servers: agent.McpServers = .{},
     show_reasoning: bool = false,
-    /// Reasoning text was printed on the current line; the answer needs a newline first.
-    reasoning_shown: bool = false,
+    /// Reasoning not printed yet: the start of a row, and whether an empty
+    /// line goes before it.
+    thought: std.ArrayList(u8) = .empty,
+    thought_gap: bool = false,
     /// Markdown renderer for the assistant message in flight; a line is
     /// held until complete so a heading is styled before it prints.
     md: markdown.Stream,
     /// Notes queued for the running turn (/btw); handed to each Turn.
     steer: agent.SteerQueue = .{},
-    quit: bool = false,
-    dirty: bool = false,
 
     fn now(self: *Ui) i64 {
         _ = self;
@@ -427,375 +441,326 @@ const Ui = struct {
 
     /// The width to wrap at; null when no terminal shows the output.
     fn cardWidth(self: *Ui) ?usize {
-        return if (self.tty_out) term.terminalWidth() orelse 80 else null;
+        return if (self.tty_out) (term.size() orelse term.Size{}).cols else null;
     }
 
-    // ---- output
-
-    /// Erase the whole live block. The cursor rests on the prompt row
-    /// (row `prompt_row` of the block, counting from the top); step down
-    /// to the last row, then erase upward so the rows above go too.
-    ///
-    /// The steps down are newlines, not `CUD`: on the terminal's last row
-    /// `CUD` is a no-op (the cursor does not move and nothing scrolls),
-    /// so when the prompt row happened to be the bottom row the erase
-    /// landed on the prompt row itself, the bar below was never cleared,
-    /// and the next draw wrote the block one row off — over the reply's
-    /// last line. A newline descends exactly one row whether it scrolls
-    /// or not, and the rows climbed back with `CUU` match it.
-    fn clearLive(self: *Ui) !void {
-        if (self.live == 0) return;
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
-        var below = self.live - 1 - self.promptRow();
-        while (below > 0) : (below -= 1) try aw.writer.writeAll("\n");
-        try aw.writer.writeAll(term.ansi.clear_line);
-        var n = self.live - 1;
-        while (n > 0) : (n -= 1) {
-            try aw.writer.writeAll("\x1b[1A" ++ term.ansi.clear_line);
-        }
-        try term.writeOut(self.io, aw.written());
-        self.live = 0;
-        self.menu_rows = 0;
-    }
-
-    /// Something is running: a turn, a `!command` job, or both. The
-    /// status row, the spinner and the in-place prompt edits follow
-    /// this; `busy` alone stays "a turn runs" (the type-ahead rules,
-    /// the exit defer and `/new` & co. key off it).
+    /// Something is running: a turn, a `!command` job, or both. `busy`
+    /// alone stays "a turn runs" (the type-ahead rules, the exit defer and
+    /// `/new` & co. key off it).
     fn running(self: *const Ui) bool {
         return self.busy or self.shell_running;
     }
 
-    /// Index of the prompt row within the live block: under the status
-    /// row while something runs, the top row when idle.
-    fn promptRow(self: *const Ui) usize {
-        return @intFromBool(self.running());
+    /// What the footer shows that a turn or a command may have changed.
+    fn refresh(self: *Ui) void {
+        if (!self.busy) self.meter = self.budget.meter(self.transcript);
+        self.branch = gitBranch(self.io, self.cwd, &self.branch_buf) orelse "";
+        self.dirty = true;
     }
 
-    /// A turn that ends without `text_end` (interrupted, failed): print
-    /// whatever the renderer is holding and reset it, so the next message
-    /// neither inherits a partial line nor opens inside a stale fence.
+    // ---- output
+
+    /// Where to print the next thing, after the blank line it is due.
+    /// (Errors spelled out: `reason` calls this, and the other way round.)
+    fn begin(self: *Ui, what: Printed) error{ WriteFailed, OutOfMemory }!*std.Io.Writer {
+        if (what != .reasoning) try self.endReasoning();
+        const more = self.printed == what and what != .prompt and what != .card;
+        if (self.printed != .nothing and !more) try self.above.writer.writeByte('\n');
+        self.printed = what;
+        return &self.above.writer;
+    }
+
+    /// A note of the UI's own.
+    fn line(self: *Ui, comptime fmt: []const u8, args: anytype) !void {
+        try (try self.begin(.note)).print(fmt, args);
+    }
+
+    /// Print what the renderer is holding and reset it: at the end of a
+    /// message, or where one is cut short, so that the next neither inherits
+    /// a partial line nor opens inside a stale fence.
     fn releaseHeld(self: *Ui) !void {
         const out = try self.md.finish();
-        defer self.ui_alloc.free(out);
-        if (out.len > 0) {
-            try self.begin(.reply);
-            try term.writeOut(self.io, out);
+        defer self.gpa.free(out);
+        if (out.len > 0) try (try self.begin(.reply)).writeAll(out);
+        try self.endReasoning();
+    }
+
+    /// Reasoning goes out a row at a time, as each fills: what is printed
+    /// stays as it is, so half a row has to wait for the rest.
+    fn reason(self: *Ui, delta: []const u8) !void {
+        const text = try card.clean(self.gpa, delta);
+        defer self.gpa.free(text);
+        try self.thought.appendSlice(self.gpa, text);
+        var rest: []const u8 = self.thought.items;
+        while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+            _ = try self.reasonRows(rest[0..nl], true);
+            rest = rest[nl + 1 ..];
         }
-        self.streaming = false;
-        self.reasoning_shown = false;
+        rest = try self.reasonRows(rest, false);
+        std.mem.copyForwards(u8, self.thought.items[0..rest.len], rest);
+        self.thought.shrinkRetainingCapacity(rest.len);
     }
 
-    /// Before printing: the live block out of the way, and a blank line
-    /// where one is due.
-    fn begin(self: *Ui, what: Printed) !void {
-        try self.clearLive();
-        const more = self.printed == what and what != .prompt and what != .card;
-        if (self.printed != .nothing and !more) try term.writeOut(self.io, "\n");
-        self.printed = what;
+    /// Returns the row that is not full yet, unless the line is `whole`.
+    fn reasonRows(self: *Ui, text: []const u8, whole: bool) ![]const u8 {
+        var wrap = term.Wrap.init(text);
+        while (wrap.next((self.cardWidth() orelse std.math.maxInt(usize)) -| 1)) |row| {
+            if (!whole and wrap.rest == null) return row;
+            // An empty line is for between two others: after the last one
+            // there would be two.
+            if (row.len == 0) {
+                self.thought_gap = true;
+                continue;
+            }
+            const gap = self.thought_gap and self.printed == .reasoning;
+            self.thought_gap = false;
+            const w = try self.begin(.reasoning);
+            try w.print("{s}{s}{s}{s}\n", .{ if (gap) "\n" else "", self.paint(term.ansi.dim), row, self.paint(term.ansi.reset) });
+        }
+        return "";
     }
 
-    /// A fixed line that scrolls into the transcript.
-    fn line(self: *Ui, comptime fmt: []const u8, args: anytype) !void {
-        try self.begin(.note);
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
-        try aw.writer.print(fmt, args);
-        try term.writeOut(self.io, aw.written());
+    fn endReasoning(self: *Ui) !void {
+        if (self.thought.items.len > 0) try self.reason("\n");
     }
 
-    /// The busy block: a status row with the prompt row beneath it (the
-    /// chevron stays so the user can see what they type while the model
-    /// works), and the info bar under that. Invariant: with the block on
-    /// screen the cursor rests on the prompt row, at the input column,
-    /// so the three rows can be rewritten independently — the spinner
-    /// tick never touches the prompt row or the bar, a keystroke never
-    /// touches the status row or the bar, and a bar refresh touches
-    /// neither. (A whole-block repaint on every tick was the flicker
-    /// that made typing feel janky.) A full repaint happens only when
-    /// the block itself moves: a submit, a tool call, text arriving, the
-    /// turn ending.
-    fn drawStatus(self: *Ui) !void {
-        try self.drawBlock();
+    /// Bring the screen up to date: what was printed since the last time,
+    /// and under it the rows as they are now. It is one write, so half of
+    /// it never shows, and none when nothing changed.
+    fn flush(self: *Ui) !void {
+        const text = self.above.written();
+        if (!self.tty_out) {
+            if (text.len > 0) try term.writeOut(self.io, text);
+            return self.drop();
+        }
+        const size = term.size() orelse term.Size{};
+        // In a window being resized the terminal moves the rows about, so
+        // what is written meanwhile lands on others. Hold still until the
+        // size has settled; leaving does not wait.
+        if (self.window) |was| if (!std.meta.eql(was, size)) {
+            self.resized_ms = tools.nowMs(self.io);
+        };
+        self.window = size;
+        if (!self.quit and tools.nowMs(self.io) - self.resized_ms < settle_ms) return;
+        if (text.len == 0 and !self.dirty and std.meta.eql(size, self.block.size)) return;
+        _ = self.frames[1].reset(.{ .retain_with_limit = 64 * 1024 });
+        const a = self.frames[1].allocator();
+        const shown = !self.quit and (self.raw_in or self.running());
+        const next: term.Block = if (shown) try self.compose(a, size) else .{ .size = size };
+
+        var out: std.Io.Writer.Allocating = .init(a);
+        const w = &out.writer;
+        try w.writeAll(term.ansi.frame_begin);
+        const empty = out.written().len;
+        var old = self.block;
+        if (text.len > 0) {
+            try old.erase(w, size.cols);
+            try w.writeAll(text);
+            old = .{ .size = size };
+        }
+        try old.update(w, next);
+        if (out.written().len > empty) {
+            try w.writeAll(term.ansi.frame_end);
+            try term.writeOut(self.io, out.written());
+        }
+        self.block = next;
+        std.mem.swap(std.heap.ArenaAllocator, &self.frames[0], &self.frames[1]);
+        self.dirty = false;
+        self.drop();
     }
 
-    /// The spinner tick: rewrite the status row alone, and only when its
-    /// content would change (a new frame, or the seconds counter moved).
-    /// The block below it (prompt row, bar) is left alone; the cursor
-    /// comes back to the input.
-    fn tickStatus(self: *Ui) !void {
-        if (!self.tty_out or !self.running() or self.live < 2) return;
-        const sec = @divTrunc(self.now() - self.started_ms, 1000);
-        const frame = self.frame % spinner.len;
-        if (frame == self.drawn_frame and sec == self.drawn_sec) return;
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
+    /// What was printed is on screen. It can be megabytes: let go of it.
+    fn drop(self: *Ui) void {
+        self.above.deinit();
+        self.above = .init(self.gpa);
+    }
+
+    /// Take the rows down, whatever ended the loop, or the shell's prompt
+    /// would be drawn into them.
+    fn close(self: *Ui) void {
+        self.quit = true;
+        self.dirty = true;
+        self.flush() catch {};
+    }
+
+    // ---- the rows under the output
+
+    /// In a low window the prompt has no frame, and the footer is one row.
+    fn framed(size: term.Size) bool {
+        return size.rows >= 12;
+    }
+
+    /// The rows there is room for besides our own, for a call and the menu.
+    fn spareRows(size: term.Size) usize {
+        return size.rows -| @as(usize, if (framed(size)) 8 else 5);
+    }
+
+    /// From the top: the call in progress, what is going on, the prompt in
+    /// its frame, the footer, the menu. Never more rows than the screen
+    /// has, or the first ones could not be reached to be redrawn.
+    fn compose(self: *Ui, a: std.mem.Allocator, size: term.Size) !term.Block {
+        const style = self.md.style;
+        const cols = size.cols -| 1; // a full row can wrap
+        const seen = term.view(self.input.buf.items, self.input.cursor, cols -| 2);
+        const prompt = try std.fmt.allocPrint(a, "{s}❯{s} {f}", .{ style.busy, style.reset, term.OneRow{ .text = seen.text } });
+        var block = term.Block{ .col = 3 + seen.col, .size = size };
+        if (size.rows < 5 or size.cols < 20) {
+            block.rows = try a.dupe([]const u8, &.{prompt});
+            return block;
+        }
+
+        const spare = spareRows(size);
+        const menu = if (self.picker.open) @min(self.picker.matches.items.len, spare) else 0;
+        const doing = try self.activity(a);
+        var rows: std.ArrayList([]const u8) = .empty;
+        if (self.printed != .nothing) try rows.append(a, "");
+        if (self.call) |c| if (!self.call_printed and menu < spare) {
+            const text = try card.call(a, style, size.cols, .running, c.name, c.shown);
+            var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+            for (menu..spare) |_| try rows.append(a, it.next() orelse break);
+            try rows.append(a, "");
+        };
+        if (doing) |d| {
+            const clock = try std.fmt.allocPrint(a, " ({f})", .{card.Elapsed{ .ms = @max(d.ms, 100) }});
+            const text = try term.fit(a, d.text, cols -| (2 + term.columns(clock)));
+            try rows.append(a, try std.fmt.allocPrint(a, "{s}{s}{s} {s}{s}{s}", .{ style.busy, spinner[d.tick() % spinner.len], style.muted, text, clock, style.reset }));
+        }
+        if (framed(size)) try rows.append(a, try self.edge(a, cols, null));
+        block.at = rows.items.len;
+        try rows.append(a, prompt);
+        if (framed(size)) {
+            try rows.append(a, try self.edge(a, cols, doing));
+            try rows.append(a, try self.whereRow(a, cols));
+        }
+        try rows.append(a, try self.tokensRow(a, cols));
+        for (try self.menuRows(a, cols, menu)) |row| try rows.append(a, row);
+        block.rows = rows.items;
+        return block;
+    }
+
+    /// What is going on: in words, for how long, and whether it is a tool
+    /// that runs or the model.
+    const Activity = struct {
+        text: []const u8,
+        ms: i64,
+        tool: bool,
+
+        fn tick(self: Activity) usize {
+            return @intCast(@divTrunc(@max(self.ms, 0), tick_ms));
+        }
+    };
+
+    /// Null when nothing is.
+    fn activity(self: *Ui, a: std.mem.Allocator) !?Activity {
+        if (!self.running()) return null;
+        // Both can run: the turn is what the user waits for.
+        const tool: ?[]const u8 = if (!self.busy) "bash" else if (self.call) |c| c.name else null;
+        const text = try card.oneLine(a, if (self.shared.interrupt.load(.acquire))
+            "interrupting…"
+        else if (tool) |name|
+            try std.fmt.allocPrint(a, "running {s}…", .{name})
+        else
+            self.status);
+        if (text.len > 0) text[0] = std.ascii.toUpper(text[0]);
+        const since = if (self.busy) self.started_ms else self.shell_started_ms;
+        return .{ .text = text, .ms = tools.nowMs(self.io) - since, .tool = tool != null };
+    }
+
+    /// A line of the prompt's frame. While something runs, a highlight goes
+    /// back and forth along the lower one.
+    fn edge(self: *Ui, a: std.mem.Allocator, cols: usize, doing: ?Activity) ![]const u8 {
+        const style = self.md.style;
+        var aw: std.Io.Writer.Allocating = .init(a);
         const w = &aw.writer;
-        // Up to the status row, rewrite it, back down to the prompt row
-        // (the newline lands at column 1, on the chevron), and put the
-        // cursor back where the user is typing.
-        try w.writeAll("\x1b[1A");
-        try self.writeStatus(w, frame, sec);
-        try self.parkCursor(w);
-        try term.writeOut(self.io, aw.written());
-    }
-
-    /// The status row. One row, however much an API had to say: the rest
-    /// of the block is found by counting rows.
-    fn writeStatus(self: *Ui, w: *std.Io.Writer, frame: usize, sec: i64) !void {
-        var tail_buf: [32]u8 = undefined;
-        const tail = std.fmt.bufPrint(&tail_buf, " ({d}s)", .{sec}) catch "";
-        const text = try std.fmt.allocPrint(self.ui_alloc, "{f}", .{term.visible(self.status)});
-        defer self.ui_alloc.free(text);
-        // The spinner, a space, and the last column left free.
-        const room = (term.terminalWidth() orelse 80) -| (3 + tail.len);
-        const fits = term.cutColumns(text, room).len == text.len;
-        try w.print("{s}{s}{s} {s}{s}{s}{s}\n", .{
-            term.ansi.clear_line,
-            self.paint(term.ansi.dim),
-            spinner[frame],
-            if (fits) text else term.cutColumns(text, room -| 1),
-            if (fits) "" else "…",
-            tail,
-            self.paint(term.ansi.reset),
-        });
-        self.drawn_frame = frame;
-        self.drawn_sec = sec;
-    }
-
-    /// Rewrite the prompt row alone, where the cursor already rests:
-    /// a keystroke while something runs. The bar below is untouched.
-    fn drawPromptInPlace(self: *Ui) !void {
-        if (!self.tty_out or !self.running() or self.live < 2) return;
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
-        try self.writePrompt(&aw.writer);
-        try term.writeOut(self.io, aw.written());
-    }
-
-    /// The idle block: the prompt row and the bar (plus the menu when
-    /// open). The busy block is `drawStatus`.
-    fn drawPrompt(self: *Ui) !void {
-        if (self.live > 0) try self.clearLive();
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
-        try self.writePrompt(&aw.writer);
-        self.live = 1;
-        try self.writeBar(&aw.writer);
-        if (self.picker.open) try self.writePicker(&aw.writer);
-        try term.writeOut(self.io, aw.written());
-    }
-
-    /// The `❯` row with the input and cursor; no trailing newline. The
-    /// cursor is left at the input position, and that column is
-    /// remembered in `cursor_col` so `parkCursor` can put it back after
-    /// a row above is rewritten.
-    fn writePrompt(self: *Ui, w: *std.Io.Writer) !void {
-        try w.print("{s}{s}❯ {s}", .{ term.ansi.clear_line, self.paint(user_color), self.paint(term.ansi.reset) });
-        const width = term.terminalWidth() orelse 80;
-        const avail = if (width > 3) width - 3 else 1;
-        const buf = self.input.buf.items;
-        const cur_col = term.columnsBefore(buf, self.input.cursor);
-        const start = if (cur_col >= avail) cur_col - avail + 1 else 0;
-        _ = try term.writeWindowed(w, buf, start, avail);
-        self.cursor_col = 3 + cur_col - start;
-        try self.parkCursor(w);
-    }
-
-    /// The info bar text, right-aligned in the terminal: context usage
-    /// now (the `/cost` estimate), dim, ending in a newline.
-    fn barText(self: *Ui, out: *std.ArrayList(u8)) !void {
-        out.clearRetainingCapacity();
-        var bw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer bw.deinit();
-        const est = self.budget.estimate(self.transcript);
-        try contextBar(&bw.writer, est, self.budget.context_tokens, .{
-            .dim = self.paint(term.ansi.dim),
-            .warn = self.paint(term.ansi.yellow),
-            .hot = self.paint(term.ansi.red),
-            .reset = self.paint(term.ansi.reset),
-        });
-        const width = term.terminalWidth() orelse 80;
-        const text = bw.written();
-        // Columns, not bytes: the gauge cells and colour codes do not
-        // count. Everything printable here is one column wide.
-        var cols: usize = 0;
-        var visible = false;
-        var i: usize = 0;
-        while (i < text.len) {
-            if (text[i] == 0x1b) {
-                while (i < text.len and text[i] != 'm') : (i += 1) {}
-                if (i < text.len) i += 1;
-                continue;
-            }
-            if (text[i] == ' ' and !visible) {
-                i += 1;
-                continue;
-            }
-            visible = true;
-            // One column per code point (block elements are narrow).
-            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-            cols += 1;
-            i += len;
+        const span = if (doing != null) @max(cols / 8, 1) else 0;
+        var at: usize = 0;
+        if (doing) |d| {
+            const travel = cols - span;
+            const step = d.tick() * 3 % (2 * travel);
+            at = @min(step, 2 * travel - step);
         }
-        var pad = if (cols < width) width - cols else 0;
-        if (pad > 0) pad -= 1; // a one-column margin from the right edge
-        try out.appendNTimes(self.ui_alloc, ' ', pad);
-        try out.appendSlice(self.ui_alloc, text);
-        try out.append(self.ui_alloc, '\n');
+        try w.writeAll(style.rule);
+        try w.splatBytesAll("─", at);
+        if (doing) |d| {
+            try w.writeAll(if (d.tool) style.ok else style.busy);
+            try w.splatBytesAll("━", span);
+            try w.writeAll(style.rule);
+        }
+        try w.splatBytesAll("─", cols - span - at);
+        try w.writeAll(style.reset);
+        return aw.written();
     }
 
-    /// Write the bar row (a full line ending in newline), then return
-    /// the cursor to the prompt row's input column: the bar sits below
-    /// the prompt, and the cursor must rest on the prompt.
-    ///
-    /// The cursor arrives on the prompt row, at the input column
-    /// (`parkCursor` is column-absolute and keeps the row). Step down
-    /// BEFORE clearing: `clear_line` on arrival erased the prompt row
-    /// itself, so the bar was painted over the chevron and the typed
-    /// text, and nothing the user typed was ever visible. The bar's own
-    /// newline then leaves the cursor one row under the block, so the
-    /// way back to the prompt row is two rows up.
-    ///
-    /// The step down is a newline, not `CUD`: when the prompt row is the
-    /// terminal's last row, `CUD` stays put (nothing scrolls), the bar
-    /// was erased over the prompt, its newline scrolled the screen, and
-    /// from then on every keystroke and tick landed one row off — the
-    /// prompt wrote over the reply's last line. A newline below the
-    /// block scrolls first and lands on a real row; the bar is then on
-    /// the new last row and the cursor, two up, is on the prompt.
-    fn writeBar(self: *Ui, w: *std.Io.Writer) !void {
-        var text: std.ArrayList(u8) = .empty;
-        defer text.deinit(self.ui_alloc);
-        try self.barText(&text);
-        try w.writeAll("\n");
-        try w.writeAll(term.ansi.clear_line);
-        try w.writeAll(text.items);
-        self.live += 1;
-        try w.writeAll("\x1b[1A\x1b[1A");
-        try self.parkCursor(w);
+    /// Where this is, and who answers.
+    fn whereRow(self: *Ui, a: std.mem.Allocator, cols: usize) ![]const u8 {
+        const style = self.md.style;
+        const name = try term.fit(a, try card.oneLine(a, self.cfg.model), cols / 2);
+        const dir = std.fs.path.basename(self.cwd);
+        const here = try std.mem.concat(a, u8, &.{
+            if (dir.len > 0) dir else self.cwd,
+            if (self.branch.len > 0) " (" else "",
+            self.branch,
+            if (self.branch.len > 0) ")" else "",
+        });
+        const left = try term.fit(a, try card.oneLine(a, here), cols - term.columns(name) - 2);
+        var aw: std.Io.Writer.Allocating = .init(a);
+        const w = &aw.writer;
+        try w.print("{s}{s}", .{ style.muted, left });
+        try w.splatByteAll(' ', cols - term.columns(left) - term.columns(name));
+        try w.print("{s}{s}", .{ name, style.reset });
+        return aw.written();
     }
 
-    /// Put the cursor back at the input position on the row it is on.
-    /// After a status-row rewrite (the spinner tick) the cursor is at
-    /// column 1 of the prompt row — on the chevron — and it used to stay
-    /// there until the next keystroke: the cursor "returned to the
-    /// starting chevron" while the model worked.
-    fn parkCursor(self: *Ui, w: *std.Io.Writer) !void {
-        var cbuf: [16]u8 = undefined;
-        try w.writeAll(term.ansi.column(self.cursor_col, &cbuf));
-    }
-
-    /// The slash menu, one row per match, the highlighted one bright
-    /// and marked. Rows are appended to the live block under the bar;
-    /// `live` is advanced here and the cursor is put back on the prompt
-    /// row.
-    ///
-    /// The cursor arrives on the prompt row; the rows start one below
-    /// the bar, so step down two before the first `clear_line`. Each
-    /// row ends in a newline, so the last leaves the cursor on the row
-    /// under the block: `menu_rows + 2` rows below the prompt row.
-    ///
-    /// The steps down are newlines for the same reason as in `writeBar`
-    /// (`CUD` is a no-op on the terminal's last row); the bar row they
-    /// pass over is rewritten by the block redraw that got here, and
-    /// the rows climbed back match the steps taken.
-    fn writePicker(self: *Ui, w: *std.Io.Writer) !void {
-        const width = term.terminalWidth() orelse 80;
-        try w.writeAll("\n\n"); // prompt row → bar → first menu row
-        for (self.picker.matches.items, 0..) |idx, i| {
-            const c = slash_commands[idx];
-            const on = i == self.picker.sel;
-            // `  ● resume     switch to session N` — the names line up
-            // in one column; the hint is cut (with `…`) if the row
-            // would run past the terminal, on a code point boundary.
-            const lead = 2 + 2 + name_col + 2;
-            const cut = term.cutColumns(c.hint, if (width > lead + 1) width - lead - 1 else 0);
-            try w.writeAll(term.ansi.clear_line);
-            try w.print("  {s}{s}{s}{s}{s}{s}{s}  {s}{s}\n", .{
-                self.paint(term.ansi.dim),
-                if (on) "● " else "  ",
-                if (on) self.paint(term.ansi.bold) else self.paint(term.ansi.dim),
-                c.name,
-                if (on) self.paint(term.ansi.reset) else "",
-                self.paint(term.ansi.dim),
-                spaces[0 .. name_col - c.name.len],
-                cut,
-                if (cut.len < c.hint.len) "…" else "",
+    /// How full the context window is, and what the session has used.
+    fn tokensRow(self: *Ui, a: std.mem.Allocator, cols: usize) ![]const u8 {
+        const style = self.md.style;
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try gauge(&aw.writer, style, self.meter.context, self.budget.context_tokens);
+        const context = try a.dupe(u8, aw.written());
+        const used = self.meter.totals;
+        if (used.prompt_tokens > 0) {
+            var in: [16]u8 = undefined;
+            var out: [16]u8 = undefined;
+            try aw.writer.print("{s} · {s}↑{s} ↓{s}{s}", .{
+                style.muted,                                   style.busy,
+                shortCount(&in, @intCast(used.prompt_tokens)), shortCount(&out, @intCast(@max(used.completion_tokens, 0))),
+                style.reset,
             });
-            try w.writeAll(self.paint(term.ansi.reset));
         }
-        self.menu_rows = self.picker.matches.items.len;
-        self.drawn_sel = self.picker.selectedIndex() orelse 0;
-        self.live += self.menu_rows;
-        var k: usize = 0;
-        while (k < self.menu_rows + 2) : (k += 1) try w.writeAll("\x1b[1A");
-        try self.parkCursor(w);
+        return if (term.columns(aw.written()) <= cols) aw.written() else context;
     }
 
-    /// The whole live block, from the top: status row (busy only),
-    /// prompt row, bar, menu. Used when the block's shape changes (the
-    /// menu opens, closes, gains or loses rows; a submit; text arriving).
-    fn drawBlock(self: *Ui) !void {
-        if (!self.tty_out) return;
-        if (self.live > 0) try self.clearLive();
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
-        const w = &aw.writer;
-        self.menu_rows = 0;
-        if (self.running()) {
-            try self.writeStatus(w, self.frame % spinner.len, @divTrunc(self.now() - self.started_ms, 1000));
-            self.live = 1;
+    /// `n` entries of the slash menu, the highlighted one among them.
+    fn menuRows(self: *Ui, a: std.mem.Allocator, cols: usize, n: usize) ![]const []const u8 {
+        const style = self.md.style;
+        const rows = try a.alloc([]const u8, n);
+        const first = (self.picker.sel + 1) -| n;
+        for (rows, first..) |*row, i| {
+            const c = slash_commands[self.picker.matches.items[i]];
+            const on = i == self.picker.sel;
+            // The names line up in one column, the hints in the next.
+            row.* = try std.fmt.allocPrint(a, "  {s}{s}{s}{s}{s}  {s}{s}", .{
+                if (on) style.busy else style.muted,
+                if (on) "● " else "  ",
+                c.name,
+                spaces[0 .. name_col - c.name.len],
+                style.muted,
+                try term.fit(a, c.hint, cols -| (6 + name_col)),
+                style.reset,
+            });
         }
-        try self.writePrompt(w);
-        self.live += 1;
-        try self.writeBar(w);
-        if (self.picker.open) try self.writePicker(w);
-        try term.writeOut(self.io, aw.written());
-    }
-
-    /// Rewrite only the menu rows: the selection moved and the rows are
-    /// the same. The cursor is on the prompt row; `writePicker` steps
-    /// down to the first menu row (two down: the bar, then the menu),
-    /// rewrites the rows from there and brings the cursor back up.
-    fn drawPickerInPlace(self: *Ui) !void {
-        if (!self.tty_out or !self.picker.open or self.menu_rows == 0) return;
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
-        self.live -= self.menu_rows;
-        try self.writePicker(&aw.writer);
-        try term.writeOut(self.io, aw.written());
+        return rows;
     }
 
     /// Bring the menu in line with the input after a key: open on `/`,
-    /// filter on `/prefix`, close otherwise. A `/command` that ↑ brought
+    /// filtered on `/prefix`, closed otherwise. A `/command` that ↑ brought
     /// back opens none, or the menu would take the next ↑ and history
-    /// would end there. Returns true when the
-    /// screen was already updated — the text is unchanged (↑/↓), so the
-    /// rows are too, and only the highlight is rewritten in place
-    /// (compared with `drawn_sel`, the highlight as last painted) — and
-    /// no block redraw is needed; any other change (open, close, more
-    /// or fewer rows) marks the block dirty for the loop's repaint.
-    fn syncPicker(self: *Ui) !bool {
+    /// would end there.
+    fn syncPicker(self: *Ui) !void {
         const text = self.input.buf.items;
         const want = text.len > 0 and text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null and !self.input.recalled();
-        const q = if (want) text[1..] else "";
-        const was_open = self.picker.open;
-        // Same text as last time (↑/↓): the rows cannot have changed.
-        const same_query = was_open and std.mem.eql(u8, q, self.picker.query[0..self.picker.query_len]);
-        if (want) try self.picker.filter(self.ui_alloc, q) else self.picker.close();
-        if (!self.picker.open) {
-            if (was_open) self.dirty = true;
-            return false;
-        }
-        if (same_query) {
-            const now_sel = self.picker.selectedIndex() orelse 0;
-            if (now_sel != self.drawn_sel) try self.drawPickerInPlace();
-            return true;
-        }
+        if (want) try self.picker.filter(self.ui_alloc, text[1..]) else self.picker.close();
         self.dirty = true;
-        return false;
     }
 
     /// Accept the highlighted entry: the name is completed into the
@@ -822,205 +787,110 @@ const Ui = struct {
     // ---- events from the agent thread
 
     fn render(self: *Ui, ev: agent.Event) !void {
+        const style = self.md.style;
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
         switch (ev) {
             .prompt => {}, // echoed on submit
             .text => |t| {
-                try self.clearLive();
-                if (self.reasoning_shown) {
-                    try term.writeOut(self.io, "\n");
-                    self.reasoning_shown = false;
-                }
-                self.streaming = true;
-                // Rendered line by line; an empty result means the
-                // delta ended inside a line, which is held until more
+                try self.endReasoning();
+                // Rendered line by line: a delta that ends inside a line
+                // gives nothing, and that line is held until the rest of it
                 // arrives or the message ends.
                 const out = try self.md.feed(t);
-                defer self.ui_alloc.free(out);
-                // A delta that ended inside a line renders nothing (it
-                // is held). The block was cleared above, so it goes back
-                // up as it was: left down, the prompt and the bar were
-                // missing (a bare blank row where they were) until the
-                // next event, and that draw landed one row too low.
-                if (out.len > 0) {
-                    try self.begin(.reply);
-                    try term.writeOut(self.io, out);
-                }
-                if (self.tty_out) try self.drawStatus();
+                defer self.gpa.free(out);
+                if (out.len > 0) try (try self.begin(.reply)).writeAll(out);
             },
             .text_end => {
-                // Every rendered line ends in its own newline; release
-                // the held partial line rather than adding a blank one.
-                // The block goes first: the cursor is parked on the
-                // prompt row, so a released line (the real model ends
-                // its content without a newline) was written over the
-                // prompt, and the clear that followed erased three rows
-                // from one row too low — the status row stayed on
-                // screen as a stale `thinking (Ns)` above the reply, the
-                // reply's last line sat under it, and the next prompt
-                // was drawn a row off (a one-line reply vanished).
-                try self.clearLive();
-                const out = try self.md.finish();
-                defer self.ui_alloc.free(out);
-                if (out.len > 0) {
-                    try self.begin(.reply);
-                    try term.writeOut(self.io, out);
-                } else if (self.reasoning_shown) {
-                    try term.writeOut(self.io, "\n");
-                }
-                self.streaming = false;
-                self.reasoning_shown = false;
+                try self.releaseHeld();
+                self.started_ms = tools.nowMs(self.io);
             },
-            .reasoning => |t| {
-                if (!self.show_reasoning) return;
-                self.streaming = true;
-                self.reasoning_shown = true;
-                try self.line("{s}{f}{s}", .{ self.paint(term.ansi.dim), term.visible(t), self.paint(term.ansi.reset) });
-            },
-            .usage => {}, // /cost reports
-            .trimmed => |x| {
-                try self.clearLive();
-                self.streaming = false;
-                try self.line("{s}[context] omitted {d} earlier turn(s) to fit (~{d} tokens){s}\n", .{ self.paint(term.ansi.dim), x.omitted, x.est_tokens, self.paint(term.ansi.reset) });
-            },
+            .reasoning => |t| if (self.show_reasoning) try self.reason(t),
+            .meter => |m| self.meter = m,
+            .trimmed => |x| try self.line("{s}[context] omitted {d} earlier turn(s) to fit (~{d} tokens){s}\n", .{ self.paint(term.ansi.dim), x.omitted, x.est_tokens, self.paint(term.ansi.reset) }),
             .tool_start => |e| {
-                self.streaming = false;
-                var scratch = std.heap.ArenaAllocator.init(self.gpa);
-                defer scratch.deinit();
-                const text = try card.call(scratch.allocator(), self.md.style, self.cardWidth(), .running, e.name, e.shown);
-                try self.begin(.card);
-                try term.writeOut(self.io, text);
-                // The turn goes on after the call, so the block comes back
-                // under it. Left down, the screen sat frozen on the tool's
-                // output while the model worked, and that reads as a hang.
-                if (self.running() and self.tty_out and self.menu_rows == 0) try self.drawStatus();
+                self.call = e;
+                self.started_ms = tools.nowMs(self.io);
+                const text = try card.call(a, style, self.cardWidth(), .running, e.name, e.shown);
+                self.call_printed = !self.tty_out or std.mem.countScalar(u8, text, '\n') > spareRows(term.size() orelse .{});
+                if (self.call_printed) try (try self.begin(.card)).writeAll(text);
             },
             .tool_end => |e| {
-                var scratch = std.heap.ArenaAllocator.init(self.gpa);
-                defer scratch.deinit();
-                const a = scratch.allocator();
-                // Something else was printed since (a `!command`, say): say
-                // again whose result this is.
-                if (self.printed != .card) {
-                    try self.begin(.card);
-                    try term.writeOut(self.io, try card.call(a, self.md.style, self.cardWidth(), if (e.failed) .failed else .ok, e.name, e.shown));
-                } else try self.clearLive();
-                try term.writeOut(self.io, try card.result(a, self.md.style, self.cardWidth(), e));
-                if (self.running() and self.tty_out and self.menu_rows == 0) try self.drawStatus();
-            },
-            .status => |s| {
-                self.status = s;
-                // The status row alone, while the block is on screen; the
-                // text changed, so the tick's "nothing new" check must
-                // not swallow it.
-                self.drawn_sec = -1;
-                // With the menu open the status row is still row 0, so
-                // the tick's rewrite is safe there too (the old `== 2`
-                // held a status change back until the menu closed).
-                if (self.live >= 2) {
-                    try self.tickStatus();
-                } else if (self.running() and self.tty_out and self.menu_rows == 0) {
-                    // The block is off-screen (an event printed since the
-                    // last draw, or the tick never started): a status row
-                    // is the signal that the model is working — without
-                    // this the "thinking…" before a call or a retry lands
-                    // nowhere and the turn looks dead.
-                    try self.drawStatus();
+                // The call goes with its result, unless it was printed and
+                // nothing has been since. If something has, its first line
+                // is enough to say whose result this is.
+                if (!self.call_printed or self.printed != .card) {
+                    var shown = e.shown;
+                    if (self.call_printed) if (std.mem.indexOfScalar(u8, shown.what, '\n')) |nl| {
+                        shown = .{ .what = try std.mem.concat(a, u8, &.{ shown.what[0..nl], " …" }) };
+                    };
+                    try (try self.begin(.card)).writeAll(try card.call(a, style, self.cardWidth(), if (e.failed) .failed else .ok, e.name, shown));
                 }
+                try self.above.writer.writeAll(try card.result(a, style, self.cardWidth(), e));
+                self.call = null;
+                self.started_ms = tools.nowMs(self.io);
             },
+            .status => |s| self.status = s,
             .persisted => |p| self.turns = p.turns,
             .interrupted => {
-                try self.clearLive();
                 try self.releaseHeld();
                 try self.line("{s}⨯ interrupted{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             },
-            .steered => {
-                try self.clearLive();
-                self.streaming = false;
-                try self.line("{s}↳ note delivered{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
-            },
+            .steered => try self.line("{s}↳ note delivered{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) }),
             .failed => |name| {
-                try self.clearLive();
                 try self.releaseHeld();
                 try self.line("{s}error: {f} — session {d} is resumable{s}\n", .{ self.paint(term.ansi.red), term.visible(name), self.session_serial, self.paint(term.ansi.reset) });
             },
             .conventions => |paths| {
-                try self.begin(.note);
-                var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-                defer aw.deinit();
-                try aw.writer.print("{s}conventions: +", .{self.paint(term.ansi.dim)});
-                for (paths, 0..) |p, i| try aw.writer.print("{s}{f}", .{ if (i > 0) ", " else "", term.visible(p) });
-                try aw.writer.print("{s}\n", .{self.paint(term.ansi.reset)});
-                try term.writeOut(self.io, aw.written());
+                const w = try self.begin(.note);
+                try w.print("{s}conventions: +", .{self.paint(term.ansi.dim)});
+                for (paths, 0..) |p, i| try w.print("{s}{f}", .{ if (i > 0) ", " else "", term.visible(p) });
+                try w.print("{s}\n", .{self.paint(term.ansi.reset)});
             },
             .shell_end => |e| {
                 // The job's output, verbatim and dim, stdout then stderr,
                 // then the status line when the exit was not clean. The
                 // event owns its arena: one free site, here.
                 defer e.arena.deinit();
-                if (self.streaming) try self.releaseHeld();
-                try self.begin(.shell);
-                const dim = self.paint(term.ansi.dim);
-                const reset = self.paint(term.ansi.reset);
-                var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-                defer aw.deinit();
-                const w = &aw.writer;
-                for ([2][]const u8{ e.stdout, e.stderr }) |stream| {
-                    if (stream.len == 0) continue;
-                    try w.writeAll(dim);
-                    try w.writeAll(stream);
-                    if (stream[stream.len - 1] != '\n') try w.writeByte('\n');
-                    try w.writeAll(reset);
+                if (e.stdout.len + e.stderr.len + e.exit_line.len == 0) return;
+                try self.releaseHeld();
+                const w = try self.begin(.shell);
+                for ([_][]const u8{ e.stdout, e.stderr, e.exit_line }) |text| {
+                    if (text.len == 0) continue;
+                    try w.print("{s}{s}{s}{s}", .{ self.paint(term.ansi.dim), text, if (text[text.len - 1] != '\n') "\n" else "", self.paint(term.ansi.reset) });
                 }
-                if (e.exit_line.len > 0) {
-                    try w.writeAll(dim);
-                    try w.writeAll(e.exit_line);
-                    try w.writeAll(reset);
-                }
-                try term.writeOut(self.io, aw.written());
-                // The loop repaints the block (status row if a turn
-                // still runs, else the prompt).
-                self.dirty = true;
             },
         }
     }
 
-    /// Drain the event queue; once the worker is done, join it.
-    fn pump(self: *Ui, scratch: *std.ArrayList(agent.Event)) !void {
+    /// Take in what the threads have sent, and join one that is done.
+    fn pump(self: *Ui) !void {
+        // Looked at before the queue: what it had to say is in there.
+        const turn_over = self.busy and self.worker_state.done.load(.acquire);
+        const shell_over = self.shell_running and self.shell_state.done.load(.acquire);
+        var events: std.ArrayList(agent.Event) = .empty;
+        defer events.deinit(self.session_alloc);
         self.shared.mutex.lock();
-        std.mem.swap(std.ArrayList(agent.Event), scratch, &self.shared.queue);
+        std.mem.swap(std.ArrayList(agent.Event), &events, &self.shared.queue);
         self.shared.mutex.unlock();
-        for (scratch.items) |ev| try self.render(ev);
-        scratch.deinit(self.session_alloc);
-        scratch.* = .empty;
-        // Erase the block BEFORE the flag that describes it flips: the
-        // busy block has the status row on top and the prompt under it,
-        // so with `busy` already false `promptRow` said the prompt was
-        // the top row, the erase climbed from the wrong row — over the
-        // reply's last line — and stopped one short, leaving the stale
-        // `⠴ thinking… (2s)` on screen above the new prompt.
-        if (self.busy and self.worker_state.done.load(.acquire)) {
+        for (events.items) |ev| try self.render(ev);
+        if (events.items.len > 0) self.dirty = true;
+        if (turn_over) {
             self.worker.?.join();
             self.worker = null;
-            self.streaming = false;
-            try self.clearLive();
             self.busy = false;
-            self.dirty = true;
+            self.call = null;
         }
-        // The shell job has its own flag: its `done` must not read as
-        // the turn's. The event before it already printed the output.
-        // Clear before the flag flips, as above: with the job gone and
-        // no turn running, the block still has its `bash` status row on
-        // top while `promptRow` would already say the prompt is.
-        if (self.shell_running and self.shell_state.done.load(.acquire)) {
+        // The interrupt flag it shared with the turn may be stale now; the
+        // next submit or shell() clears it (a running turn keeps it: that
+        // turn is being interrupted).
+        if (shell_over) {
             self.shell_thread.?.join();
             self.shell_thread = null;
-            try self.clearLive();
             self.shell_running = false;
-            // The interrupt flag it shared with the turn is now stale;
-            // the next submit/shell() clears it (a running turn keeps
-            // it: that turn is being interrupted).
-            self.dirty = true;
         }
+        if (turn_over or shell_over) self.refresh();
     }
 
     // ---- input
@@ -1031,9 +901,8 @@ const Ui = struct {
         try self.input.insert(self.ui_alloc, b[0..n]);
     }
 
-    fn interrupt(self: *Ui) !void {
+    fn interrupt(self: *Ui) void {
         self.shared.interrupt.store(true, .release);
-        self.status = "interrupting…";
     }
 
     /// A line that runs at once on enter. `!command` always (idle or
@@ -1053,7 +922,7 @@ const Ui = struct {
         const owned = try self.input.take(self.ui_alloc);
         defer self.ui_alloc.free(owned);
         self.picker.close();
-        try self.clearLive();
+        self.dirty = true;
         if (is_slash) {
             // Sliced from the taken line: the buffer's storage moved
             // in `take`, so a slice taken before it dangles (seen live
@@ -1061,8 +930,6 @@ const Ui = struct {
             // command, so the UI never quit).
             const trimmed = std.mem.trim(u8, owned, " ");
             try self.slash(trimmed);
-            if (self.running()) try self.drawStatus();
-            self.dirty = true;
             return true;
         }
         if (owned.len == 1) {
@@ -1072,8 +939,6 @@ const Ui = struct {
         // The text after `!` goes to bash verbatim (no history
         // expansion: bash -c does not expand `!`).
         try self.shell(owned[1..]);
-        try self.drawStatus();
-        self.dirty = true;
         return true;
     }
 
@@ -1083,10 +948,9 @@ const Ui = struct {
     }
 
     fn cost(self: *Ui) !void {
-        const b = &self.budget;
-        const est = b.estimate(self.transcript);
-        try self.line("{s}calls {d} · prompt {d} · completion {d} · total {d} tokens{s}\n", .{ self.paint(term.ansi.dim), b.calls, b.totals.prompt_tokens, b.totals.completion_tokens, b.totals.total_tokens, self.paint(term.ansi.reset) });
-        try self.line("{s}context ≈ {d} of {d} tokens · {d} turns omitted{s}\n", .{ self.paint(term.ansi.dim), est, b.context_tokens, b.omitted, self.paint(term.ansi.reset) });
+        const m = self.meter;
+        try self.line("{s}calls {d} · prompt {d} · completion {d} · total {d} tokens{s}\n", .{ self.paint(term.ansi.dim), m.calls, m.totals.prompt_tokens, m.totals.completion_tokens, m.totals.total_tokens, self.paint(term.ansi.reset) });
+        try self.line("{s}context ≈ {d} of {d} tokens · {d} turns omitted{s}\n", .{ self.paint(term.ansi.dim), m.context, self.budget.context_tokens, m.omitted, self.paint(term.ansi.reset) });
     }
 
     fn onKey(self: *Ui, k: Key) !void {
@@ -1096,9 +960,9 @@ const Ui = struct {
         // once, and anything else is type-ahead.
         if (self.running()) {
             switch (k) {
-                .esc => if (self.picker.open) self.picker.dismiss() else try self.interrupt(),
+                .esc => if (self.picker.open) self.picker.dismiss() else self.interrupt(),
                 .ctrl => |c| {
-                    if (c == 'c') try self.interrupt();
+                    if (c == 'c') self.interrupt();
                     if (c == 'r') try self.toggleReasoning();
                 },
                 .enter => {
@@ -1139,8 +1003,7 @@ const Ui = struct {
                 },
                 else => {},
             }
-            if (!(try self.syncPicker())) self.dirty = true;
-            return;
+            return self.syncPicker();
         }
         switch (k) {
             .char => |c| try self.insertChar(c),
@@ -1153,10 +1016,7 @@ const Ui = struct {
                 // a command that needs an argument is completed in place
                 // (resume, model, skill, btw), anything else runs now.
                 if (self.picker.open and std.mem.indexOfScalar(u8, self.input.buf.items, ' ') == null) {
-                    if (try self.acceptPicker(false)) {
-                        self.dirty = true;
-                        return;
-                    }
+                    if (try self.acceptPicker(false)) return;
                 }
                 // A `!command` runs at once; a `/` line and the rest go
                 // to submit (idle `/btw` is a prompt — see slash).
@@ -1164,7 +1024,6 @@ const Ui = struct {
                 const text = try self.input.take(alloc);
                 defer alloc.free(text);
                 self.picker.close();
-                try self.clearLive();
                 if (text.len > 0) try self.submit(text);
             },
             .alt_enter => try self.input.insert(alloc, "\n"),
@@ -1220,13 +1079,16 @@ const Ui = struct {
                     try self.line("^C\n", .{});
                     self.quit = true;
                 },
-                'l' => try term.writeOut(self.io, "\x1b[2J\x1b[H"),
+                'l' => {
+                    try self.above.writer.writeAll("\x1b[2J\x1b[H");
+                    self.printed = .nothing;
+                },
                 'r' => try self.toggleReasoning(),
                 else => {},
             },
             .pgup, .pgdn, .unknown => {},
         }
-        if (!(try self.syncPicker())) self.dirty = true;
+        try self.syncPicker();
     }
 
     // ---- turns and sessions
@@ -1247,10 +1109,9 @@ const Ui = struct {
         // A block of its own, in its own colour: bold cyan, chevron,
         // continuation lines aligned beneath the text. A heading is
         // magenta with a `▌` — the two can no longer be confused.
-        try self.begin(.prompt);
-        const block = try markdown.userBlock(self.ui_alloc, self.md.style, text);
-        defer self.ui_alloc.free(block);
-        try term.writeOut(self.io, block);
+        const echo = try markdown.userBlock(self.gpa, self.md.style, text);
+        defer self.gpa.free(echo);
+        try (try self.begin(.prompt)).writeAll(echo);
         const prompt = try self.session_alloc.dupe(u8, text);
         // The flag is shared with a running `!command` job: a submit
         // while one runs must not un-interrupt what esc just stopped.
@@ -1273,11 +1134,8 @@ const Ui = struct {
             .sink = .{ .ctx = &self.shared, .emit = Shared.emit },
         } };
         self.busy = true;
-        self.streaming = false;
         self.status = "thinking…";
-        self.frame = 0;
-        self.started_ms = self.now();
-        if (self.tty_out) try self.drawStatus();
+        self.started_ms = tools.nowMs(self.io);
         self.worker = std.Thread.spawn(.{}, Worker.main, .{&self.worker_state}) catch |e| {
             self.busy = false;
             try self.line("{s}error: cannot start agent thread: {s}{s}\n", .{ self.paint(term.ansi.red), @errorName(e), self.paint(term.ansi.reset) });
@@ -1298,11 +1156,10 @@ const Ui = struct {
         // Mid-stream, the renderer holds a partial line: flush it, so
         // the output lands below the text that came before it and the
         // paragraph continues on a new line after.
-        if (self.streaming) try self.releaseHeld();
-        try self.begin(.prompt);
-        const block = try markdown.userBlock(self.ui_alloc, self.md.style, echoed);
-        defer self.ui_alloc.free(block);
-        try term.writeOut(self.io, block);
+        try self.releaseHeld();
+        const echo = try markdown.userBlock(self.gpa, self.md.style, echoed);
+        defer self.gpa.free(echo);
+        try (try self.begin(.prompt)).writeAll(echo);
         self.printed = .shell; // its output goes right under it
         const owned = try self.gpa.dupe(u8, command);
         self.shell_state = .{
@@ -1323,14 +1180,7 @@ const Ui = struct {
         // and if it is set, that turn is already being interrupted.
         if (!self.busy) self.shared.interrupt.store(false, .release);
         self.shell_running = true;
-        // While a turn runs, its status keeps the row; else the job is
-        // what the spinner is about.
-        if (!self.busy) {
-            self.status = "bash";
-            self.frame = 0;
-            self.started_ms = self.now();
-            if (self.tty_out) try self.drawStatus();
-        }
+        self.shell_started_ms = tools.nowMs(self.io);
     }
 
     fn newSession(self: *Ui) !void {
@@ -1356,7 +1206,7 @@ const Ui = struct {
         if (eql(u8, cmd, "stop")) {
             // Same as esc; a word is easier to find than a key when the
             // screen is moving. Harmless when idle.
-            if (self.running()) try self.interrupt() else try self.line("{s}nothing running{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            if (self.running()) self.interrupt() else try self.line("{s}nothing running{s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
         } else if (eql(u8, cmd, "btw")) {
             const note = std.mem.trim(u8, it.rest(), " ");
             if (note.len == 0) return self.complain("usage: /btw <note>  — reaches the model on its next call, without stopping the turn");
@@ -1369,9 +1219,7 @@ const Ui = struct {
             // the string outlives the input buffer (session arena).
             const owned = try self.session_alloc.dupe(u8, note);
             try self.steer.push(self.session_alloc, owned);
-            try self.clearLive();
             try self.line("{s}❯ {s}{s}  {s}(queued for this turn){s}\n", .{ self.paint(user_color), note, self.paint(term.ansi.reset), self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
-            if (self.tty_out) try self.drawStatus();
         } else if (eql(u8, cmd, "quit") or eql(u8, cmd, "exit") or eql(u8, cmd, "q")) {
             self.quit = true;
         } else if (eql(u8, cmd, "help")) {
@@ -1381,6 +1229,7 @@ const Ui = struct {
             try self.newSession();
             self.active.clearRetainingCapacity();
             self.budget = .{ .context_tokens = self.budget.context_tokens, .trim_mode = self.budget.trim_mode };
+            self.refresh();
             try self.line("{s}session {d} created{s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "list")) {
@@ -1393,6 +1242,7 @@ const Ui = struct {
             if (!(try self.resumeSession(n))) return self.complain("no such session");
             self.active.clearRetainingCapacity();
             self.budget = .{ .context_tokens = self.budget.context_tokens, .trim_mode = self.budget.trim_mode };
+            self.refresh();
             try self.line("{s}resumed session {d} ({d} messages){s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.transcript.len, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "conventions") or eql(u8, cmd, "agents")) {
@@ -1432,14 +1282,11 @@ const Ui = struct {
             try self.line("{s}no AGENTS.md found above {s}{s}\n", .{ self.paint(term.ansi.dim), self.cwd, self.paint(term.ansi.reset) });
             return;
         }
-        try self.begin(.note);
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
-        try aw.writer.print("{s}conventions:", .{self.paint(term.ansi.dim)});
-        for (conv.names) |n| try aw.writer.print(" {f}", .{term.visible(n)});
-        for (self.active.items) |n| try aw.writer.print(" {f}", .{term.visible(n)});
-        try aw.writer.print("{s}\n", .{self.paint(term.ansi.reset)});
-        try term.writeOut(self.io, aw.written());
+        const w = try self.begin(.note);
+        try w.print("{s}conventions:", .{self.paint(term.ansi.dim)});
+        for (conv.names) |n| try w.print(" {f}", .{term.visible(n)});
+        for (self.active.items) |n| try w.print(" {f}", .{term.visible(n)});
+        try w.print("{s}\n", .{self.paint(term.ansi.reset)});
     }
 
     /// Every skill visible from the session directory.
@@ -1449,23 +1296,20 @@ const Ui = struct {
             try self.line("{s}no skills (dirs with SKILL.md under ./skills, ~/.zigharness/skills, ~/.agents/skills){s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             return;
         }
-        try self.begin(.note);
-        var aw: std.Io.Writer.Allocating = .init(self.ui_alloc);
-        defer aw.deinit();
+        const w = try self.begin(.note);
         for (skills) |sk| {
             var on = false;
             for (self.active.items) |n| if (std.mem.eql(u8, n, sk.path)) {
                 on = true;
                 break;
             };
-            try aw.writer.print("{s}{f}{s}{s}\n", .{
+            try w.print("{s}{f}{s}{s}\n", .{
                 if (on) self.paint(term.ansi.bold) else self.paint(term.ansi.dim),
                 term.visible(sk.name),
                 if (on) "  (active)" else "",
                 self.paint(term.ansi.reset),
             });
         }
-        try term.writeOut(self.io, aw.written());
     }
 
     /// Toggle a skill on or off. Active skills' SKILL.md content is
@@ -1569,7 +1413,9 @@ pub fn run(o: Options) !u8 {
         .budget = .{ .context_tokens = o.context_tokens, .trim_mode = o.trim_mode },
         .servers = servers,
         .shared = .{ .alloc = o.session_alloc },
-        .md = markdown.Stream.init(o.ui_alloc, .{}),
+        .above = .init(o.gpa),
+        .frames = .{ .init(o.gpa), .init(o.gpa) },
+        .md = markdown.Stream.init(o.gpa, .{}),
     };
     ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;
     // Markdown palette: only when the rest of the UI is coloured.
@@ -1598,6 +1444,9 @@ pub fn run(o: Options) !u8 {
     defer ui.input.deinit(o.ui_alloc);
     defer ui.decoder.deinit(o.ui_alloc);
     defer ui.md.deinit();
+    defer ui.thought.deinit(o.gpa);
+    defer ui.above.deinit();
+    defer for (ui.frames) |f| f.deinit();
 
     // Never leave the agent running past the UI — on ANY exit, not
     // just a quit key. A render error (a closed terminal, a failed
@@ -1625,10 +1474,13 @@ pub fn run(o: Options) !u8 {
         try raw.enter();
         try term.writeOut(o.io, term.ansi.paste_on);
     }
-    defer if (ui.raw_in) {
-        term.writeOut(o.io, term.ansi.clear_line ++ term.ansi.paste_off) catch {};
-        raw.exit();
-    };
+    defer {
+        ui.close();
+        if (ui.raw_in) {
+            term.writeOut(o.io, term.ansi.paste_off) catch {};
+            raw.exit();
+        }
+    }
 
     if (o.resume_session) |target| {
         if (!(try ui.resumeSession(target))) {
@@ -1641,15 +1493,19 @@ pub fn run(o: Options) !u8 {
     try ui.line("{s}zigharness · session {d} · {s} · /help{s}\n", .{ ui.paint(term.ansi.dim), ui.session_serial, ui.cfg.model, ui.paint(term.ansi.reset) });
     for (mcp_notes.items) |note| try ui.line("{s}{f}{s}\n", .{ ui.paint(term.ansi.dim), term.visible(note), ui.paint(term.ansi.reset) });
     try ui.noticeConventions();
-    if (ui.raw_in) try ui.drawPrompt();
+    ui.refresh();
 
-    var events: std.ArrayList(agent.Event) = .empty;
     var keys: std.ArrayList(Key) = .empty;
     defer keys.deinit(o.ui_alloc);
     var lines = LineReader{};
-    var last_frame_ms: i64 = 0;
+    var ticked: i64 = 0;
     while (!ui.quit) {
-        try ui.pump(&events);
+        try ui.pump();
+        if (ui.running() and tools.nowMs(o.io) - ticked >= tick_ms) {
+            ticked = tools.nowMs(o.io);
+            ui.dirty = true;
+        }
+        try ui.flush();
 
         if (ui.raw_in) {
             // Poll before reading: keys arrive when they arrive, and
@@ -1666,40 +1522,18 @@ pub fn run(o: Options) !u8 {
                 if (n > 0) try ui.decoder.feed(o.ui_alloc, buf[0..n], &keys) else try ui.decoder.poll(o.ui_alloc, &keys);
             } else try ui.decoder.poll(o.ui_alloc, &keys);
             for (keys.items) |k| try ui.onKey(k);
-        } else if (!ui.busy) {
+        } else if (ui.running() or ui.above.written().len > 0) {
+            // Pipe mode has no poll to pace the loop while something runs,
+            // or what was printed waits for the window to settle.
+            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(15), .clock = .boot } }).sleep(o.io) catch {};
+        } else {
             const text = (try lines.next(o.ui_alloc)) orelse break;
             defer o.ui_alloc.free(text);
             if (text.len > 0) try ui.submit(text);
         }
-
-        if (ui.raw_in and ui.dirty) {
-            // Idle: the block (prompt, bar, menu). Busy with the block on
-            // screen and no menu: the prompt row alone, in place — the
-            // status row and bar are left alone, so a keystroke costs
-            // one short write and the spinner never fights it. Busy with
-            // no block on screen (a tool just ended) or with the menu
-            // open: the whole block, here.
-            if (ui.running()) {
-                if (ui.live >= 2 and ui.menu_rows == 0) try ui.drawPromptInPlace() else if (ui.tty_out) try ui.drawStatus();
-            } else try ui.drawPrompt();
-            ui.dirty = false;
-        }
-        // The spinner: a tick that changes nothing (same frame, same
-        // second) writes nothing at all.
-        if (ui.running() and ui.live > 0 and ui.tty_out) {
-            const now_ms = ui.now();
-            if (now_ms - last_frame_ms >= 80) {
-                ui.frame += 1;
-                try ui.tickStatus();
-                last_frame_ms = now_ms;
-            }
-        }
-        if (ui.running() and !ui.raw_in) {
-            // Pipe mode has no poll to pace the loop while something
-            // runs; raw mode is paced by the stdin poll above.
-            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(15), .clock = .boot } }).sleep(o.io) catch {};
-        }
     }
+    ui.quit = true;
+    try ui.flush();
 
     return 0;
 }

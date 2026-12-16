@@ -1,7 +1,7 @@
 //! Terminal primitives for the inline UI: a process-wide streaming stdout
 //! writer, raw mode, polled stdin, a key decoder (UTF-8, CSI/SS3
-//! sequences, bracketed paste) and a single-line editor. No rendering
-//! policy lives here.
+//! sequences, bracketed paste), a single-line editor, column widths and a
+//! block of rows redrawn in place. No rendering policy lives here.
 const std = @import("std");
 
 // ---- stdout -------------------------------------------------------------
@@ -30,9 +30,10 @@ pub const ansi = struct {
     pub const clear_line = "\r\x1b[K";
     pub const paste_on = "\x1b[?2004h";
     pub const paste_off = "\x1b[?2004l";
-    pub fn column(n: usize, buf: []u8) []const u8 {
-        return std.fmt.bufPrint(buf, "\x1b[{d}G", .{n}) catch "";
-    }
+    /// Around a frame: the terminal shows it when it is complete. One that
+    /// does not know these ignores them.
+    pub const frame_begin = "\x1b[?2026h";
+    pub const frame_end = "\x1b[?2026l";
 };
 
 /// Text from outside (the model, a tool, a server) on its way to the
@@ -155,6 +156,7 @@ pub const KeyDecoder = struct {
             const marker = "\x1b[201~";
             if (std.mem.indexOf(u8, b, marker)) |end| {
                 try self.paste.appendSlice(alloc, b[0..end]);
+                self.paste.shrinkRetainingCapacity(unifyLineEnds(self.paste.items));
                 self.in_paste = false;
                 try out.append(alloc, .{ .paste = try self.paste.toOwnedSlice(alloc) });
                 return end + marker.len;
@@ -237,6 +239,21 @@ pub const KeyDecoder = struct {
                 return len;
             },
         }
+    }
+
+    /// Many terminals paste a line end as CR, the key that enters one.
+    /// Returns the new length.
+    fn unifyLineEnds(text: []u8) usize {
+        var n: usize = 0;
+        var after_cr = false;
+        for (text) |c| {
+            if (c != '\n' or !after_cr) {
+                text[n] = if (c == '\r') '\n' else c;
+                n += 1;
+            }
+            after_cr = c == '\r';
+        }
+        return n;
     }
 
     fn csiKey(params: []const u8, final: u8) ?Key {
@@ -377,39 +394,42 @@ fn nextStart(buf: []const u8, cursor: usize) usize {
     return i;
 }
 
-/// Display columns of `buf[0..byte_idx]`: one per code point. Embedded
-/// newlines render as the one-column "⏎".
-pub fn columnsBefore(buf: []const u8, byte_idx: usize) usize {
-    var n: usize = 0;
-    for (buf[0..byte_idx]) |c| {
-        if (c & 0xC0 != 0x80) n += 1;
+/// The part of a line being edited that a row of `room` columns shows: the
+/// cursor is always in it. `col` is the cursor's column there, from 0.
+pub const View = struct { text: []const u8, col: usize };
+
+pub fn view(buf: []const u8, cursor: usize, room: usize) View {
+    // Back from the cursor as far as fits, with a column left for it.
+    var from = cursor;
+    var col: usize = 0;
+    while (from > 0) {
+        const start = prevStart(buf, from);
+        const n = charColumns(buf[start..from]);
+        if (col + n >= room) break;
+        col += n;
+        from = start;
     }
-    return n;
+    return .{ .text = buf[from .. cursor + cutColumns(buf[cursor..], room -| col).len], .col = col };
 }
 
-/// Copy up to `max_cols` code points of `buf` starting at code point
-/// `start_col` to `w`, rendering newlines as "⏎". Returns columns written.
-pub fn writeWindowed(w: *std.Io.Writer, buf: []const u8, start_col: usize, max_cols: usize) !usize {
-    var col: usize = 0;
-    var written: usize = 0;
-    var i: usize = 0;
-    while (i < buf.len and written < max_cols) {
-        const start = i;
-        i = nextStart(buf, i);
-        if (col < start_col) {
-            col += 1;
-            continue;
+/// For `{f}`: text being edited, on one row. A line end, a tab and any
+/// other control character are one sign each, a column wide.
+pub const OneRow = struct {
+    text: []const u8,
+
+    pub fn format(self: OneRow, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var i: usize = 0;
+        while (i < self.text.len) {
+            const char = self.text[i..nextStart(self.text, i)];
+            try w.writeAll(switch (char[0]) {
+                '\n' => "⏎",
+                '\t' => "⇥",
+                else => if (Visible.controlLen(char) > 0) "\u{FFFD}" else char,
+            });
+            i += char.len;
         }
-        if (buf[start] == '\n') {
-            try w.writeAll("⏎");
-        } else {
-            try w.writeAll(buf[start..i]);
-        }
-        written += 1;
-        col += 1;
     }
-    return written;
-}
+};
 
 /// The start of `buf` that fits in `max_cols` columns, whole characters
 /// only.
@@ -438,19 +458,20 @@ const wide = [_][2]u21{
     .{ 0x27B0, 0x27B0 },   .{ 0x27BF, 0x27BF },   .{ 0x2B1B, 0x2B1C },   .{ 0x2B50, 0x2B50 },   .{ 0x2B55, 0x2B55 },   .{ 0x2E80, 0x303E },
     .{ 0x3041, 0xA4CF },   .{ 0xA960, 0xA97F },   .{ 0xAC00, 0xD7A3 },   .{ 0xF900, 0xFAFF },   .{ 0xFE10, 0xFE19 },   .{ 0xFE30, 0xFE6F },
     .{ 0xFF00, 0xFF60 },   .{ 0xFFE0, 0xFFE6 },   .{ 0x1F004, 0x1F004 }, .{ 0x1F0CF, 0x1F0CF }, .{ 0x1F18E, 0x1F18E }, .{ 0x1F191, 0x1F19A },
-    .{ 0x1F1E6, 0x1FAFF }, .{ 0x20000, 0x3FFFD },
+    .{ 0x1F200, 0x1FAFF }, .{ 0x20000, 0x3FFFD },
 };
 
-/// Marks drawn over the character before them, and joiners: no column.
+/// Marks drawn over the character before them, joiners and skin tones: no
+/// column.
 const zero = [_][2]u21{
-    .{ 0x0300, 0x036F }, .{ 0x1AB0, 0x1AFF }, .{ 0x1DC0, 0x1DFF }, .{ 0x200B, 0x200F },
-    .{ 0x20D0, 0x20FF }, .{ 0xFE00, 0xFE0E }, .{ 0xFE20, 0xFE2F }, .{ 0xE0100, 0xE01EF },
+    .{ 0x0300, 0x036F },   .{ 0x1AB0, 0x1AFF }, .{ 0x1DC0, 0x1DFF }, .{ 0x200B, 0x200F },
+    .{ 0x20D0, 0x20FF },   .{ 0xFE00, 0xFE0E }, .{ 0xFE20, 0xFE2F }, .{ 0x1F3FB, 0x1F3FF },
+    .{ 0xE0100, 0xE01EF },
 };
 
-/// Columns one character takes on the terminal. Where terminals differ
-/// (emoji made of several characters) this is the larger count: a row cut
-/// a little early does no harm, while one that is longer than it was said
-/// to be wraps, and pushes out of place whatever is drawn below it.
+/// Columns one character takes on the terminal. An emoji made of several
+/// can come out too wide: terminals differ there, and a row cut a little
+/// early does no harm.
 fn charColumns(char: []const u8) usize {
     if (char.len == 1) return 1;
     if (!std.unicode.utf8ValidateSlice(char)) return char.len;
@@ -474,6 +495,12 @@ pub fn columns(text: []const u8) usize {
         i = end;
     }
     return n;
+}
+
+/// `text` in at most `room` columns: as it is, or cut short with a `…`.
+pub fn fit(alloc: std.mem.Allocator, text: []const u8, room: usize) ![]const u8 {
+    if (columns(text) <= room) return text;
+    return std.mem.concat(alloc, u8, &.{ cutColumns(text, room -| 1), if (room > 0) "…" else "" });
 }
 
 /// A line cut into rows, at a space where there is one in the row's second
@@ -510,14 +537,85 @@ pub const Wrap = struct {
     }
 };
 
+// ---- rows redrawn in place ----------------------------------------------
+
+/// Rows under the output that are redrawn in place, the cursor resting on
+/// one of them. Everything above is the terminal's own scrollback. Each is
+/// meant to be narrower than the window. One may turn out not to be: the
+/// window was made narrower a moment ago, or the terminal has its own idea
+/// of how wide a character is.
+pub const Block = struct {
+    rows: []const []const u8 = &.{},
+    /// The cursor: its row, from the top of the block, and its column
+    /// there, from 1.
+    at: usize = 0,
+    col: usize = 1,
+    /// The window the rows are for.
+    size: Size = .{},
+
+    /// Turn what is on screen into `next`. Only the rows that differ are
+    /// written, unless there are more of them or fewer.
+    pub fn update(self: Block, w: *std.Io.Writer, next: Block) !void {
+        var y = self.at;
+        var moved = self.at != next.at or self.col != next.col;
+        if (self.rows.len != next.rows.len or !std.meta.eql(self.size, next.size)) {
+            try self.erase(w, next.size.cols);
+            if (next.rows.len == 0) return;
+            // One that is too wide wraps, as it does when the window is made
+            // narrower later: `erase` counts on either.
+            for (next.rows, 0..) |row, i| try w.print("{s}{s}", .{ if (i > 0) "\n" else "", row });
+            y = next.rows.len - 1;
+            moved = true;
+        } else for (self.rows, next.rows, 0..) |old, new, i| {
+            if (std.mem.eql(u8, old, new)) continue;
+            try step(w, y, i);
+            // Here it is cut off at the edge: if it wrapped, the rows under
+            // it would no longer be where this says.
+            try w.print(ansi.clear_line ++ "\x1b[?7l{s}\x1b[?7h", .{new});
+            y = i;
+            moved = true;
+        }
+        if (!moved) return;
+        try step(w, y, next.at);
+        try w.print("\x1b[{d}G", .{next.col});
+    }
+
+    /// Take the rows off the screen. The cursor is left where the first
+    /// one began. `cols` is the width now: in a window made narrower, the
+    /// terminal has wrapped the rows that no longer fit, and there are
+    /// more of them to climb.
+    pub fn erase(self: Block, w: *std.Io.Writer, cols: usize) !void {
+        if (self.rows.len == 0) return;
+        // Behind the end of a row the cursor stays with its last character.
+        var up = (@min(self.col, columns(self.rows[self.at])) -| 1) / cols;
+        for (self.rows[0..self.at]) |row| up += @max(1, (columns(row) + cols - 1) / cols);
+        try w.writeAll("\r");
+        try step(w, up, 0);
+        // The first row by itself: erased together with the rest from the
+        // corner of the screen, it makes tmux file a copy of the screen in
+        // its history.
+        try w.writeAll("\x1b[K\n\x1b[J\x1b[1A");
+    }
+
+    /// From one row to another. Down is by newline: `CUD` does nothing on
+    /// the last row of the screen, where a newline makes room.
+    fn step(w: *std.Io.Writer, from: usize, to: usize) !void {
+        if (to < from) return w.print("\x1b[{d}A", .{from - to});
+        for (from..to) |_| try w.writeAll("\n");
+    }
+};
+
 // ---- terminal mode ------------------------------------------------------
 
 extern "c" fn ioctl(fd: std.posix.fd_t, request: c_ulong, ...) c_int;
 
-pub fn terminalWidth() ?usize {
+pub const Size = struct { rows: usize = 24, cols: usize = 80 };
+
+/// Null when stdout is not a terminal, or one that does not say.
+pub fn size() ?Size {
     var ws: std.posix.winsize = undefined;
-    if (ioctl(1, @intCast(std.posix.T.IOCGWINSZ), &ws) != 0) return null;
-    return if (ws.col == 0) null else ws.col;
+    if (ioctl(1, @intCast(std.posix.T.IOCGWINSZ), &ws) != 0 or ws.col == 0) return null;
+    return .{ .rows = if (ws.row == 0) 24 else ws.row, .cols = ws.col };
 }
 
 /// Raw input with output processing left intact ("\n" still renders as

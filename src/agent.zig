@@ -422,6 +422,17 @@ pub const TrimMode = enum {
     threshold,
 };
 
+/// Where a session's tokens stand.
+pub const Meter = struct {
+    /// What the next request would hold, as far as we can tell.
+    context: usize = 0,
+    /// Turns dropped from the model's view.
+    omitted: usize = 0,
+    /// Calls so far, and what they came to.
+    calls: usize = 0,
+    totals: llm.Usage = .{},
+};
+
 pub const ContextBudget = struct {
     context_tokens: usize = default_context_tokens,
     trim_mode: TrimMode = .last_resort,
@@ -447,6 +458,10 @@ pub const ContextBudget = struct {
     /// What the next request will cost, as far as we can tell.
     pub fn estimate(self: *const ContextBudget, msgs: []const model.Message) usize {
         return self.overhead + transcriptTokens(msgs);
+    }
+
+    pub fn meter(self: *const ContextBudget, msgs: []const model.Message) Meter {
+        return .{ .context = self.estimate(msgs), .omitted = self.omitted, .calls = self.calls, .totals = self.totals };
     }
 };
 
@@ -539,8 +554,9 @@ pub const Event = union(enum) {
     conventions: []const []const u8,
     /// Reasoning/thinking delta, where the model exposes it.
     reasoning: []const u8,
-    /// Usage of one model call; `est_tokens` is the pre-call estimate.
-    usage: struct { call: llm.Usage, est_tokens: usize },
+    /// Sent before each model call and after it. A copy: the budget and
+    /// the transcript behind it change while a UI reads this.
+    meter: Meter,
     /// Older turns were dropped from the model's view to fit the window.
     trimmed: struct { omitted: usize, est_tokens: usize },
     /// A `!command` finished. Not from the agent: the TUI's own shell
@@ -665,6 +681,7 @@ pub fn runTurn(t: Turn) !void {
         if (t.budget) |b| {
             const dropped = try trimToFit(alloc, t.transcript, b, system.len / 4);
             if (dropped > 0) try t.sink.emit(t.sink.ctx, .{ .trimmed = .{ .omitted = dropped, .est_tokens = b.estimate(t.transcript.*) } });
+            try t.sink.emit(t.sink.ctx, .{ .meter = b.meter(t.transcript.*) });
         }
         const reply = try callModel(&t, system, defs, &turn_messages);
         if (t.budget) |b| {
@@ -677,9 +694,8 @@ pub fn runTurn(t: Turn) !void {
                 const base = ContextBudget.transcriptTokens(t.transcript.*);
                 const measured: usize = @intCast(@max(u.prompt_tokens, 0));
                 b.overhead = if (measured > base) measured - base else 0;
-                const est = b.estimate(t.transcript.*) + system.len / 4;
-                try t.sink.emit(t.sink.ctx, .{ .usage = .{ .call = u, .est_tokens = est } });
             }
+            try t.sink.emit(t.sink.ctx, .{ .meter = b.meter(t.transcript.*) });
         }
         try t.sink.emit(t.sink.ctx, .{ .text_end = {} });
         try appendMessage(t.transcript, alloc, .{

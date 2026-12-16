@@ -86,21 +86,33 @@ With no command at all, `zigharness` opens the TUI on a new session. `resume` wi
 ### The TUI
 
 Text prints into the normal terminal — scrollback, selection, copy and
-search all work — and only the live lines are redrawn: the `❯` prompt
-when idle; while the model works, a spinner with elapsed time and the
-`❯` prompt beneath it. The prompt stays there, under the text as it
-streams, so you can keep typing: slash commands run at once, anything
-else is held as type-ahead for the next prompt. Only the row that
-changes is rewritten: the spinner tick touches the status row alone,
-a keystroke the prompt row alone, and the cursor always returns to
-where you are in the input — never to the chevron.
+search all work — and only the rows at the bottom are redrawn:
 
-An info bar sits under the prompt, right-aligned and dim: a ten-cell
-gauge of the context window in use — the same estimate `/cost` reports
-— with `used/window` and the percentage, yellow past 75% and red past
-90%. It is redrawn with the prompt block as the transcript grows.
+```
+● Bash python3 test_cli.py
 
-Typing `/` opens a menu of the slash commands under the bar, filtered
+⠹ Running bash… (2.1s)
+────────────────────────────────────────────────────────────
+❯ now add a test for it
+─────────━━━━━━━────────────────────────────────────────────
+zigdemo (main)                                   gpt-4o-mini
+○ 2.4k/128k (1%) · ↑9.1k ↓616
+```
+
+From the top: the tool call in progress; what is going on and for how
+long; the prompt; the folder with its git branch, and the model; how full
+the context window is — the same estimate `/cost` reports, bold from 75%
+and red from 90% — and the tokens sent and received. A highlight moves
+along the line under the prompt, amber while the model works and green
+while a tool runs. A window of less than 12 rows gets no lines around the
+prompt and no folder.
+
+The prompt stays there, under the text as it streams, so you can keep
+typing: slash commands run at once, anything else is held as type-ahead
+for the next prompt. Only rows that differ are rewritten, all in one
+write, and the cursor stays where you are in the input.
+
+Typing `/` opens a menu of the slash commands at the bottom, filtered
 as you type; `↑`/`↓` move the highlight, `tab` completes the highlighted
 name (`enter` completes the ones that take an argument — `resume`,
 `model`, `skill`, `btw` — and runs the rest), `esc` closes the menu and
@@ -145,8 +157,8 @@ output prints dim, stdout then stderr, with a status line only when
 the exit was not clean (`exited with code 3`, `timed out` after 60 s
 without output, `interrupted by user`) or a process was left running in
 the background. It is for you, not the model: nothing is added to the
-transcript, nothing is persisted, and `/cost` and the context gauge do
-not move. It runs while a turn is running too (never type-ahead): the
+transcript, nothing is persisted, and `/cost` and the footer do not
+move. It runs while a turn is running too (never type-ahead): the
 output lands between the model's deltas and the reply goes on below
 it. One at a time — a second is refused — and `esc` interrupts it
 together with whatever else is running, since there is one interrupt
@@ -162,11 +174,8 @@ leading space is a prompt, as typed. `!` alone prints the usage.
 
 The secret word is pinecone.
 
-❯ ⠋ thinking… (12s)
-❯ /btw the fixtures are in ../zom
 ❯ !ls fixtures
-fixtures/note.txt
-❯ ⠋ bash (2s)
+note.txt
 ```
 
 | key | |

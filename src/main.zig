@@ -306,7 +306,7 @@ const CliSink = struct {
                 var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
                 defer scratch.deinit();
                 // Wrapped for a terminal only: in a file a line is a line.
-                const cols = if (self.md != null) term.terminalWidth() else null;
+                const cols = if (self.md == null) null else if (term.size()) |sz| sz.cols else null;
                 switch (ev) {
                     .tool_start => |e| {
                         try writeOut(self.io, "\n");
@@ -325,7 +325,7 @@ const CliSink = struct {
                 for (paths) |p| try self.print("[conventions] {f}\n", .{term.visible(p)});
             },
             .reasoning => |t| if (self.show_reasoning) try writeOut(self.io, t),
-            .usage => {},
+            .meter => {},
             // Only the TUI runs `!command`; the one-shot commands never
             // see one. Should it arrive anyway, print it and free the
             // arena it owns rather than leak it.
