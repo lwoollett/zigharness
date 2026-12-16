@@ -457,9 +457,8 @@ fn repoAbove(io: std.Io, dir: []const u8) ?[]const u8 {
     }
 }
 
-/// Absolute for the session cwd: the file tools resolve it against the
-/// process cwd and silently fall back there when it's missing, so a
-/// relative path would make bash run in the wrong place.
+/// Absolute for the session cwd: it is stored with the session, and a
+/// relative path would mean another directory on a resume from elsewhere.
 fn absolutize(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
     if (std.fs.path.isAbsolute(path)) return alloc.dupe(u8, path);
     const cwd = try std.process.currentPathAlloc(io, alloc);

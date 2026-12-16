@@ -298,7 +298,8 @@ unless `ZIGHARNESS_MODEL` is set in the process environment for that run.
 on the session, so it also survives resume. An explicit `ZIGHARNESS_MODEL`
 in the environment still wins on resume, since it may be pinned by scripts.
 Relative paths in `read`/`edit`/`write`/`bash` resolve against the
-session's directory, wherever you resume it from.
+session's directory, wherever you resume it from. If that directory is
+gone they fail; they never fall back to the directory you started in.
 
 Any OpenAI-compatible `/chat/completions` endpoint with streaming works.
 Transient 429/503 are retried with exponential backoff (2s → 30s cap,
