@@ -1291,6 +1291,31 @@ test "context-length refusals are recognised whatever the wording" {
     try testing.expectError(error.ContextLengthExceeded, acc.feed(a, "{\"error\":{\"message\":\"prompt is too long: 250000 tokens\",\"type\":\"BadRequest\"}}"));
 }
 
+test "a model call returns as soon as its reply ends, not at the watchdog's next look" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .no_trailing_newline; // answers at once
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+
+    // Each call joined a watchdog that was asleep for 250 ms at a time,
+    // so eight instant replies took two seconds.
+    const cfg = llm.Config{ .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}), .api_key = "k", .model = "m" };
+    const started = zom.wallClockMillis();
+    for (0..8) |_| {
+        const r = try llm.stream(a, io, cfg, "system", &.{.{ .role = .user, .content = "hi" }}, &.{}, .{});
+        try testing.expectEqualStrings("line one\npushed ok", r.content);
+    }
+    try testing.expect(zom.wallClockMillis() - started < 1_000);
+}
+
 fn group(alloc: std.mem.Allocator, n: usize, bytes: usize) ![]model.Message {
     const filler = try alloc.alloc(u8, bytes);
     @memset(filler, 'x');

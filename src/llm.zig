@@ -423,7 +423,7 @@ fn streamOnce(
     };
     const watcher = std.Thread.spawn(.{}, Watchdog.main, .{&watchdog}) catch null;
     defer if (watcher) |t| {
-        watchdog.done.store(true, .release);
+        watchdog.done.set(io);
         t.join();
     };
 
@@ -520,12 +520,16 @@ const Watchdog = struct {
     fd: std.posix.socket_t,
     timeout_ms: i64,
     last_data_ms: std.atomic.Value(i64),
-    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the call is over. An event, not a flag looked at between
+    /// sleeps: the caller joins this thread, so every model call used to
+    /// wait out what was left of a 250 ms sleep.
+    done: std.Io.Event = .unset,
     fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn main(w: *Watchdog) void {
-        while (!w.done.load(.acquire)) {
-            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .boot } }).sleep(w.io) catch {};
+        while (true) {
+            w.done.waitTimeout(w.io, .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .boot } }) catch {};
+            if (w.done.isSet()) return;
             const idle = clockMs(w.io) - w.last_data_ms.load(.acquire);
             if (idle >= w.timeout_ms) {
                 w.fired.store(true, .release);
