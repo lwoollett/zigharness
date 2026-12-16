@@ -391,7 +391,20 @@ test "tui: escape codes in what a model sends are shown, not obeyed" {
     const a = arena.allocator();
     const io = testing.io;
     var mock = try MockLlm.start(io);
-    mock.reply = .escape_codes;
+    mock.reply = .scripted;
+    // The same escape code in reasoning, text, a tool's name, its
+    // arguments, and the path of a read that fails.
+    mock.script =
+        \\data: {"choices":[{"index":0,"delta":{"reasoning_content":"\u001b[97;41mreason\n"},"finish_reason":null}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"content":"\u001b[97;41mtext\n"},"finish_reason":null}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"\u001b[97;41mname","arguments":"{\"key\":\"one\\r\\u001b[97;41mvalue\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"read","arguments":"{\"path\":\"\\u001b[97;41mpath\"}"}}]},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
     defer mock.server.deinit(io);
     const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
     defer {
@@ -1507,29 +1520,129 @@ test "trimToFit last_resort trims only when the request would not fit" {
     try testing.expect(budget.estimate(big) + budget.overhead <= 1600); // margin from the 50% stop
 }
 
-test "trimTranscript drops older groups, keeps the note and the kept tail" {
+test "trimTranscript counts turns, and its notes outlast later trims and evictions" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
     var budget = agent.ContextBudget{ .context_tokens = 100_000 };
     var transcript: []model.Message = &.{};
     for (0..5) |n| transcript = try std.mem.concat(a, model.Message, &.{ transcript, try group(a, n, 50) });
-    const before = transcript.len;
 
-    const report = try agent.trimTranscript(&transcript, &budget, a, 2, "facts: the flag is --fast; port is 8443");
-    try testing.expect(std.mem.indexOf(u8, report, "trimmed") != null);
-    // Note + kept tail: the note is message 0, then the last 2 groups.
-    try testing.expect(std.mem.startsWith(u8, transcript[0].content, "[context trimmed by you:"));
-    try testing.expect(std.mem.indexOf(u8, transcript[0].content, "--fast") != null);
-    try testing.expect(std.mem.indexOf(u8, transcript[0].content, "8443") != null);
-    // keep_last=2 keeps u3..a4 (4 messages); u0/a0/u1/a1/u2/a2 (6) are
-    // dropped, replaced by one note message.
-    try testing.expectEqual(before - 6 + 1, transcript.len);
-    try testing.expectEqual(@as(usize, 6), budget.omitted);
+    // Dropping u0..a2 is three turns; their six messages were reported.
+    const report = try agent.trimTranscript(&transcript, &budget, a, 2, "the flag is --fast; port is 8443");
+    try testing.expect(std.mem.startsWith(u8, report, "trimmed 3 turn(s); "));
+    try testing.expectEqual(@as(usize, 3), budget.omitted);
+    try testing.expectEqual(@as(usize, 1 + 4), transcript.len);
+    try testing.expect(std.mem.startsWith(u8, transcript[0].content, agent.omitted_prefix ++ " 3 turns "));
+    try testing.expect(std.mem.endsWith(u8, transcript[0].content, "\nYour notes on them:\n- the flag is --fast; port is 8443"));
+    try testing.expect(std.mem.startsWith(u8, transcript[1].content, "u3 "));
 
-    // keep_last covering everything is a no-op.
-    const report2 = try agent.trimTranscript(&transcript, &budget, a, 99, "");
+    // keep_last covering everything is a no-op; the head is not a turn.
+    const report2 = try agent.trimTranscript(&transcript, &budget, a, 2, "");
     try testing.expect(std.mem.indexOf(u8, report2, "nothing older") != null);
+
+    // A second trim erased the first one's note, and an eviction both.
+    _ = try agent.trimTranscript(&transcript, &budget, a, 1, "the tests pass");
+    const both = "\nYour notes on them:\n- the flag is --fast; port is 8443\n- the tests pass";
+    try testing.expect(std.mem.startsWith(u8, transcript[0].content, agent.omitted_prefix ++ " 4 turns "));
+    try testing.expect(std.mem.endsWith(u8, transcript[0].content, both));
+    transcript = try std.mem.concat(a, model.Message, &.{ transcript, try group(a, 5, 50) });
+    try testing.expect(try agent.evictOldest(a, &transcript, &budget));
+    try testing.expect(std.mem.startsWith(u8, transcript[0].content, agent.omitted_prefix ++ " 5 turns "));
+    try testing.expect(std.mem.endsWith(u8, transcript[0].content, both));
+    try testing.expect(std.mem.startsWith(u8, transcript[1].content, "u5 "));
+}
+
+test "trimTranscript never cuts into the turn in progress, not even at a /btw note" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget = agent.ContextBudget{};
+    const old = try group(a, 0, 10);
+    const current = [_]model.Message{
+        .{ .role = .user, .content = "the task" },
+        .{ .role = .assistant, .content = "", .tool_calls_json = "[]" },
+        .{ .role = .tool, .content = "a result" },
+        .{ .role = .user, .content = "a note" },
+        .{ .role = .user, .content = "another" },
+        .{ .role = .assistant, .content = "", .tool_calls_json = "[]" },
+    };
+    // As a turn of its own, the note would take the task with it.
+    for ([_]usize{ 0, 1 }) |keep_last| {
+        var transcript: []model.Message = try std.mem.concat(a, model.Message, &.{ old, &current });
+        _ = try agent.trimTranscript(&transcript, &budget, a, keep_last, "");
+        try testing.expectEqual(1 + current.len, transcript.len);
+        try testing.expectEqualStrings("the task", transcript[1].content);
+    }
+}
+
+test "trim: the model is offered it, and a call drops the older turns from the next request" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .scripted;
+    mock.script =
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"trim","arguments":"{\"note\":\"no keep_last\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"trim","arguments":"{\"keep_last\":1,\"note\":\"port is 8443\"}"}}]},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var st = try store_mod.Store.open(testing.allocator, tdb.path);
+    defer st.close();
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port});
+
+    // The tool was never offered: nothing set the hook it waited for.
+    var budget = agent.ContextBudget{};
+    var sink = RecordingSink{};
+    var transcript: []model.Message = try std.mem.concat(a, model.Message, &.{ try group(a, 0, 10), try group(a, 1, 10) });
+    try agent.runTurn(.{
+        .alloc = a,
+        .io = io,
+        .cfg = .{ .base_url = base_url, .api_key = "k", .model = "m" },
+        .store = &st,
+        .session_serial = try st.createSession("/tmp/project", "m", 1000),
+        .transcript = &transcript,
+        .prompt = "the task",
+        .budget = &budget,
+        .tools_ctx = .{ .alloc = a, .io = io, .cwd = "." },
+        .sink = .{ .ctx = &sink, .emit = RecordingSink.emit },
+    });
+    try testing.expectEqual(@as(usize, 2), budget.omitted);
+    {
+        mock.body_mutex.lock();
+        defer mock.body_mutex.unlock();
+        const body = mock.last_body.items;
+        try testing.expect(std.mem.indexOf(u8, body, "\"name\":\"trim\",\"description\"") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "the task") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "port is 8443") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "u1 xxx") == null);
+        // Without keep_last it is an error that says so, not a guess.
+        try testing.expect(std.mem.indexOf(u8, body, "required field(s) absent: keep_last") != null);
+        mock.last_body.clearRetainingCapacity();
+    }
+    // The app offers it too, not only a turn put together by a test.
+    const home = try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), std.fs.path.dirname(tdb.path) orelse "." });
+    var env = procMap(a);
+    try env.put("HOME", home);
+    try env.put("ZIGHARNESS_BASE_URL", base_url);
+    try env.put("ZIGHARNESS_API_KEY", "k");
+    try env.put("ZIGHARNESS_MODEL", "m");
+    const run = try std.process.run(a, io, .{ .argv = &.{ try harnessBin(a), "run", "hi" }, .environ_map = &env });
+    try testing.expect(run.term.success());
+    mock.body_mutex.lock();
+    defer mock.body_mutex.unlock();
+    try testing.expect(std.mem.indexOf(u8, mock.last_body.items, "\"name\":\"trim\",\"description\"") != null);
 }
 
 test "systemPromptMetered carries the meter; bare systemPrompt does not" {
@@ -3323,13 +3436,15 @@ const MockLlm = struct {
     /// inside the NEXT model call — the only span where a stale
     /// stack-backed status slice prints garbage.
     success_delay_ms: i64 = 0,
+    /// The events that answer the first request, for `.scripted`.
+    script: []const u8 = "",
     /// The last request body, for assertions about what the model was
     /// sent. Written on the server thread, read on the test thread once
     /// the reply has landed: guarded, so the hand-off is defined.
     body_mutex: zom.Mutex = .{},
     last_body: std.ArrayList(u8) = .empty,
 
-    const Reply = enum { tool_call, slow_text, paired_text, no_trailing_newline, retry_then_ok, silent, mute, mcp_call, escape_codes };
+    const Reply = enum { tool_call, mcp_call, scripted, slow_text, paired_text, no_trailing_newline, silent, mute, retry_then_ok };
 
     const sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.15\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" ++
@@ -3339,20 +3454,7 @@ const MockLlm = struct {
     const sse_mcp = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo__hold\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: [DONE]\n\n";
 
-    /// The same escape code in reasoning, text, a tool's name, its
-    /// arguments, and the path of a read that fails; then, to the next
-    /// request, a plain last word.
-    const sse_codes =
-        \\data: {"choices":[{"index":0,"delta":{"reasoning_content":"\u001b[97;41mreason\n"},"finish_reason":null}]}
-        \\
-        \\data: {"choices":[{"index":0,"delta":{"content":"\u001b[97;41mtext\n"},"finish_reason":null}]}
-        \\
-        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"\u001b[97;41mname","arguments":"{\"key\":\"one\\r\\u001b[97;41mvalue\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"read","arguments":"{\"path\":\"\\u001b[97;41mpath\"}"}}]},"finish_reason":"tool_calls"}]}
-        \\
-        \\data: [DONE]
-        \\
-        \\
-    ;
+    /// What every request after a `.scripted` first one gets.
     const sse_end = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"the end\"},\"finish_reason\":\"stop\"}]}\n\n" ++
         "data: [DONE]\n\n";
 
@@ -3453,10 +3555,10 @@ const MockLlm = struct {
         switch (self.reply) {
             // Handled above (it answers before reading the body).
             .retry_then_ok => unreachable,
-            .tool_call, .mcp_call, .escape_codes => {
+            .tool_call, .mcp_call, .scripted => {
                 const body = switch (self.reply) {
                     .mcp_call => sse_mcp,
-                    .escape_codes => if (self.requests.load(.acquire) == 1) sse_codes else sse_end,
+                    .scripted => if (self.requests.load(.acquire) == 1) self.script else sse_end,
                     else => sse,
                 };
                 w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{body.len}) catch return;
