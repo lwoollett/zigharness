@@ -25,7 +25,7 @@ is rebuilt from the stored turns on every start.
 - `write` — create/overwrite, makes parent directories
 - `trim` — the model trims its own context: drops older turns from view
   (the store keeps everything; resume restores full history), leaving a
-  short note so the facts survive the cut
+  short note so the facts survive the cut, and every later one
 - MCP tools — servers from `ZIGHARNESS_MCP` join every turn as
   `<server>__<tool>`, dispatched to the server's `tools/call`
 

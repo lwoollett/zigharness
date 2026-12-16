@@ -64,8 +64,14 @@ pub const edit_schema =
 ++ "";
 
 pub const trim_schema =
-    \\{"type":"object","properties":{"keep_last":{"type":"integer","description":"Keep only the last N turns of conversation in context; everything older is dropped from view (the full history stays on disk and resumes)."},"note":{"type":"string","description":"Short summary of what the dropped turns established — shown as a note so the facts survive the cut."}},"required":["keep_last"]}
+    \\{"type":"object","properties":{"keep_last":{"type":"integer","description":"Keep only the last N turns of conversation in context (a turn is a user message and all the work on it; 1 keeps only the current one); everything older is dropped from view (the full history stays on disk and resumes)."},"note":{"type":"string","description":"Short summary of what the dropped turns established — shown as a note so the facts survive the cut."}},"required":["keep_last"]}
 ++ "";
+
+/// For the agent loop, which runs `trim` itself.
+pub const TrimArgs = struct {
+    keep_last: i64,
+    note: []const u8 = "",
+};
 
 pub const write_schema =
     \\{"type":"object","properties":{"path":{"type":"string","description":"File to create or overwrite."},"content":{"type":"string","description":"Full file content."}},"required":["path","content"]}
@@ -143,9 +149,9 @@ pub fn ParsedArgs(comptime T: type) type {
     };
 }
 
-fn Args(comptime T: type) type {
+pub fn Args(comptime T: type) type {
     return struct {
-        fn parse(ctx: Context, json: []const u8) ParsedArgs(T) {
+        pub fn parse(ctx: Context, json: []const u8) ParsedArgs(T) {
             var diag = std.json.Diagnostics{};
             var scanner = std.json.Scanner.initCompleteInput(ctx.alloc, json);
             defer scanner.deinit();
@@ -160,7 +166,7 @@ fn Args(comptime T: type) type {
         }
 
         /// `bad` as a failed Result; `oom` as the generic message.
-        fn failResult(ctx: Context, tool: []const u8, p: ParsedArgs(T)) Result {
+        pub fn failResult(ctx: Context, tool: []const u8, p: ParsedArgs(T)) Result {
             return switch (p) {
                 .bad => |why| fail(ctx, "Invalid arguments for {s}: {s}", .{ tool, why }),
                 .oom => .{ .text = "Out of memory.", .failed = true },
