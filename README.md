@@ -263,7 +263,7 @@ fine) or wherever `ZIGHARNESS_EXTENSIONS` points, when the directory
 holds a `zigharness-ext.json`:
 
 ```json
-{ "id": "voice", "version": "0.1.0", "entry": "./voice.py" }
+{ "id": "voice", "version": "0.1.0", "entry": "./zig-out/bin/zigharness-voice" }
 ```
 
 `id` is `[a-z][a-z0-9-]*`; `entry` is a path relative to the manifest
@@ -316,8 +316,8 @@ limit (10 s to announce, 120 s per call, 4 MB per frame) or hangs up is
 taken out — its tools and commands go with it, the session does not —
 and `/ext` says why. Its stderr passes through, as an MCP server's does.
 
-`extensions/voice/` in this repo is one: hold `ctrl+alt+v` to dictate
-into the prompt (`extensions/voice/README.md`).
+`zigharness-voice`, a repository of its own, is one: hold `ctrl+alt+v`
+to dictate into the prompt.
 
 ## Skills
 
