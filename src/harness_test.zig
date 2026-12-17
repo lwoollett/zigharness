@@ -1964,6 +1964,24 @@ test "systemPromptMetered carries the meter; bare systemPrompt does not" {
     const metered = try agent.systemPromptMetered(a, io, "/tmp", null, &.{}, "context ≈ 900 of 1000 tokens · 7 model calls · 2 turns omitted from view");
     try testing.expect(std.mem.indexOf(u8, metered, "## Session meter") != null);
     try testing.expect(std.mem.indexOf(u8, metered, "900 of 1000") != null);
+    // Last, so that all before it is the same from call to call.
+    try testing.expect(std.mem.startsWith(u8, metered, plain));
+}
+
+test "the meter the model reads holds still while the context grows a little" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long: [400]u8 = @splat('a');
+    const msgs = [_]model.Message{ .{ .role = .user, .content = &long }, .{ .role = .assistant, .content = long[0..40] } };
+    var b = agent.ContextBudget{ .context_tokens = 10_000 };
+    const first = try b.pace(a, msgs[0..1]);
+    b.calls += 1;
+    try testing.expectEqualStrings(first, try b.pace(a, &msgs));
+    try testing.expectEqualStrings("Under 10% of your 10000-token context is used.", first);
+    b.context_tokens = 200;
+    b.omitted = 2;
+    try testing.expect(std.mem.endsWith(u8, try b.pace(a, &msgs), "0% of your 200-token context is used. 2 earlier turns are no longer in view."));
 }
 
 // ---- tools.zig: bash under interrupt and timeout
