@@ -31,6 +31,10 @@ for line in sys.stdin:
         continue
     frame = json.loads(line)
     if frame.get("type") == "notify":
+        # A key event is a notification: no answer is owed, but an
+        # extension may still push an event in response.
+        if frame.get("op") == "key_up":
+            emit({"type": "event", "name": "transcript", "event": {"text": "said while held", "action": "insert"}})
         continue
     op = frame.get("op")
     payload = frame.get("payload") or {}
@@ -50,7 +54,12 @@ for line in sys.stdin:
     elif op == "command":
         emit({"type": "response", "id": frame["id"], "ok": True,
               "result": {"text": "hello " + payload.get("args", "")}})
-    elif op in ("session_start", "turn_end", "tool_result", "key_down", "key_up"):
+    elif op == "key_up":
+        # The hold-to-talk shape: the words arrive as an event, after
+        # the key's answer is long gone.
+        emit({"type": "response", "id": frame["id"], "ok": True, "result": None})
+        emit({"type": "event", "name": "transcript", "event": {"text": "said while held", "action": "insert"}})
+    elif op in ("session_start", "turn_end", "tool_result", "key_down"):
         emit({"type": "response", "id": frame["id"], "ok": True, "result": None})
     else:
         emit({"type": "response", "id": frame["id"], "ok": False, "error": "unknown op " + str(op)})

@@ -293,7 +293,6 @@ pub const Extension = struct {
     inbox: std.ArrayList([]const u8) = .empty,
     /// Read from the process and not yet used up.
     carry: std.ArrayList(u8) = .empty,
-    used: usize = 0,
     /// The words of the last `ok:false`, for the caller's message.
     last_error: []const u8 = "",
 
@@ -507,24 +506,66 @@ pub const Extension = struct {
         }
     }
 
+    /// The first whole line in `carry`, taken out of it; null when the
+    /// rest of the frame has not arrived. Valid until the next call.
+    fn takeLine(self: *Extension) ?[]const u8 {
+        const end = std.mem.indexOfScalar(u8, self.carry.items, '\n') orelse return null;
+        const line = self.alloc.dupe(u8, self.carry.items[0..end]) catch return null;
+        self.carry.replaceRangeAssumeCapacity(0, end + 1, &.{});
+        return line;
+    }
+
     /// The next frame from the extension, valid until the next call.
     fn nextLine(self: *Extension, deadline: i64) ExtError![]const u8 {
         const stdout = (self.child orelse return error.ProtocolError).stdout orelse return error.ProtocolError;
-        self.carry.replaceRangeAssumeCapacity(0, self.used, &.{});
-        self.used = 0;
-        var seen: usize = 0;
         while (true) {
-            if (std.mem.indexOfScalarPos(u8, self.carry.items, seen, '\n')) |end| {
-                self.used = end + 1;
-                return self.carry.items[0..end];
-            }
-            seen = self.carry.items.len;
-            if (seen > max_line_bytes) return error.ProtocolError;
+            if (self.takeLine()) |line| return line;
+            if (self.carry.items.len > max_line_bytes) return error.ProtocolError;
             try self.waitReady(stdout, std.posix.POLL.IN, deadline);
             var buf: [16 * 1024]u8 = undefined;
             const n = std.posix.read(stdout.handle, &buf) catch return error.ProtocolError;
             if (n == 0) return error.ProtocolError; // it hung up
             try self.carry.appendSlice(self.alloc, buf[0..n]);
+        }
+    }
+
+    /// Read whatever is waiting on its stdout, without blocking, and
+    /// queue the events in it; a response to nothing (a late one) is
+    /// dropped. Called every loop by the UI, so an extension can push
+    /// text whenever it likes, not only while a call is open.
+    pub fn pollEvents(self: *Extension) void {
+        if (self.closed or self.faulted) return;
+        const stdout = (self.child orelse return).stdout orelse return;
+        var fds = [1]std.posix.pollfd{.{ .fd = stdout.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, 0) catch return;
+        if (ready == 0) return;
+        var buf: [16 * 1024]u8 = undefined;
+        const n = std.posix.read(stdout.handle, &buf) catch 0;
+        if (n == 0) {
+            // It hung up: nothing more will come from it.
+            self.fault(error.ProtocolError) catch {};
+            return;
+        }
+        self.carry.appendSlice(self.alloc, buf[0..n]) catch return;
+        // Every whole line is a frame; a partial one waits for the rest.
+        while (self.takeLine()) |line| {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, std.mem.trim(u8, line, " \r\n\t"), .{}) catch continue;
+            if (parsed != .object) continue;
+            const o = parsed.object;
+            const kind = o.get("type") orelse continue;
+            if (kind != .string) continue;
+            if (!std.mem.eql(u8, kind.string, "event")) continue; // a late response: dropped
+            var ew: std.Io.Writer.Allocating = .init(self.alloc);
+            w2: {
+                const ew_w = &ew.writer;
+                ew_w.writeAll("{\"name\":") catch break :w2;
+                std.json.Stringify.value(if (o.get("name")) |nm| (if (nm == .string) nm.string else "") else "", .{}, ew_w) catch break :w2;
+                ew_w.writeAll(",\"event\":") catch break :w2;
+                std.json.Stringify.value(o.get("event") orelse .null, .{}, ew_w) catch break :w2;
+                ew_w.writeAll("}") catch break :w2;
+            }
+            const body = ew.toOwnedSlice() catch "";
+            if (body.len > 0) self.inbox.append(self.alloc, body) catch {};
         }
     }
 
@@ -901,4 +942,51 @@ test "key names: every chord key has a code and back" {
     try testing.expect(Chord.parse(a, "ctrl+enter") != null);
     try testing.expect(Chord.parse(a, "alt+f5") != null);
     try testing.expect(Chord.parse(a, "ctrl+escape") == null);
+}
+
+test "extension: an event pushed after a notify is read without a call open" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var e = try Extension.start(a, io, try loadManifest(a, io, try echoDir(a, io)));
+    defer e.deinit();
+    try testing.expectEqual(@as(usize, 0), e.inbox.items.len);
+    try e.notify("key_down", "{}");
+    // Nothing has arrived yet, or nothing is waiting: both are fine.
+    e.pollEvents();
+    const before = e.inbox.items.len;
+    try testing.expectEqual(@as(usize, 0), before);
+    try e.notify("key_up", "{}");
+    // The echo pushes the transcript on key_up; it needs a moment.
+    var waited: usize = 0;
+    while (e.inbox.items.len == 0 and waited < 50) : (waited += 1) {
+        (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .boot } }).sleep(io) catch {};
+        e.pollEvents();
+    }
+    try testing.expectEqual(@as(usize, 1), e.inbox.items.len);
+    try testing.expectEqualStrings("{\"name\":\"transcript\",\"event\":{\"text\":\"said while held\",\"action\":\"insert\"}}", e.inbox.items[0]);
+    // The extension is sound, and the next call still works.
+    try testing.expect(!e.faulted);
+    const r = try e.callTool("echo", "{}");
+    try testing.expectEqualStrings("{}", r.text);
+}
+
+test "extension: hanging up unannounced is a fault, found by the poll" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var e = try Extension.start(a, io, try loadManifest(a, io, try echoDir(a, io)));
+    defer e.deinit();
+    // Close its stdin: the echo's `for line in stdin` ends, it exits.
+    if (e.child.?.stdin) |f| f.close(io);
+    e.child.?.stdin = null;
+    var waited: usize = 0;
+    while (!e.faulted and waited < 100) : (waited += 1) {
+        (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .boot } }).sleep(io) catch {};
+        e.pollEvents();
+    }
+    try testing.expect(e.faulted);
+    try testing.expectEqualStrings("ProtocolError", e.why);
 }

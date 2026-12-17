@@ -1451,6 +1451,7 @@ const Ui = struct {
     /// line. Called once per loop, idle or not.
     fn drainExtEvents(self: *Ui) !void {
         for (self.extensions.list) |e| {
+            e.pollEvents();
             if (e.inbox.items.len == 0) continue;
             const items = e.inbox.toOwnedSlice(self.ui_alloc) catch continue;
             defer self.ui_alloc.free(items);
