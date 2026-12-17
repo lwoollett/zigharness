@@ -1495,7 +1495,7 @@ const Ui = struct {
     fn extHook(self: *Ui, h: ext.Hook, payload_json: []const u8) !void {
         var notes: std.ArrayList([]const u8) = .empty;
         defer notes.deinit(self.ui_alloc);
-        self.extensions.hook(self.ui_alloc, h, payload_json, &notes);
+        self.extensions.fire(self.ui_alloc, h, payload_json, &notes);
         for (notes.items) |n| try self.line("{s}{f}{s}\n", .{ self.paint(term.ansi.dim), term.visible(n), self.paint(term.ansi.reset) });
     }
 
