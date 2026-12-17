@@ -116,7 +116,7 @@ note.txt
 | `/compact [FOCUS]` | replace the conversation by a handoff note ([context](context.md)) |
 | `/cost` | tokens used, and how full the context is |
 | `/btw NOTE`, `/stop` | see above |
-| `/skill NAME`, `/skills` | turn a skill on or off; list them |
+| `/skill NAME`, `/skills` | keep a [skill](conventions.md#skills) in the prompt, or no longer; list them |
 | `/conventions` | the AGENTS.md files that apply here |
 | `/ext [ID COMMAND]` | run an extension's command; alone, list them |
 | `/help`, `/quit` | |

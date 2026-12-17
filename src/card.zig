@@ -13,6 +13,7 @@
 const std = @import("std");
 const agent = @import("agent.zig");
 const markdown = @import("markdown.zig");
+const skills = @import("skills.zig");
 const term = @import("term.zig");
 
 const Style = markdown.Style;
@@ -35,7 +36,7 @@ const context_rows = 3;
 /// The call. All of it, however long: it is what is being done to the
 /// user's machine. What does not fit on the first row goes on under it,
 /// indented. `cols` is the terminal's width, null to leave long lines be.
-pub fn call(alloc: Allocator, style: Style, cols: ?usize, dot: Dot, name: []const u8, shown: agent.Shown) ![]const u8 {
+pub fn call(alloc: Allocator, style: Style, cols: ?usize, dot: Dot, name: []const u8, asked: agent.Shown) ![]const u8 {
     var aw: Writer.Allocating = .init(alloc);
     const w = &aw.writer;
     const colour = switch (dot) {
@@ -44,7 +45,11 @@ pub fn call(alloc: Allocator, style: Style, cols: ?usize, dot: Dot, name: []cons
         .failed => style.failed,
     };
     const width = cols orelse std.math.maxInt(usize);
-    const label = try term.fit(alloc, try term.oneLine(alloc, title(name)), width -| 6);
+    var shown = asked;
+    // A skill being read is one being used: that is what to say of it.
+    const skill = if (std.mem.eql(u8, name, "read")) skills.nameOf(asked.what) else null;
+    if (skill) |n| shown = .{ .what = n, .note = if (asked.note.len > 0) try std.fmt.allocPrint(alloc, "{s}, {s}", .{ asked.what, asked.note }) else asked.what };
+    const label = try term.fit(alloc, try term.oneLine(alloc, if (skill != null) "Skill" else title(name)), width -| 6);
     try w.print("{s}●{s} {s}{s}{s}", .{ colour, style.reset, style.tool, label, style.reset });
 
     var room = width -| (term.columns(label) + 4);
@@ -63,7 +68,7 @@ pub fn call(alloc: Allocator, style: Style, cols: ?usize, dot: Dot, name: []cons
         // Beside a call of one row. Under a longer one, where it would
         // read as the end of the last line.
         const beside = rows == 1 and term.columns(shown.note) + 3 <= left;
-        try w.print("{s}{s}({s}){s}", .{ if (beside) " " else "\n  ", style.muted, shown.note, style.reset });
+        try w.print("{s}{s}({s}){s}", .{ if (beside) " " else "\n  ", style.muted, try term.clean(alloc, shown.note), style.reset });
     }
     try w.writeAll("\n");
     return aw.toOwnedSlice();

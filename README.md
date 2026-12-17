@@ -63,11 +63,13 @@ What it reads today:
 | in `~/.agents` | |
 |---|---|
 | `agents.md` | instructions for every session |
-| `skills/<name>/SKILL.md` | [skills](docs/conventions.md#skills), switched on with `/skill` |
+| `skills/<name>/SKILL.md` | [skills](docs/conventions.md#skills), which the model picks by their descriptions |
 | `agents/<name>/agent.md` | specialists with their own prompt, model and tools, through the `zigharness-agents` extension |
 | `providers.yaml`, `.env` | [providers](docs/providers.md) and their keys; our addition, not part of the protocol |
 
-Not yet: a project's own `.agents/` folder, `mcp.json`, `models.json`,
+A project's own `.agents/skills/` is read too.
+
+Not yet: the rest of a project's `.agents/` folder, `mcp.json`, `models.json`,
 `system-prompt.md`, `memories/` and `tasks/`.
 
 ## More
