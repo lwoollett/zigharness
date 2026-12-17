@@ -1964,6 +1964,24 @@ test "systemPromptMetered carries the meter; bare systemPrompt does not" {
     const metered = try agent.systemPromptMetered(a, io, "/tmp", null, &.{}, "context ≈ 900 of 1000 tokens · 7 model calls · 2 turns omitted from view");
     try testing.expect(std.mem.indexOf(u8, metered, "## Session meter") != null);
     try testing.expect(std.mem.indexOf(u8, metered, "900 of 1000") != null);
+    // Last, so that all before it is the same from call to call.
+    try testing.expect(std.mem.startsWith(u8, metered, plain));
+}
+
+test "the meter the model reads holds still while the context grows a little" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long: [400]u8 = @splat('a');
+    const msgs = [_]model.Message{ .{ .role = .user, .content = &long }, .{ .role = .assistant, .content = long[0..40] } };
+    var b = agent.ContextBudget{ .context_tokens = 10_000 };
+    const first = try b.pace(a, msgs[0..1]);
+    b.calls += 1;
+    try testing.expectEqualStrings(first, try b.pace(a, &msgs));
+    try testing.expectEqualStrings("Under 10% of your 10000-token context is used.", first);
+    b.context_tokens = 200;
+    b.omitted = 2;
+    try testing.expect(std.mem.endsWith(u8, try b.pace(a, &msgs), "0% of your 200-token context is used. 2 earlier turns are no longer in view."));
 }
 
 // ---- tools.zig: bash under interrupt and timeout
@@ -4443,6 +4461,45 @@ test "tui: a held chord ends when its key is let go, and unclaimed keys still wo
     try tui_pty.finish(a, io);
     // The mode is taken back even though this terminal never answered.
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, term.ansi.keys_pop) != null);
+}
+
+test "run --json: a line per call, then the final message alone; ZIGHARNESS_DB keeps the session apart" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    defer mock.server.deinit(io);
+    mock.reply = .scripted;
+    mock.script = &.{.{ .body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Let me look.\"}}]}\n\n" ++ MockLlm.sse }};
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = procMap(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("ZIGHARNESS_BASE_URL", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    try env.put("ZIGHARNESS_API_KEY", "k");
+    try env.put("ZIGHARNESS_DB", try std.fmt.allocPrint(a, "{s}/agent.db", .{home}));
+    const r = try std.process.run(a, io, .{ .argv = &.{ try harnessBin(a), "run", "--json", "hi" }, .cwd = .{ .path = home }, .environ_map = &env });
+    try testing.expect(r.term.success());
+    var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    try testing.expectEqualStrings("{\"type\":\"tool\",\"name\":\"bash\",\"what\":\"sleep 0.15\"}", lines.next().?);
+    try testing.expectEqualStrings("{\"type\":\"done\",\"text\":\"the end\",\"error\":null,\"tool_calls\":1,\"prompt_tokens\":10,\"completion_tokens\":5}", lines.next().?);
+    try testing.expectEqualStrings("", lines.rest());
+    try tmp.dir.access(io, "agent.db", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".zigharness/harness.db", .{}));
+
+    // A failure is the last line too, and the exit code.
+    try env.put("ZIGHARNESS_BASE_URL", "http://127.0.0.1:1");
+    const bad = try std.process.run(a, io, .{ .argv = &.{ try harnessBin(a), "run", "--json", "hi" }, .cwd = .{ .path = home }, .environ_map = &env });
+    try testing.expect(!bad.term.success());
+    try testing.expect(std.mem.startsWith(u8, bad.stdout, "{\"type\":\"done\",\"text\":\"\",\"error\":\""));
 }
 
 test "tui: piped in, a line waits for the !command before it" {
