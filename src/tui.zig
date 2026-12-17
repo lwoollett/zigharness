@@ -1436,9 +1436,17 @@ const Ui = struct {
                 return;
             };
             const text = e.runCommand(cmd, args) catch |err| {
-                const why: []const u8 = if (err == error.Failed and e.last_error.len > 0) e.last_error else @errorName(err);
-                if (err != error.Failed and err != error.Interrupted) _ = e.fault(err) catch {};
-                return self.complain(try std.fmt.allocPrint(alloc, "extension {s} {s} failed: {s}", .{ id, cmd, why }));
+                var why: []const u8 = switch (err) {
+                    error.Failed => e.last_error,
+                    error.Timeout => "did not answer in time",
+                    error.Interrupted => "interrupted",
+                    else => @errorName(err),
+                };
+                if (err != error.Failed and err != error.Timeout and err != error.Interrupted) {
+                    _ = e.fault(err) catch {};
+                    why = e.why;
+                }
+                return self.complain(try std.fmt.allocPrint(alloc, "extension {s} {s} failed: {f}", .{ id, cmd, term.visible(why) }));
             };
             if (text.len > 0) try self.line("{s}{f}{s}\n", .{ self.paint(term.ansi.dim), term.visible(text), self.paint(term.ansi.reset) });
             return;

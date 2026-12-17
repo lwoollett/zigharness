@@ -301,13 +301,36 @@ pub const Extension = struct {
     pub fn deinit(self: *Extension) void {
         if (self.closed) return;
         self.closed = true;
-        if (self.child) |*child| if (child.id) |id| {
-            const pid: std.posix.pid_t = @intCast(id);
-            std.posix.kill(pid, .TERM) catch {};
-            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(@intCast(exit_grace_ms)), .clock = .boot } }).sleep(self.io) catch {};
+        const child = &(self.child orelse return);
+        const id = child.id orelse return;
+        const pid: std.posix.pid_t = @intCast(id);
+        // EOF on stdin is how a well-behaved extension is told to go;
+        // one already gone (hung up, crashed) is only reaped. A live
+        // one gets the grace period, then KILL — and the one blocking
+        // wait() that follows cannot hang on a live child.
+        if (child.stdin) |f| {
+            f.close(self.io);
+            child.stdin = null;
+        }
+        const deadline = nowMs(self.io) + exit_grace_ms;
+        while (deinit_reap(child) == null and nowMs(self.io) < deadline) {
+            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .boot } }).sleep(self.io) catch {};
+        }
+        if (child.id != null) {
             std.posix.kill(pid, .KILL) catch {};
             _ = child.wait(self.io) catch {};
-        };
+        }
+    }
+
+    /// The child's exit if it has exited, without waiting; null if
+    /// it is still running.
+    fn deinit_reap(child: *std.process.Child) ?std.process.Child.Term {
+        var status: c_int = 0;
+        const pid = std.c.waitpid(child.id.?, &status, std.posix.W.NOHANG);
+        if (pid == 0) return null;
+        child.id = null;
+        if (pid < 0) return .{ .unknown = 0 };
+        return std.Io.Threaded.statusToTerm(@bitCast(status));
     }
 
     /// Take the extension out: its contributions go with it, and the
@@ -315,7 +338,13 @@ pub const Extension = struct {
     pub fn fault(self: *Extension, err: ExtError) ExtError {
         if (!self.faulted) {
             self.faulted = true;
-            self.why = self.alloc.dupe(u8, @errorName(err)) catch @errorName(err);
+            const why: []const u8 = switch (err) {
+                error.ProtocolError => "hung up or broke the protocol",
+                error.Timeout => "did not answer in time",
+                error.BadJson => "sent a frame that is not JSON",
+                else => @errorName(err),
+            };
+            self.why = self.alloc.dupe(u8, why) catch why;
         }
         self.deinit();
         return err;
@@ -989,7 +1018,7 @@ test "extension: hanging up unannounced is a fault, found by the poll" {
         e.pollEvents();
     }
     try testing.expect(e.faulted);
-    try testing.expectEqualStrings("ProtocolError", e.why);
+    try testing.expectEqualStrings("hung up or broke the protocol", e.why);
 }
 
 test "discover: a manifest directory, and one reached through a symlink, are both found" {
