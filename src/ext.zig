@@ -129,7 +129,9 @@ pub fn discover(alloc: std.mem.Allocator, io: std.Io, home: ?[]const u8, spec: ?
             defer rd.close(io);
             var it = rd.iterateAssumeFirstIteration();
             while (it.next(io) catch null) |entry| {
-                if (entry.kind != .directory) continue;
+                // A symlink to a checkout is how one installs from a
+                // repo; whether it leads to a manifest is checked after.
+                if (entry.kind != .directory and entry.kind != .sym_link) continue;
                 try names.append(alloc, try alloc.dupe(u8, entry.name));
             }
         } else |_| {}
@@ -989,4 +991,40 @@ test "extension: hanging up unannounced is a fault, found by the poll" {
     }
     try testing.expect(e.faulted);
     try testing.expectEqualStrings("ProtocolError", e.why);
+}
+
+test "discover: a manifest directory, and one reached through a symlink, are both found" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // discover() looks under <home>/.zigharness/extensions.
+    try tmp.dir.createDir(io, ".zigharness", @enumFromInt(0o755));
+    var zh = try tmp.dir.openDir(io, ".zigharness", .{});
+    defer zh.close(io);
+    try zh.createDir(io, "extensions", @enumFromInt(0o755));
+    var exts = try zh.openDir(io, "extensions", .{});
+    defer exts.close(io);
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try exts.createDir(io, "real", @enumFromInt(0o755));
+    var real = try exts.openDir(io, "real", .{});
+    defer real.close(io);
+    try real.writeFile(io, .{ .sub_path = "zigharness-ext.json", .data = "{\"id\":\"real\",\"entry\":\"x\"}" });
+    // How one installs from a checkout: a link to the directory.
+    exts.symLink(io, "real", "linked", .{}) catch |e| switch (e) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => return e,
+    };
+    try exts.createDir(io, "plain", @enumFromInt(0o755));
+    var notes: std.ArrayList([]const u8) = .empty;
+    const found = try discover(a, io, root, null, &notes);
+    var ids: usize = 0;
+    for (found) |m| if (std.mem.eql(u8, m.id, "real")) {
+        ids += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), ids);
+    // The second one with the same id (through the link) was skipped.
+    try testing.expect(notes.items.len >= 1);
 }

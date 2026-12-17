@@ -1,0 +1,5 @@
+{
+  "id": "voice",
+  "version": "0.1.0",
+  "entry": "./voice.py"
+}
