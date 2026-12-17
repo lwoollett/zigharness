@@ -1285,3 +1285,99 @@ a build-system-level `--test-filter` equivalent would let subsets run
 without the rename dance.
 
 **Merge for Luke** (zigharness): `git checkout main && git merge --no-ff dev/status-slice-ownership && git push origin main && git push origin --delete dev/status-slice-ownership`
+
+## 2026-12-17 (cycle 37) — extensions: a subprocess speaking JSON lines, and voice on a held key
+
+**What**: A new surface, asked for explicitly. An extension is a
+program the harness runs as a subprocess and talks to over stdio, one
+JSON line per frame — no SDK, any language (the two in the tree are
+Python). It is found by `~/.zigharness/extensions/<dir>/zigharness-ext.json`
+(a symlink to a checkout is how one installs from a repo) or by
+`ZIGHARNESS_EXTENSIONS` (user-only, like `ZIGHARNESS_MCP`: a cloned
+repo's `.env` cannot start a program). On start the harness sends
+`hello` and the extension answers its catalog: **tools** (join every
+turn as `<id>__<tool>`, beside MCP's), **commands** (`/ext <id> <cmd>
+[args]`, `/ext` lists them and their state), **keys** (chords like
+`ctrl+alt+v`, forwarded as `key_down`/`key_up` notifications), and
+**hooks** (`session_start`, `turn_end`, `tool_result`). At any time an
+extension may push an event; a `transcript` event with `action`
+`insert`/`submit` lands in or sends the prompt, anything else's `text`
+prints as a note. `src/ext.zig` (host, ~1050 lines with tests),
+`src/term.zig` (CSI-u key frames: press/release with modifiers, the
+kitty keyboard protocol, pushed only when an extension has a chord;
+the flags query's silence means the terminal lacks it and a chord
+toggles on press instead), `src/tui.zig` (routing, `/ext`, the
+per-loop poll), `src/agent.zig` (defs + dispatch). Faults: a broken
+protocol, a 10 s / 120 s / 4 MB limit, or a hang-up takes the extension
+out — contributions gone, session intact, `/ext` says why in words
+("hung up or broke the protocol", "did not answer in time").
+
+`extensions/voice/` is the first one and the reason for the surface:
+hold `ctrl+alt+v`, speak, let go — ffmpeg records the microphone, the
+wav is transcribed (`macos`: the system recognizer through a tiny
+Swift helper; `openai`: any OpenAI-compatible `/audio/transcriptions`),
+and the text is put in the prompt. The harness never touches a
+microphone; the extension never touches the terminal or the session.
+Commits `11801d2`..`be01c22` on branch `extensions` (8 commits; the
+first is the unrelated resize-test fix the gate needed on macOS).
+
+**Tests**: 125 → 135, Debug `zig build test` and `test-direct` exit 0;
+`zig fmt --check` clean. New: manifest validation (bad id, `..`/absolute
+entry, wrong api, non-array args), chord parse/format (one char or a
+named key; doubles, junk and `escape` refused), the full host round trip
+against a Python echo extension built into a temp dir (handshake,
+catalog, tool call, `ok:false` as a *failed result not a fault*, an
+event queued mid-call, command, hook), timeout → fault, interrupt → no
+fault, a late response dropped, an event pushed after a *notify* read by
+the poll with no call open, hang-up → fault by the poll, discover via a
+symlinked directory, CSI-u decoding (press, release, repeat dropped,
+split frames, the flags reply not a key, legacy sequences beside it).
+Live, through a pty: banner shows the extension, `/ext` lists, a
+command runs, the chord reaches the extension (press → "listening…",
+second press in toggle mode → "transcribing…"), a model turn calls
+`echo__echo` and the card shows the result in 1 ms, a hung-up
+extension is reported at once while its sibling keeps serving.
+
+**Learned**: (1) Three bugs were caught by tests written *after* the
+code seemed fine: `Chord.parse` returned a slice into a stack buffer
+(`v␃` in the output), `pollEvents` and `nextLine` fought over the same
+carry buffer (an index panic), and a symlinked extension directory was
+skipped (the iterator reports `.sym_link`, not `.directory`) — only the
+live run found the last one, which is why the pty drive stays in
+`.scratch/`. (2) "Hold a key" needs key *release*, which legacy encodings
+cannot say; the kitty protocol's CSI-u with event types is the way, and
+a feature query with a short deadline is a clean capability probe. A
+terminal that lacks it gets toggle mode, which is still usable. (3) The
+harness's `.env` is an in-process overlay and is NOT exported to
+children — correct for security, but it means an extension carries its
+own credentials (voice reads a `.env` beside itself). (4) macOS speech
+recognition needs `requestAuthorization` before the first task or the
+task never calls back (reads as a hang); the helper now asks, waits 10 s,
+and reports `.denied`/unanswered as a one-line reason in the UI. (5)
+`std.Thread.Condition` is gone in 0.17.1 — synchronisation is
+`std.Io.Mutex`/`Condition` tied to an `Io`; the synchronous
+poll-with-deadline pattern from `mcp.zig` avoids needing any. (6) The
+test suite's time is dominated by the build, not the 135 tests (3.8 s
+CPU); a cached `zig build test-direct` is 0.15 s.
+
+**Not verified live**: the actual transcription. The harness's z.ai
+endpoint has no audio model, there is no OpenAI key here, and the
+Speech Recognition permission dialog cannot be clicked from this
+session — `stt` on a real 2 s recording reports "permission was not
+answered in time", which is the honest state. The first real hold on
+Luke's terminal will show the macOS dialog once; after Allow, the path
+is complete. The kitty release path (`key_up` on a real release) was
+exercised by the decoder test and the pty's synthetic frames, not by a
+physical key in Ghostty.
+
+**Next-cycle candidates**: (a) `key_releases` could be re-probed on
+`SIGWINCH`-like occasions or a `/ext keys` command, for a terminal
+started before the push (tmux inside Ghostty, say). (b) A `tool_result`
+hook currently gets the first 8 KB; a hook that wants the whole result
+could ask for it (`"full": true`). (c) `drainExtEvents` inserts a
+transcript at the cursor with no visual cue beyond the text; a short
+`voice: inserted 12 words` note would make it legible. (d) The voice
+extension's `VOICE_DEVICE` default `:0` picked the Realtek USB audio
+on this machine, not the MacBook mic (`:1`); a `device` command that
+*lists* inputs (parsing `ffmpeg -list_devices`) would save the manual
+step. (e) Cycle 36's candidates (a)–(d) stand.
