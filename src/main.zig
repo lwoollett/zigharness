@@ -34,6 +34,7 @@ const usage =
     \\  tui [N]               interactive session (N = resume a session)
     \\  (no command)          same as tui
     \\  run "prompt"          start a session and run one turn
+    \\  run --json "prompt"   the same, one JSON line per event (for programs)
     \\  resume "prompt"       continue the last session (no prompt: the TUI)
     \\  resume N "prompt"     continue session N
     \\  improve [hint]        run a self-improvement cycle on this repo
@@ -106,6 +107,8 @@ pub fn main(init: std.process.Init) !u8 {
     var prompt: []const u8 = "";
     var resume_serial: ?u64 = null;
     var cwd_override: ?[]const u8 = null;
+    // One JSON line per event on stdout, for a program that runs this one.
+    var json = false;
     if (is_resume) {
         if (argv.len == 2) {
             prompt = argv[1];
@@ -118,6 +121,9 @@ pub fn main(init: std.process.Init) !u8 {
         }
     } else if (std.mem.eql(u8, cmd, "run") and argv.len == 2) {
         prompt = argv[1];
+    } else if (std.mem.eql(u8, cmd, "run") and argv.len == 3 and std.mem.eql(u8, argv[1], "--json")) {
+        json = true;
+        prompt = argv[2];
     } else if (is_improve and argv.len <= 2) {
         // A self-improvement cycle: a normal session whose working
         // directory is the harness's own source tree and whose first
@@ -191,8 +197,10 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     defer mcp.closeAll(mcp_conns);
-    for (mcp_notes.items) |note| try writeOut(io, try std.fmt.allocPrint(arena_alloc, "{f}", .{term.visible(note)}));
-    if (mcp_notes.items.len > 0) try writeOut(io, "\n");
+    if (!json) {
+        for (mcp_notes.items) |note| try writeOut(io, try std.fmt.allocPrint(arena_alloc, "{f}", .{term.visible(note)}));
+        if (mcp_notes.items.len > 0) try writeOut(io, "\n");
+    }
 
     // Extensions, for this one turn as MCP servers are: found by the
     // env key or under ~/.zigharness/extensions, started here.
@@ -201,8 +209,10 @@ pub fn main(init: std.process.Init) !u8 {
     var exts = ext.Extensions{};
     exts.list = startExtensions(arena_alloc, io, ext_manifests, &ext_notes);
     defer exts.closeAll();
-    for (ext_notes.items) |note| try writeOut(io, try std.fmt.allocPrint(arena_alloc, "{f}\n", .{term.visible(note)}));
-    if (ext_notes.items.len > 0) try writeOut(io, "\n");
+    if (!json) {
+        for (ext_notes.items) |note| try writeOut(io, try std.fmt.allocPrint(arena_alloc, "{f}\n", .{term.visible(note)}));
+        if (ext_notes.items.len > 0) try writeOut(io, "\n");
+    }
 
     if (is_improve) {
         var line: std.Io.Writer.Allocating = .init(arena_alloc);
@@ -216,7 +226,8 @@ pub fn main(init: std.process.Init) !u8 {
     var interrupt_flag = std.atomic.Value(bool).init(false);
     installSigInt(&interrupt_flag);
 
-    agent.runTurn(.{
+    var json_sink = JsonSink{ .io = io, .alloc = arena_alloc };
+    const ran = agent.runTurn(.{
         .alloc = arena_alloc,
         .interrupt = &interrupt_flag,
         .io = io,
@@ -237,13 +248,70 @@ pub fn main(init: std.process.Init) !u8 {
         .mcp_servers = &mcp_servers,
         .extensions = &exts,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
-        .sink = .{ .ctx = &sink, .emit = CliSink.emit },
-    }) catch {
+        .sink = if (json) .{ .ctx = &json_sink, .emit = JsonSink.emit } else .{ .ctx = &sink, .emit = CliSink.emit },
+    });
+    if (json) {
+        if (ran) |_| {} else |e| if (json_sink.err == null) {
+            json_sink.err = @errorName(e);
+        }
+        try json_sink.done(budget.totals);
+        return if (json_sink.err == null) 0 else 1;
+    }
+    ran catch {
         // The sink already reported the failure; just fail the exit.
         return 1;
     };
     return 0;
 }
+
+/// `run --json`: what a program driving an agent needs. A `tool` line as
+/// each call starts, and one `done` line last: the final message (what
+/// came before a tool call was not it), or why there is none.
+const JsonSink = struct {
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+    calls: usize = 0,
+    err: ?[]const u8 = null,
+
+    fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
+        const self: *JsonSink = @ptrCast(@alignCast(ctx));
+        switch (ev) {
+            .text => |t| try self.text.appendSlice(self.alloc, t),
+            .tool_start => |e| {
+                self.text.clearRetainingCapacity();
+                self.calls += 1;
+                try self.write(.{ .type = "tool", .name = e.name, .what = try self.utf8(e.shown.what) });
+            },
+            .interrupted => self.err = "interrupted",
+            .failed => |why| self.err = try self.utf8(why),
+            else => {},
+        }
+    }
+
+    fn done(self: *JsonSink, used: llm.Usage) !void {
+        try self.write(.{
+            .type = "done",
+            .text = try self.utf8(self.text.items),
+            .@"error" = self.err,
+            .tool_calls = self.calls,
+            .prompt_tokens = used.prompt_tokens,
+            .completion_tokens = used.completion_tokens,
+        });
+    }
+
+    /// A string that is not UTF-8 would be written as an array of bytes.
+    fn utf8(self: *JsonSink, text: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.alloc, "{f}", .{std.unicode.fmtUtf8(text)});
+    }
+
+    fn write(self: *JsonSink, line: anytype) !void {
+        var w: std.Io.Writer.Allocating = .init(self.alloc);
+        try std.json.Stringify.value(line, .{}, &w.writer);
+        try w.writer.writeByte('\n');
+        try writeOut(self.io, w.written());
+    }
+};
 
 /// Plain stdout rendering for the one-shot commands.
 const CliSink = struct {
@@ -434,7 +502,12 @@ fn startExtensions(alloc: std.mem.Allocator, io: std.Io, manifests: []const ext.
     return list.toOwnedSlice(alloc) catch &.{};
 }
 
+/// The user's sessions, or the file ZIGHARNESS_DB names: a program that
+/// runs agents keeps theirs out of the user's list, and off `resume`.
+/// From the process environment only: no .env file moves a database.
 fn openStore(init: std.process.Init) !store_mod.Store {
+    if (init.environ_map.get("ZIGHARNESS_DB")) |p| if (p.len > 0)
+        return store_mod.Store.open(init.gpa, try init.arena.allocator().dupeSentinel(u8, p, 0));
     const home = init.environ_map.get("HOME") orelse return error.NoHome;
     const dir = try std.fmt.allocPrint(init.arena.allocator(), "{s}/.zigharness", .{home});
     try std.Io.Dir.cwd().createDirPath(init.io, dir);

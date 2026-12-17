@@ -4445,6 +4445,45 @@ test "tui: a held chord ends when its key is let go, and unclaimed keys still wo
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, term.ansi.keys_pop) != null);
 }
 
+test "run --json: a line per call, then the final message alone; ZIGHARNESS_DB keeps the session apart" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    defer mock.server.deinit(io);
+    mock.reply = .scripted;
+    mock.script = &.{.{ .body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Let me look.\"}}]}\n\n" ++ MockLlm.sse }};
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = procMap(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("ZIGHARNESS_BASE_URL", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    try env.put("ZIGHARNESS_API_KEY", "k");
+    try env.put("ZIGHARNESS_DB", try std.fmt.allocPrint(a, "{s}/agent.db", .{home}));
+    const r = try std.process.run(a, io, .{ .argv = &.{ try harnessBin(a), "run", "--json", "hi" }, .cwd = .{ .path = home }, .environ_map = &env });
+    try testing.expect(r.term.success());
+    var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    try testing.expectEqualStrings("{\"type\":\"tool\",\"name\":\"bash\",\"what\":\"sleep 0.15\"}", lines.next().?);
+    try testing.expectEqualStrings("{\"type\":\"done\",\"text\":\"the end\",\"error\":null,\"tool_calls\":1,\"prompt_tokens\":10,\"completion_tokens\":5}", lines.next().?);
+    try testing.expectEqualStrings("", lines.rest());
+    try tmp.dir.access(io, "agent.db", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".zigharness/harness.db", .{}));
+
+    // A failure is the last line too, and the exit code.
+    try env.put("ZIGHARNESS_BASE_URL", "http://127.0.0.1:1");
+    const bad = try std.process.run(a, io, .{ .argv = &.{ try harnessBin(a), "run", "--json", "hi" }, .cwd = .{ .path = home }, .environ_map = &env });
+    try testing.expect(!bad.term.success());
+    try testing.expect(std.mem.startsWith(u8, bad.stdout, "{\"type\":\"done\",\"text\":\"\",\"error\":\""));
+}
+
 test "tui: piped in, a line waits for the !command before it" {
     var arena = testArena();
     defer arena.deinit();
