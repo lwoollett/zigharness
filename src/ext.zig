@@ -23,7 +23,8 @@ pub const api_version: u8 = 1;
 pub const max_line_bytes: usize = 4 * 1024 * 1024;
 /// How long an extension may take to announce its catalog.
 const start_timeout_ms: i64 = 10_000;
-/// How long a command, a hook or a key event may take.
+/// How long a call may go without a word from the extension. Any frame
+/// counts, so one that reports as it works may take as long as it needs.
 const call_timeout_ms: i64 = 120_000;
 /// How long an extension gets to exit on its own before it is killed.
 const exit_grace_ms: i64 = 2_000;
@@ -286,8 +287,21 @@ pub const Extension = struct {
     why: []const u8 = "",
     interrupt: ?*std.atomic.Value(bool) = null,
     timeout_ms: i64 = start_timeout_ms,
+    /// The session's directory, told to a tool with each call: the
+    /// process keeps the one the harness was started in.
+    cwd: []const u8 = "",
+    /// Over the fields below and the process's end. The agent's thread
+    /// calls tools while the UI's polls and runs commands and hooks; what
+    /// either reads may be the other's.
+    lock: std.Io.Mutex = .init,
+    /// One frame at a time on its stdin.
+    send_lock: std.Io.Mutex = .init,
+    /// Calls in flight, and their responses once read.
+    waiting: std.AutoHashMapUnmanaged(i64, ?std.json.Value) = .empty,
+    /// When the last frame came.
+    heard_ms: i64 = 0,
     /// Events the extension pushed that nobody has read yet (JSON
-    /// payloads, owned here).
+    /// payloads, owned here). Taken with `takeEvents`.
     inbox: std.ArrayList([]const u8) = .empty,
     /// Read from the process and not yet used up.
     carry: std.ArrayList(u8) = .empty,
@@ -410,7 +424,7 @@ pub const Extension = struct {
         w.writeAll(",\"version\":") catch return error.OutOfMemory;
         std.json.Stringify.value(self.manifest.version, .{}, w) catch return error.OutOfMemory;
         w.writeAll("}\n") catch return error.OutOfMemory;
-        self.send(aw.written()) catch |e| return if (e == error.Interrupted) e else self.fault(e);
+        self.send(aw.written(), null) catch |e| return self.fault(e);
         const deadline = nowMs(self.io) + start_timeout_ms;
         const line = self.nextLine(deadline) catch |e| return self.fault(e);
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, line, .{}) catch return self.fault(error.BadJson);
@@ -510,22 +524,24 @@ pub const Extension = struct {
         return id;
     }
 
-    fn send(self: *Extension, message: []const u8) ExtError!void {
+    fn send(self: *Extension, message: []const u8, interrupt: ?*std.atomic.Value(bool)) ExtError!void {
+        self.send_lock.lockUncancelable(self.io);
+        defer self.send_lock.unlock(self.io);
         const stdin = (self.child orelse return error.ProtocolError).stdin orelse return error.ProtocolError;
         var rest = message;
         const deadline = nowMs(self.io) + 10_000;
         while (rest.len > 0) {
-            self.waitReady(stdin, std.posix.POLL.OUT, deadline) catch |e| return e;
+            try waitReady(self.io, stdin, std.posix.POLL.OUT, deadline, interrupt);
             const part = rest[0..@min(rest.len, 512)];
             stdin.writeStreamingAll(self.io, part) catch return error.ProtocolError;
             rest = rest[part.len..];
         }
     }
 
-    fn waitReady(self: *Extension, file: std.Io.File, events: i16, deadline: i64) ExtError!void {
+    fn waitReady(io: std.Io, file: std.Io.File, events: i16, deadline: i64, interrupt: ?*std.atomic.Value(bool)) ExtError!void {
         while (true) {
-            if (self.interrupt) |flag| if (flag.load(.acquire)) return error.Interrupted;
-            if (nowMs(self.io) >= deadline) return error.Timeout;
+            if (interrupt) |flag| if (flag.load(.acquire)) return error.Interrupted;
+            if (nowMs(io) >= deadline) return error.Timeout;
             var fds = [1]std.posix.pollfd{.{ .fd = file.handle, .events = events, .revents = 0 }};
             const ready = std.posix.poll(&fds, 100) catch return error.ProtocolError;
             if (ready > 0) return;
@@ -541,13 +557,14 @@ pub const Extension = struct {
         return line;
     }
 
-    /// The next frame from the extension, valid until the next call.
+    /// The next frame from the extension: for the handshake, before any
+    /// other thread knows of it.
     fn nextLine(self: *Extension, deadline: i64) ExtError![]const u8 {
         const stdout = (self.child orelse return error.ProtocolError).stdout orelse return error.ProtocolError;
         while (true) {
             if (self.takeLine()) |line| return line;
             if (self.carry.items.len > max_line_bytes) return error.ProtocolError;
-            try self.waitReady(stdout, std.posix.POLL.IN, deadline);
+            try waitReady(self.io, stdout, std.posix.POLL.IN, deadline, self.interrupt);
             var buf: [16 * 1024]u8 = undefined;
             const n = std.posix.read(stdout.handle, &buf) catch return error.ProtocolError;
             if (n == 0) return error.ProtocolError; // it hung up
@@ -555,11 +572,30 @@ pub const Extension = struct {
         }
     }
 
-    /// Read whatever is waiting on its stdout, without blocking, and
-    /// queue the events in it; a response to nothing (a late one) is
-    /// dropped. Called every loop by the UI, so an extension can push
-    /// text whenever it likes, not only while a call is open.
+    /// Read whatever is waiting on its stdout, without blocking. Called
+    /// every loop by the UI, so an extension can push text whenever it
+    /// likes, not only while a call is open.
     pub fn pollEvents(self: *Extension) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.pump();
+    }
+
+    /// The events read so far, the caller's to free (`alloc` the slice,
+    /// `self.alloc` each event).
+    pub fn takeEvents(self: *Extension, alloc: std.mem.Allocator) []const []const u8 {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const out = alloc.dupe([]const u8, self.inbox.items) catch return &.{};
+        self.inbox.clearRetainingCapacity();
+        return out;
+    }
+
+    /// The only reader once the handshake is over: an event goes to the
+    /// inbox, a response to the call it answers, whichever thread made
+    /// it. One nobody waits for (it came too late) is dropped. A fault is
+    /// left on `faulted`. With the lock held.
+    fn pump(self: *Extension) void {
         if (self.closed or self.faulted) return;
         const stdout = (self.child orelse return).stdout orelse return;
         var fds = [1]std.posix.pollfd{.{ .fd = stdout.handle, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -567,40 +603,60 @@ pub const Extension = struct {
         if (ready == 0) return;
         var buf: [16 * 1024]u8 = undefined;
         const n = std.posix.read(stdout.handle, &buf) catch 0;
-        if (n == 0) {
-            // It hung up: nothing more will come from it.
+        if (n == 0 or self.carry.items.len > max_line_bytes) {
+            // It hung up, or a frame has no end.
             self.fault(error.ProtocolError) catch {};
             return;
         }
         self.carry.appendSlice(self.alloc, buf[0..n]) catch return;
         // Every whole line is a frame; a partial one waits for the rest.
         while (self.takeLine()) |line| {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, std.mem.trim(u8, line, " \r\n\t"), .{}) catch continue;
-            if (parsed != .object) continue;
-            const o = parsed.object;
-            const kind = o.get("type") orelse continue;
-            if (kind != .string) continue;
-            if (!std.mem.eql(u8, kind.string, "event")) continue; // a late response: dropped
-            var ew: std.Io.Writer.Allocating = .init(self.alloc);
-            w2: {
-                const ew_w = &ew.writer;
-                ew_w.writeAll("{\"name\":") catch break :w2;
-                std.json.Stringify.value(if (o.get("name")) |nm| (if (nm == .string) nm.string else "") else "", .{}, ew_w) catch break :w2;
-                ew_w.writeAll(",\"event\":") catch break :w2;
-                std.json.Stringify.value(o.get("event") orelse .null, .{}, ew_w) catch break :w2;
-                ew_w.writeAll("}") catch break :w2;
+            const trimmed = std.mem.trim(u8, line, " \r\n\t");
+            if (trimmed.len == 0) continue;
+            self.heard_ms = nowMs(self.io);
+            const frame = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, trimmed, .{}) catch {
+                // Between calls a stray print is only noise.
+                if (self.waiting.count() == 0) continue;
+                self.fault(error.BadJson) catch {};
+                return;
+            };
+            if (frame != .object) continue;
+            const o = frame.object;
+            if (std.mem.eql(u8, stringField(o, "type"), "event")) {
+                // Kept for the UI, as one JSON object of our own making.
+                var ew: std.Io.Writer.Allocating = .init(self.alloc);
+                std.json.Stringify.value(.{ .name = stringField(o, "name"), .event = o.get("event") orelse .null }, .{}, &ew.writer) catch continue;
+                self.inbox.append(self.alloc, ew.written()) catch {};
+                continue;
             }
-            const body = ew.toOwnedSlice() catch "";
-            if (body.len > 0) self.inbox.append(self.alloc, body) catch {};
+            const id = o.get("id") orelse continue;
+            if (id != .integer) continue;
+            if (self.waiting.getPtr(id.integer)) |slot| slot.* = frame;
         }
     }
 
-    /// One request and its response, as the `result` object. Frames the
-    /// extension pushes meanwhile (events) are queued in `inbox`.
+    fn stringField(o: std.json.ObjectMap, name: []const u8) []const u8 {
+        const v = o.get(name) orelse return "";
+        return if (v == .string) v.string else "";
+    }
+
+    /// One request and its response, as the `result` object. Calls from
+    /// several threads may be open at once. When the user interrupts, the
+    /// extension is told (`cancel`, with the call's id), so it can stop.
     pub fn request(self: *Extension, op: []const u8, payload_json: []const u8) ExtError!std.json.Value {
-        if (self.closed or self.faulted) return error.SpawnFailed;
-        const deadline = nowMs(self.io) + self.timeout_ms;
-        const id = self.nextRequestId();
+        const id, const stdout = begin: {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            if (self.closed or self.faulted) return error.SpawnFailed;
+            const id = self.nextRequestId();
+            self.waiting.put(self.alloc, id, null) catch return error.OutOfMemory;
+            break :begin .{ id, self.child.?.stdout.? };
+        };
+        defer {
+            self.lock.lockUncancelable(self.io);
+            _ = self.waiting.remove(id);
+            self.lock.unlock(self.io);
+        }
         var aw: std.Io.Writer.Allocating = .init(self.alloc);
         defer aw.deinit();
         const w = &aw.writer;
@@ -609,49 +665,57 @@ pub const Extension = struct {
         w.writeAll(",\"payload\":") catch return error.OutOfMemory;
         w.writeAll(if (payload_json.len > 0) payload_json else "{}") catch return error.OutOfMemory;
         w.writeAll("}\n") catch return error.OutOfMemory;
-        self.send(aw.written()) catch |e| return if (e == error.Interrupted) e else self.fault(e);
+        const started = nowMs(self.io);
+        self.send(aw.written(), self.interrupt) catch |e| return self.giveUp(id, e);
         while (true) {
-            const line = self.nextLine(deadline) catch |e| return switch (e) {
-                // The user cut the call; the extension is still sound.
-                error.Interrupted => e,
-                else => self.fault(e),
+            const deadline = deadline: {
+                self.lock.lockUncancelable(self.io);
+                defer self.lock.unlock(self.io);
+                self.pump();
+                if (self.waiting.get(id).?) |response| return self.resultOf(response.object);
+                if (self.closed or self.faulted) return error.ProtocolError;
+                break :deadline @max(started, self.heard_ms) + self.timeout_ms;
             };
-            const trimmed = std.mem.trim(u8, line, " \r\n\t");
-            if (trimmed.len == 0) continue;
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, trimmed, .{}) catch return self.fault(error.BadJson);
-            if (parsed != .object) return self.refuse("a frame is not an object");
-            const o = parsed.object;
-            const kind = o.get("type") orelse return self.refuse("a frame has no type");
-            if (kind != .string) return self.refuse("a frame's type");
-            if (std.mem.eql(u8, kind.string, "event")) {
-                // Kept for the UI, as one JSON object of our own making:
-                // the frame's bytes are the reader's carry, reused.
-                var ew: std.Io.Writer.Allocating = .init(self.alloc);
-                w2: {
-                    const ew_w = &ew.writer;
-                    ew_w.writeAll("{\"name\":") catch break :w2;
-                    std.json.Stringify.value(if (o.get("name")) |n| (if (n == .string) n.string else "") else "", .{}, ew_w) catch break :w2;
-                    ew_w.writeAll(",\"event\":") catch break :w2;
-                    std.json.Stringify.value(o.get("event") orelse .null, .{}, ew_w) catch break :w2;
-                    ew_w.writeAll("}") catch break :w2;
-                }
-                const body = ew.toOwnedSlice() catch "";
-                if (body.len > 0) self.inbox.append(self.alloc, body) catch {};
-                continue;
-            }
-            const rid = o.get("id") orelse return self.refuse("a response has no id");
-            if (rid != .integer or rid.integer != id) {
-                // A late answer to one we gave up on: not this one's.
-                continue;
-            }
-            if (o.get("ok")) |ok| {
-                if (ok == .bool and !ok.bool) {
-                    self.last_error = if (o.get("error")) |e| (if (e == .string) self.alloc.dupe(u8, e.string) catch "" else "") else "";
-                    return error.Failed;
-                }
-            }
-            return o.get("result") orelse .null;
+            // In short waits: another thread may read our answer, and then
+            // there is nothing left here to wake us.
+            const until = @min(deadline, nowMs(self.io) + 50);
+            waitReady(self.io, stdout, std.posix.POLL.IN, until, self.interrupt) catch |e| {
+                if (e == error.Timeout and nowMs(self.io) < deadline) continue;
+                return self.giveUp(id, e);
+            };
         }
+    }
+
+    fn resultOf(self: *Extension, o: std.json.ObjectMap) ExtError!std.json.Value {
+        if (o.get("ok")) |ok| if (ok == .bool and !ok.bool) {
+            self.last_error = stringField(o, "error");
+            return error.Failed;
+        };
+        return o.get("result") orelse .null;
+    }
+
+    /// The user cut the call: the extension is still sound, and hears of
+    /// it. Anything else takes it out.
+    fn giveUp(self: *Extension, id: i64, e: ExtError) ExtError {
+        if (e == error.Interrupted) {
+            var buf: [96]u8 = undefined;
+            const frame = std.fmt.bufPrint(&buf, "{{\"type\":\"notify\",\"op\":\"cancel\",\"payload\":{{\"id\":{d}}}}}\n", .{id}) catch unreachable;
+            self.send(frame, null) catch {};
+            return e;
+        }
+        return self.faultLocked(e);
+    }
+
+    fn refuseLocked(self: *Extension, why: []const u8) ExtError {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        return self.refuse(why);
+    }
+
+    fn faultLocked(self: *Extension, e: ExtError) ExtError {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        return self.fault(e);
     }
 
     /// Fire-and-forget: a notification needs no answer.
@@ -665,7 +729,8 @@ pub const Extension = struct {
         w.writeAll(",\"payload\":") catch return error.OutOfMemory;
         w.writeAll(if (payload_json.len > 0) payload_json else "{}") catch return error.OutOfMemory;
         w.writeAll("}\n") catch return error.OutOfMemory;
-        self.send(aw.written()) catch |e| return if (e == error.Interrupted) e else self.fault(e);
+        // A key let go must arrive, interrupted or not.
+        self.send(aw.written(), null) catch |e| return self.faultLocked(e);
     }
 
     /// Call one of its tools for the model. `tool` is the extension's
@@ -678,9 +743,13 @@ pub const Extension = struct {
         std.json.Stringify.value(tool, .{}, w) catch return error.OutOfMemory;
         w.writeAll(",\"arguments\":") catch return error.OutOfMemory;
         w.writeAll(if (args_json.len > 0) args_json else "{}") catch return error.OutOfMemory;
+        if (self.cwd.len > 0) {
+            w.writeAll(",\"cwd\":") catch return error.OutOfMemory;
+            std.json.Stringify.value(self.cwd, .{}, w) catch return error.OutOfMemory;
+        }
         w.writeAll("}") catch return error.OutOfMemory;
         const result = try self.request("tool_call", aw.written());
-        if (result != .object) return self.refuse("a tool result is not an object");
+        if (result != .object) return self.refuseLocked("a tool result is not an object");
         const text = if (result.object.get("text")) |t| (if (t == .string) t.string else "") else "";
         const failed = if (result.object.get("isError")) |e| (e == .bool and e.bool) else false;
         return .{ .text = self.alloc.dupe(u8, text) catch return error.OutOfMemory, .failed = failed };
@@ -697,7 +766,7 @@ pub const Extension = struct {
         std.json.Stringify.value(args, .{}, w) catch return error.OutOfMemory;
         w.writeAll("}") catch return error.OutOfMemory;
         const result = try self.request("command", aw.written());
-        if (result != .object) return self.refuse("a command result is not an object");
+        if (result != .object) return self.refuseLocked("a command result is not an object");
         const text = if (result.object.get("text")) |t| (if (t == .string) t.string else "") else "";
         return self.alloc.dupe(u8, text) catch return error.OutOfMemory;
     }
@@ -760,7 +829,7 @@ pub const Extensions = struct {
                 else => @errorName(err),
             };
             const text = std.fmt.allocPrint(alloc, "extension {s} failed: {s}", .{ e.manifest.id, why }) catch "extension call failed.";
-            if (err != error.Failed and err != error.Timeout and err != error.Interrupted) e.refuse(why) catch {};
+            if (err != error.Failed and err != error.Timeout and err != error.Interrupted) e.refuseLocked(why) catch {};
             return .{ .text = text, .failed = true };
         };
         const text = tools.clip(alloc, res.text, tools.max_output_bytes, "ask the tool for less at a time") catch res.text;
@@ -781,7 +850,7 @@ pub const Extensions = struct {
             if (e.faulted or !e.hasHook(h)) continue;
             const text = e.runHook(h, payload_json) catch |err| {
                 if (notes) |n| n.append(alloc, std.fmt.allocPrint(alloc, "extension {s}: {s} ({s})", .{ e.manifest.id, @tagName(h), @errorName(err) }) catch continue) catch {};
-                if (err != error.Failed and err != error.Timeout and err != error.Interrupted) e.fault(err) catch {};
+                if (err != error.Failed and err != error.Timeout and err != error.Interrupted) e.faultLocked(err) catch {};
                 continue;
             };
             if (text) |t| if (notes) |n| {
@@ -791,7 +860,11 @@ pub const Extensions = struct {
     }
 
     pub fn closeAll(self: *Extensions) void {
-        for (self.list) |e| e.deinit();
+        for (self.list) |e| {
+            e.lock.lockUncancelable(e.io);
+            defer e.lock.unlock(e.io);
+            e.deinit();
+        }
     }
 };
 
@@ -935,6 +1008,67 @@ test "extension: a slow call is cut by the timeout, and the extension is then fa
     try testing.expect(e.closed);
     var set = Extensions{ .list = try a.dupe(*Extension, &.{&e}) };
     try testing.expectEqual(@as(usize, 0), (try set.defs(a)).len);
+}
+
+/// What the UI's thread does all along.
+const Poller = struct {
+    e: *Extension,
+    done: std.atomic.Value(bool) = .init(false),
+    fn run(self: *Poller) void {
+        while (!self.done.load(.acquire)) self.e.pollEvents();
+    }
+};
+
+test "extension: a poll on another thread does not take a call's answer, and calls may overlap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const dir = try echoDir(a, io);
+    var e = try Extension.start(a, io, try loadManifest(a, io, dir));
+    defer e.deinit();
+    e.timeout_ms = 3000;
+    e.cwd = "/some/where";
+    var poller = Poller{ .e = &e };
+    const thread = try std.Thread.spawn(.{}, Poller.run, .{&poller});
+    for (0..200) |i| {
+        const r = e.callTool("echo", "{\"n\":1}") catch |err| {
+            std.debug.print("call {d}: {s}\n", .{ i, @errorName(err) });
+            poller.done.store(true, .release);
+            thread.join();
+            return err;
+        };
+        try testing.expectEqualStrings("{\"n\": 1}", r.text);
+    }
+    poller.done.store(true, .release);
+    thread.join();
+    try testing.expectEqualStrings("/some/where", (try e.callTool("where", "{}")).text);
+}
+
+test "extension: one that keeps talking outlasts the timeout; an interrupted call is cancelled by id" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const dir = try echoDir(a, io);
+    var e = try Extension.start(a, io, try loadManifest(a, io, dir));
+    defer e.deinit();
+    e.timeout_ms = 1000;
+    try testing.expectEqualStrings("finally", (try e.callTool("working", "{\"ms\":2500}")).text);
+    try testing.expect(!e.faulted);
+
+    var flag = std.atomic.Value(bool).init(true);
+    e.interrupt = &flag;
+    try testing.expectError(error.Interrupted, e.callTool("echo", "{}"));
+    e.interrupt = null;
+    for (e.takeEvents(a)) |_| {}
+    for (0..100) |_| {
+        e.pollEvents();
+        const got = e.takeEvents(a);
+        if (got.len > 0) return testing.expectEqualStrings("{\"name\":\"cancelled\",\"event\":{\"id\":2}}", got[0]);
+        (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .boot } }).sleep(io) catch {};
+    }
+    return error.TestNoCancel;
 }
 
 test "extension: an interrupt ends the call in flight, without a fault" {

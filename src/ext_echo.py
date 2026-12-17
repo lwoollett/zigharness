@@ -33,6 +33,8 @@ for line in sys.stdin:
     if frame.get("type") == "notify":
         # A key event is a notification: no answer is owed, but an
         # extension may still push an event in response.
+        if frame.get("op") == "cancel":
+            emit({"type": "event", "name": "cancelled", "event": frame["payload"]})
         if frame.get("op") == "key_up":
             emit({"type": "event", "name": "transcript", "event": {"text": "said while held", "action": "insert"}})
         continue
@@ -44,6 +46,13 @@ for line in sys.stdin:
             emit({"type": "response", "id": frame["id"], "ok": False, "error": "it refuses on principle"})
         elif tool == "slow":
             time.sleep(payload.get("arguments", {}).get("ms", 5000) / 1000)
+            emit({"type": "response", "id": frame["id"], "ok": True, "result": {"text": "finally"}})
+        elif tool == "where":
+            emit({"type": "response", "id": frame["id"], "ok": True, "result": {"text": payload.get("cwd", "")}})
+        elif tool == "working":
+            for _ in range(payload["arguments"]["ms"] // 100):
+                time.sleep(0.1)
+                emit({"type": "event", "name": "busy", "event": {}})
             emit({"type": "response", "id": frame["id"], "ok": True, "result": {"text": "finally"}})
         elif tool == "push":
             emit({"type": "event", "name": "transcript", "event": {"text": payload.get("arguments", {}).get("text", "")}})
