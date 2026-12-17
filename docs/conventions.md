@@ -23,11 +23,33 @@ are cut with a marker. `/conventions` lists what applies right now.
 
 ## Skills
 
-A skill is a directory containing a `SKILL.md` — no frontmatter, no
-metadata, the file is the whole skill. Directories live in `./skills`
-(the session's directory), `~/.zigharness/skills`, or `~/.agents/skills`;
-a name present in several roots resolves to the project one. `/skills`
-lists them (active ones highlighted); `/skill <name>` toggles one on or
-off. An active skill's SKILL.md is appended to the system prompt every
-turn — the same channel as conventions, so edits apply from the very
-next model call. Skill state is per-session and in-memory.
+A skill is a directory with a `SKILL.md`: how one kind of task is done, and
+optionally files beside it. They are looked for in `skills/` and
+`.agents/skills/` of the session's directory, then in `~/.zigharness/skills`
+and `~/.agents/skills`. The first of a name wins.
+
+```markdown
+---
+name: deploy
+description: Deploys the site. Use when asked to release, deploy or roll back.
+---
+1. ...
+```
+
+**The model uses them by itself.** It is told each skill's name, description
+and file, and reads the file when a request fits, which shows as `● Skill
+deploy`. So the description is what counts: say what it does and when to use
+it. Without one, the first line of text stands in. One with
+`disable-model-invocation: true` (or `enabled: false`) is left for you.
+
+**You can switch one on** with `/skill NAME`: the whole file is then in the
+prompt on every call of this session, until you switch it off. `/skills`
+lists them all.
+
+The list is read anew for each call, so a new or changed skill counts at
+once. It costs tokens, though the provider's cache holds it: about 100 for a
+skill. A description is cut at 1 KB, and the whole list is kept to about
+32 KB by shortening them all.
+
+As with `AGENTS.md`, a project's skills are followed without asking. Start
+zigharness only in projects you trust.

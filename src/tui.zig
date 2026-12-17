@@ -15,6 +15,7 @@ const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const agent = @import("agent.zig");
 const providers = @import("providers.zig");
+const skills_mod = @import("skills.zig");
 const term = @import("term.zig");
 const mcp = @import("mcp.zig");
 const ext = @import("ext.zig");
@@ -47,7 +48,7 @@ pub const slash_commands = [_]Slash{
     .{ .name = "cost", .hint = "tokens used, and how full the context is" },
     .{ .name = "btw", .args = "NOTE", .hint = "tell the model something mid-turn, without stopping it" },
     .{ .name = "stop", .hint = "interrupt the running turn (same as esc)" },
-    .{ .name = "skill", .args = "NAME", .hint = "turn a skill on or off" },
+    .{ .name = "skill", .args = "NAME", .hint = "keep a skill in the prompt, or no longer; the model finds them itself" },
     .{ .name = "skills", .hint = "list the skills" },
     .{ .name = "conventions", .hint = "the AGENTS.md files that apply here" },
     .{ .name = "ext", .args = "[ID COMMAND]", .hint = "run an extension's command; alone, list them" },
@@ -918,11 +919,11 @@ const Ui = struct {
                 if (list.items.len == 100) break;
             }
         } else if (eql(u8, cmd, "skill")) {
-            for (try agent.listSkills(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"))) |sk| {
+            for (try skills_mod.list(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"))) |sk| {
                 const on = for (self.active.items) |p| {
                     if (eql(u8, p, sk.path)) break true;
                 } else false;
-                try list.append(self.ui_alloc, .{ .name = sk.name, .hint = if (on) "on" else "" });
+                try list.append(self.ui_alloc, .{ .name = sk.name, .hint = if (on) try std.fmt.allocPrint(self.ui_alloc, "on · {s}", .{sk.description}) else sk.description });
             }
         } else return false;
         self.choices = list.items;
@@ -1735,22 +1736,30 @@ const Ui = struct {
 
     /// Every skill visible from the session directory.
     fn listSkills(self: *Ui) !void {
-        const skills = try agent.listSkills(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"));
+        const skills = try skills_mod.list(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"));
         if (skills.len == 0) {
-            try self.line("{s}no skills (dirs with SKILL.md under ./skills, ~/.zigharness/skills, ~/.agents/skills){s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            try self.line("{s}no skills (dirs with SKILL.md under ./skills, ./.agents/skills, ~/.zigharness/skills, ~/.agents/skills){s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
             return;
         }
         const w = try self.begin(.note);
+        var col: usize = 0;
+        for (skills) |sk| col = @max(col, @min(40, term.columns(sk.name)));
         for (skills) |sk| {
+            const pad = try self.ui_alloc.alloc(u8, col -| term.columns(sk.name));
+            @memset(pad, ' ');
             var on = false;
             for (self.active.items) |n| if (std.mem.eql(u8, n, sk.path)) {
                 on = true;
                 break;
             };
-            try w.print("{s}{f}{s}{s}\n", .{
-                if (on) self.paint(term.ansi.bold) else self.paint(term.ansi.dim),
+            const what = try std.fmt.allocPrint(self.ui_alloc, "{s}{s}", .{ if (on) "(active) " else if (sk.manual) "(only with /skill) " else "", sk.description });
+            try w.print("{s}{f}{s}{s}  {s}{f}{s}\n", .{
+                self.paint(if (on) term.ansi.bold else ""),
                 term.visible(sk.name),
-                if (on) "  (active)" else "",
+                self.paint(term.ansi.reset),
+                pad,
+                self.paint(term.ansi.dim),
+                term.visible(try term.fit(self.ui_alloc, what, (term.size() orelse term.Size{}).cols -| (@max(col, term.columns(sk.name)) + 3))),
                 self.paint(term.ansi.reset),
             });
         }
@@ -1760,7 +1769,7 @@ const Ui = struct {
     /// appended to the system prompt every turn (same channel as the
     /// on-touch conventions, so edits apply from the next call).
     fn toggleSkill(self: *Ui, name: []const u8) !void {
-        const sk = (try agent.findSkill(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"), name)) orelse
+        const sk = (try skills_mod.find(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"), name)) orelse
             return self.complain("no such skill; /skills lists them");
         for (self.active.items, 0..) |n, i| {
             if (std.mem.eql(u8, n, sk.path)) {

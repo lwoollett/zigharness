@@ -9,6 +9,7 @@ src/card.zig      a tool call as the terminal shows it, with what came of it
 src/markdown.zig  markdown → ANSI, line at a time (TUI and tty one-shots)
 src/term.zig      terminal primitives: raw mode, key decoder, line editor, rows redrawn in place
 src/agent.zig     the loop, UI-agnostic: events in, persistence out
+src/skills.zig    skills: where they are, what the model is told of them
 src/providers.zig  providers.yaml, and which model a name means
 src/llm.zig       SSE chat-completions client (std.http, TLS), stream assembly
 src/tools.zig     the tools (built-ins, schemas)
