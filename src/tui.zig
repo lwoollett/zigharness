@@ -1190,7 +1190,7 @@ const Ui = struct {
             .active_conventions = &self.active,
             .budget = &self.budget,
             .mcp_servers = &self.servers,
-        .extensions = &self.extensions,
+            .extensions = &self.extensions,
             .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
             .interrupt = &self.shared.interrupt,
             .steer = &self.steer,

@@ -504,7 +504,6 @@ pub const Extension = struct {
         return null;
     }
 
-
     fn nextRequestId(self: *Extension) i64 {
         const id = self.next_id;
         self.next_id += 1;
@@ -1025,14 +1024,14 @@ test "discover: a manifest directory, and one reached through a symlink, are bot
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     // discover() looks under <home>/.zigharness/extensions.
-    try tmp.dir.createDir(io, ".zigharness", @enumFromInt(0o755));
+    try tmp.dir.createDir(io, ".zigharness", @fromBackingInt(@intCast(0o755)));
     var zh = try tmp.dir.openDir(io, ".zigharness", .{});
     defer zh.close(io);
-    try zh.createDir(io, "extensions", @enumFromInt(0o755));
+    try zh.createDir(io, "extensions", @fromBackingInt(@intCast(0o755)));
     var exts = try zh.openDir(io, "extensions", .{});
     defer exts.close(io);
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    try exts.createDir(io, "real", @enumFromInt(0o755));
+    try exts.createDir(io, "real", @fromBackingInt(@intCast(0o755)));
     var real = try exts.openDir(io, "real", .{});
     defer real.close(io);
     try real.writeFile(io, .{ .sub_path = "zigharness-ext.json", .data = "{\"id\":\"real\",\"entry\":\"x\"}" });
@@ -1041,7 +1040,7 @@ test "discover: a manifest directory, and one reached through a symlink, are bot
         error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
         else => return e,
     };
-    try exts.createDir(io, "plain", @enumFromInt(0o755));
+    try exts.createDir(io, "plain", @fromBackingInt(@intCast(0o755)));
     var notes: std.ArrayList([]const u8) = .empty;
     const found = try discover(a, io, root, null, &notes);
     var ids: usize = 0;
