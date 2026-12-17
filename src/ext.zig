@@ -423,6 +423,11 @@ pub const Extension = struct {
         std.json.Stringify.value(self.manifest.id, .{}, w) catch return error.OutOfMemory;
         w.writeAll(",\"version\":") catch return error.OutOfMemory;
         std.json.Stringify.value(self.manifest.version, .{}, w) catch return error.OutOfMemory;
+        // This program, for an extension that runs agents of its own.
+        if (std.process.executablePathAlloc(self.io, self.alloc)) |exe| {
+            w.writeAll(",\"exe\":") catch return error.OutOfMemory;
+            std.json.Stringify.value(exe, .{}, w) catch return error.OutOfMemory;
+        } else |_| {}
         w.writeAll("}\n") catch return error.OutOfMemory;
         self.send(aw.written(), null) catch |e| return self.fault(e);
         const deadline = nowMs(self.io) + start_timeout_ms;
