@@ -14,6 +14,7 @@ const llm = @import("llm.zig");
 const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const agent = @import("agent.zig");
+const providers = @import("providers.zig");
 const term = @import("term.zig");
 const mcp = @import("mcp.zig");
 const ext = @import("ext.zig");
@@ -30,56 +31,65 @@ const settle_ms = 300;
 
 // ---- slash-command picker ------------------------------------------------
 
-/// One entry of the slash menu: the name (without `/`) and a hint.
-pub const Slash = struct { name: []const u8, hint: []const u8 };
-
-/// Width of the menu's name column: the longest command name.
-const name_col = blk: {
-    var n: usize = 0;
-    for (slash_commands) |c| n = @max(n, c.name.len);
-    break :blk n;
-};
-/// Right-padding for a name: `spaces[name_col - name.len]`.
-const spaces: [name_col + 1]u8 = @splat(' ');
+/// One entry of the menu: a command (without `/`), or something one takes,
+/// and a hint.
+pub const Slash = struct { name: []const u8, hint: []const u8, args: []const u8 = "" };
 
 /// Every command `Ui.slash` accepts, in menu order. `/help` and `/quit`
 /// are commands too; aliases (`/exit`, `/q`, `/agents`) are not listed
 /// but still complete, since they are accepted.
 pub const slash_commands = [_]Slash{
     .{ .name = "new", .hint = "start a new session" },
-    .{ .name = "resume", .hint = "switch to session N  (/list shows them)" },
-    .{ .name = "list", .hint = "list saved sessions" },
-    .{ .name = "model", .hint = "show or switch the model" },
-    .{ .name = "cost", .hint = "tokens used, context estimate" },
-    .{ .name = "btw", .hint = "note to the model mid-turn, without stopping it" },
+    .{ .name = "resume", .args = "N", .hint = "go on with a saved session" },
+    .{ .name = "list", .hint = "the latest sessions" },
+    .{ .name = "model", .args = "NAME [--default]", .hint = "switch the model; --default also for new sessions" },
+    .{ .name = "compact", .args = "[FOCUS]", .hint = "replace the conversation by a handoff note" },
+    .{ .name = "cost", .hint = "tokens used, and how full the context is" },
+    .{ .name = "btw", .args = "NOTE", .hint = "tell the model something mid-turn, without stopping it" },
     .{ .name = "stop", .hint = "interrupt the running turn (same as esc)" },
-    .{ .name = "skills", .hint = "list skills  ·  /skill <name> toggles one" },
-    .{ .name = "skill", .hint = "toggle a skill on/off  (/skills lists them)" },
+    .{ .name = "skill", .args = "NAME", .hint = "turn a skill on or off" },
+    .{ .name = "skills", .hint = "list the skills" },
     .{ .name = "conventions", .hint = "the AGENTS.md files that apply here" },
-    .{ .name = "ext", .hint = "an extension's command: /ext <id> <command>  (no args: list)" },
+    .{ .name = "ext", .args = "[ID COMMAND]", .hint = "run an extension's command; alone, list them" },
     .{ .name = "help", .hint = "commands and keys" },
     .{ .name = "quit", .hint = "leave" },
 };
 
-/// A single-line menu over `slash_commands`: the typed text (without
-/// the `/`) filters by prefix, ↑/↓ move the highlight, tab completes
-/// the highlighted name, enter picks it. Pure state, no I/O, so the
+/// A single-line menu: over the commands, where the typed text (without
+/// the `/`) filters by prefix, or over what a command takes, where it can
+/// be anywhere in the name. ↑/↓ move the highlight, tab completes the
+/// highlighted name, enter picks it. Pure state, no I/O, so the
 /// behaviour is unit-tested without a pty.
 pub const Picker = struct {
-    /// Entries still matching, as indices into `slash_commands`.
+    /// What there is to pick from, and whether that is arguments.
+    items: []const Slash = &slash_commands,
+    of_args: bool = false,
+    /// Entries still matching, as indices into `items`.
     matches: std.ArrayList(usize) = .empty,
-    /// Index into `matches`, not into `slash_commands`.
+    /// Index into `matches`, not into `items`.
     sel: usize = 0,
     open: bool = false,
+    /// Highlighted while nothing is typed.
+    start: usize = 0,
     /// The user closed the menu (esc, or ↓ off the end) while the text
     /// still names a prefix: stay closed until the text changes.
     dismissed: bool = false,
     /// The query `filter` last saw; a different one clears `dismissed`.
-    query: [32]u8 = undefined,
+    query: [64]u8 = undefined,
     query_len: usize = 0,
 
     pub fn deinit(self: *Picker, alloc: std.mem.Allocator) void {
         self.matches.deinit(alloc);
+    }
+
+    /// Pick from `items` from now on, with the one at `at` highlighted.
+    /// (The same ones again, if longer, keep the highlight.)
+    pub fn offer(self: *Picker, items: []const Slash, of_args: bool, at: usize) void {
+        if (self.items.ptr == items.ptr and self.items.len == items.len) return;
+        self.items = items;
+        self.of_args = of_args;
+        self.close();
+        self.start = at;
     }
 
     /// Recompute `matches` for `query` (the text after `/` up to the
@@ -95,10 +105,16 @@ pub const Picker = struct {
         var keep: ?usize = null;
         if (self.open and self.sel < self.matches.items.len) keep = self.matches.items[self.sel];
         self.matches.clearRetainingCapacity();
-        for (slash_commands, 0..) |c, i| {
-            if (std.ascii.startsWithIgnoreCase(c.name, query)) try self.matches.append(alloc, i);
+        var exact: ?usize = null;
+        for (self.items, 0..) |c, i| {
+            if (if (self.of_args) std.ascii.findIgnoreCase(c.name, query) == null else !std.ascii.startsWithIgnoreCase(c.name, query)) continue;
+            // `12` is session 12 and not 120, `m` the model p/m and not p/m2.
+            const tail = if (std.mem.indexOfScalar(u8, c.name, '/')) |slash| c.name[slash + 1 ..] else c.name;
+            if (exact == null and (std.ascii.eqlIgnoreCase(c.name, query) or std.ascii.eqlIgnoreCase(tail, query))) exact = i;
+            try self.matches.append(alloc, i);
         }
         self.sel = 0;
+        if (self.of_args) keep = exact orelse keep orelse if (query.len == 0) self.start else null;
         if (keep) |k| {
             for (self.matches.items, 0..) |m, i| if (m == k) {
                 self.sel = i;
@@ -119,7 +135,7 @@ pub const Picker = struct {
 
     pub fn selected(self: *const Picker) ?Slash {
         if (!self.open or self.matches.items.len == 0) return null;
-        return slash_commands[self.matches.items[self.sel]];
+        return self.items[self.matches.items[self.sel]];
     }
 
     fn move(self: *Picker, delta: i32) void {
@@ -165,10 +181,15 @@ pub fn shortCount(out: []u8, n: usize) []const u8 {
     return std.fmt.bufPrint(out, "{d}{c}", .{ (n + unit / 2) / unit, sign }) catch out[0..0];
 }
 
-/// How full the context window is: `○ 2.4k/128k (1%)`. Bold past 75%: the
-/// window is the budget, so the last-resort trim is close. Red past 90%.
+/// How full the context window is: `○ 2.4k/128k (1%)`, or only what is used
+/// when the window is not known. Bold past 75%, red past 90%: the handoff
+/// is close.
 pub fn gauge(w: *std.Io.Writer, style: markdown.Style, used: usize, window: usize) !void {
-    const pct: usize = if (window == 0) 0 else @min(100, used * 100 / window);
+    if (window == 0) {
+        var n: [16]u8 = undefined;
+        return w.print("{s}○ {s}{s}", .{ style.busy, shortCount(&n, used), style.reset });
+    }
+    const pct: usize = @min(100, used * 100 / window);
     const signs = [_][]const u8{ "○", "◔", "◑", "◕", "●" };
     var a: [16]u8 = undefined;
     var b: [16]u8 = undefined;
@@ -216,11 +237,11 @@ pub const Options = struct {
     model_explicit: bool = false,
     /// Session to continue; null starts a new one. (`resume` is a keyword.)
     resume_session: ?u64 = null,
-    /// The model's context window, for trimming.
-    context_tokens: usize = agent.default_context_tokens,
-    /// Threshold compaction on = true (ZIGHARNESS_COMPACT); default is
-    /// last-resort-only trimming.
-    trim_mode: agent.TrimMode = .last_resort,
+    /// Where models are served, and the one to start with: null when there
+    /// is none, and then `model_trouble` says why.
+    providers: providers.Providers = .{},
+    choice: ?providers.Choice = null,
+    model_trouble: []const u8 = "",
     /// Parsed ZIGHARNESS_MCP server configs; connected inside `run`.
     mcp_cfgs: []mcp.ServerConfig = &.{},
     /// Extensions started by main, outliving every turn; closed here.
@@ -282,11 +303,58 @@ pub const Shared = struct {
 
 const Worker = struct {
     turn: agent.Turn,
+    /// `/compact` rather than a turn, and what to mind in it.
+    compact: ?[]const u8 = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn main(w: *Worker) void {
-        agent.runTurn(w.turn) catch {};
+        if (w.compact) |focus| agent.compact(w.turn, focus) catch {} else agent.runTurn(w.turn) catch {};
         w.done.store(true, .release);
+    }
+};
+
+/// Asks the servers that were given no list of models for theirs. On a
+/// thread, for they may take their time, and nobody waits for it: it has
+/// memory of its own, which is never freed, so that leaving does not have
+/// to wait either.
+const ModelFetch = struct {
+    io: std.Io,
+    arena: std.heap.ArenaAllocator,
+    list: []providers.Provider,
+    env: ?providers.Provider,
+    trouble: []const u8 = "",
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn start(io: std.Io, ps: providers.Providers) ?*ModelFetch {
+        const f = std.heap.smp_allocator.create(ModelFetch) catch return null;
+        f.* = .{ .io = io, .arena = .init(std.heap.smp_allocator), .list = &.{}, .env = ps.env };
+        const a = f.arena.allocator();
+        f.list = a.dupe(providers.Provider, ps.list) catch return null;
+        // The same server again needs no second list.
+        if (f.env) |e| for (f.list) |p| if (std.mem.eql(u8, p.api_base, e.api_base)) {
+            f.env = null;
+        };
+        var wanted = f.env != null;
+        for (f.list) |p| wanted = wanted or p.models.len == 0;
+        if (!wanted) return null;
+        const t = std.Thread.spawn(.{}, main, .{f}) catch return null;
+        t.detach();
+        return f;
+    }
+
+    fn main(f: *ModelFetch) void {
+        for (f.list) |*p| if (p.models.len == 0) f.ask(p);
+        if (f.env) |*p| f.ask(p);
+        f.done.store(true, .release);
+    }
+
+    fn ask(f: *ModelFetch, p: *providers.Provider) void {
+        const a = f.arena.allocator();
+        if (p.unusable(a) catch null) |_| return;
+        p.models = providers.fetchModels(a, f.io, p.*) catch |e| {
+            f.trouble = std.fmt.allocPrint(a, "{s}{s}{s} did not say which models it has ({s})", .{ f.trouble, if (f.trouble.len > 0) "; " else "", if (p.name.len > 0) p.name else p.api_base, @errorName(e) }) catch "";
+            return;
+        };
     }
 };
 
@@ -367,6 +435,20 @@ const Ui = struct {
     tty_out: bool,
     colors: bool,
     model_explicit: bool = false,
+    providers: providers.Providers = .{},
+    /// The model's name here; empty when there is none to use.
+    label: []const u8 = "",
+    /// The window of a model switched to, for the budget: that is the
+    /// agent's while a turn runs, so it is told at the next one.
+    window_next: ?usize = null,
+    label_unsaved: bool = false,
+    /// The models the servers have, once the menu asked for them.
+    fetch: ?*ModelFetch = null,
+    fetch_asked: bool = false,
+    /// What the menu offers for `/model`, `/resume` and `/skill`, each made
+    /// when it opens.
+    choices: []const Slash = &.{},
+    choices_of: []const u8 = "",
     shared: Shared,
     worker: ?std.Thread = null,
     worker_state: Worker = undefined,
@@ -729,7 +811,7 @@ const Ui = struct {
     /// Where this is, and who answers.
     fn whereRow(self: *Ui, a: std.mem.Allocator, cols: usize) ![]const u8 {
         const style = self.md.style;
-        const name = try term.fit(a, try term.oneLine(a, self.cfg.model), cols / 2);
+        const name = try term.fit(a, try term.oneLine(a, if (self.label.len > 0) self.label else "no model"), cols / 2);
         const dir = std.fs.path.basename(self.cwd);
         const here = try std.mem.concat(a, u8, &.{
             if (dir.len > 0) dir else self.cwd,
@@ -750,7 +832,7 @@ const Ui = struct {
     fn tokensRow(self: *Ui, a: std.mem.Allocator, cols: usize) ![]const u8 {
         const style = self.md.style;
         var aw: std.Io.Writer.Allocating = .init(a);
-        try gauge(&aw.writer, style, self.meter.context, self.budget.context_tokens);
+        try gauge(&aw.writer, style, self.meter.context, self.window_next orelse self.meter.window);
         const context = try a.dupe(u8, aw.written());
         const used = self.meter.totals;
         if (used.prompt_tokens > 0) {
@@ -770,17 +852,23 @@ const Ui = struct {
         const style = self.md.style;
         const rows = try a.alloc([]const u8, n);
         const first = (self.picker.sel + 1) -| n;
+        // The names line up in one column, the hints in the next.
+        var col: usize = 0;
+        for (self.picker.items) |c| col = @max(col, term.columns(c.name));
+        col = @min(col, cols / 2);
         for (rows, first..) |*row, i| {
-            const c = slash_commands[self.picker.matches.items[i]];
+            const c = self.picker.items[self.picker.matches.items[i]];
             const on = i == self.picker.sel;
-            // The names line up in one column, the hints in the next.
+            const name = try term.fit(a, c.name, col);
+            const pad = try a.alloc(u8, col - term.columns(name));
+            @memset(pad, ' ');
             row.* = try std.fmt.allocPrint(a, "  {s}{s}{s}{s}{s}  {s}{s}", .{
                 if (on) style.busy else style.muted,
                 if (on) "● " else "  ",
-                c.name,
-                spaces[0 .. name_col - c.name.len],
+                name,
+                pad,
                 style.muted,
-                try term.fit(a, c.hint, cols -| (6 + name_col)),
+                try term.fit(a, c.hint, cols -| (6 + col)),
                 style.reset,
             });
         }
@@ -793,9 +881,111 @@ const Ui = struct {
     /// would end there.
     fn syncPicker(self: *Ui) !void {
         const text = self.input.buf.items;
-        const want = text.len > 0 and text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null and !self.input.recalled();
-        if (want) try self.picker.filter(self.ui_alloc, text[1..]) else self.picker.close();
+        if (text.len == 0 or text[0] != '/' or self.input.recalled()) {
+            self.picker.close();
+        } else if (std.mem.indexOfScalar(u8, text, ' ')) |space| {
+            // What comes after the command, if it takes one of a list.
+            const cmd = text[1..space];
+            const arg = text[space + 1 ..];
+            if (std.mem.indexOfScalar(u8, arg, ' ') == null and try self.offerArgs(cmd)) {
+                try self.picker.filter(self.ui_alloc, arg);
+            } else self.picker.close();
+        } else {
+            self.choices_of = "";
+            self.picker.offer(&slash_commands, false, 0);
+            try self.picker.filter(self.ui_alloc, text[1..]);
+        }
         self.dirty = true;
+    }
+
+    /// Have the menu offer what `cmd` takes; false when that is nothing a
+    /// list can give. Made once, when it opens.
+    fn offerArgs(self: *Ui, cmd: []const u8) !bool {
+        const eql = std.mem.eql;
+        if (eql(u8, cmd, self.choices_of)) return true;
+        var list: std.ArrayList(Slash) = .empty;
+        var at: usize = 0;
+        if (eql(u8, cmd, "model")) {
+            if (!self.fetch_asked) {
+                self.fetch_asked = true;
+                self.fetch = ModelFetch.start(self.io, self.providers);
+            }
+            try self.modelItems(&list, &at);
+        } else if (eql(u8, cmd, "resume") and !self.busy) {
+            for (try self.store.listSessions(self.ui_alloc)) |s| {
+                if (s.serial == self.session_serial or s.turn_count == 0) continue;
+                try list.append(self.ui_alloc, .{ .name = try std.fmt.allocPrint(self.ui_alloc, "{d}", .{s.serial}), .hint = try self.sessionLine(s) });
+                if (list.items.len == 100) break;
+            }
+        } else if (eql(u8, cmd, "skill")) {
+            for (try agent.listSkills(self.ui_alloc, self.io, self.cwd, self.environ.get("HOME"))) |sk| {
+                const on = for (self.active.items) |p| {
+                    if (eql(u8, p, sk.path)) break true;
+                } else false;
+                try list.append(self.ui_alloc, .{ .name = sk.name, .hint = if (on) "on" else "" });
+            }
+        } else return false;
+        self.choices = list.items;
+        self.choices_of = for (slash_commands) |c| {
+            if (eql(u8, c.name, cmd)) break c.name;
+        } else "";
+        self.picker.offer(self.choices, true, at);
+        return true;
+    }
+
+    /// Every model that can be used, the one in use at `at`.
+    fn modelItems(self: *Ui, list: *std.ArrayList(Slash), at: *usize) !void {
+        const a = self.ui_alloc;
+        const loading = if (self.fetch) |f| !f.done.load(.acquire) else false;
+        var seen = false;
+        const env: []const providers.Provider = if (self.providers.env) |e| &.{e} else &.{};
+        for ([_][]const providers.Provider{ self.providers.list, env }) |some| for (some) |p| {
+            if (try p.unusable(a) != null) continue;
+            for (p.models) |m| {
+                const name = if (p.name.len > 0) try std.fmt.allocPrint(a, "{s}/{s}", .{ p.name, m.name }) else m.name;
+                const now_used = std.mem.eql(u8, name, self.label);
+                if (now_used) {
+                    seen = true;
+                    at.* = list.items.len;
+                }
+                var n: [16]u8 = undefined;
+                try list.append(a, .{ .name = name, .hint = try std.fmt.allocPrint(a, "{s}{s}{s}", .{
+                    if (m.context > 0) try std.fmt.allocPrint(a, "{s} context", .{shortCount(&n, m.context)}) else "",
+                    if (m.context > 0 and now_used) " · " else "",
+                    if (now_used) "in use" else "",
+                }) });
+            }
+        };
+        if (!seen and self.label.len > 0) {
+            try list.insert(a, 0, .{ .name = self.label, .hint = if (loading) "in use · asking for the others…" else "in use" });
+            at.* = 0;
+        }
+    }
+
+    /// The servers have said what they have.
+    fn takeModels(self: *Ui) !void {
+        const f = self.fetch orelse return;
+        if (!f.done.load(.acquire)) return;
+        self.fetch = null;
+        self.providers.list = f.list;
+        if (f.env) |e| self.providers.env = e;
+        if (f.trouble.len > 0) try self.complain(try std.fmt.allocPrint(self.ui_alloc, "{f}", .{term.visible(f.trouble)}));
+        if (std.mem.eql(u8, self.choices_of, "model")) {
+            self.choices_of = "";
+            if (self.picker.open and self.picker.of_args) try self.syncPicker();
+        }
+        self.dirty = true;
+    }
+
+    /// When, how long, and how it began.
+    fn sessionLine(self: *Ui, s: store_mod.Store.SessionInfo) ![]const u8 {
+        const min = @divTrunc(@max(self.now() - s.created_ms, 0), 60_000);
+        const n, const unit = if (min < 60) .{ min, "min" } else if (min < 48 * 60) .{ @divTrunc(min, 60), "h" } else .{ @divTrunc(min, 24 * 60), "days" };
+        return std.fmt.allocPrint(self.ui_alloc, "{d} {s} ago · {d} turn{s} · {s} · {s}", .{
+            n,                           unit,
+            s.turn_count,                if (s.turn_count == 1) "" else "s",
+            std.fs.path.basename(s.cwd), try term.fit(self.ui_alloc, try term.oneLine(self.ui_alloc, s.title), 80),
+        });
     }
 
     /// Accept the highlighted entry: the name is completed into the
@@ -806,15 +996,22 @@ const Ui = struct {
     /// runs anything.
     fn acceptPicker(self: *Ui, tab: bool) !bool {
         const c = self.picker.selected() orelse return false;
-        const takes_arg = std.mem.eql(u8, c.name, "resume") or std.mem.eql(u8, c.name, "model") or
-            std.mem.eql(u8, c.name, "skill") or std.mem.eql(u8, c.name, "btw");
-        const text = self.input.buf.items;
-        if (std.mem.indexOfScalar(u8, text, ' ') != null) return false; // already has an argument
+        if (self.picker.of_args) {
+            const line_now = try std.fmt.allocPrint(self.ui_alloc, "/{s} {s}", .{ self.choices_of, c.name });
+            self.input.clear();
+            try self.input.insert(self.ui_alloc, line_now);
+            self.picker.dismiss();
+            self.dirty = true;
+            return tab;
+        }
+        const takes_arg = c.args.len > 0 and c.args[0] != '[';
         self.input.clear();
         try self.input.insert(self.ui_alloc, "/");
         try self.input.insert(self.ui_alloc, c.name);
         if (takes_arg) try self.input.insert(self.ui_alloc, " ");
         self.picker.close();
+        // What it takes may be in a list too.
+        if (takes_arg) try self.syncPicker();
         self.dirty = true;
         return tab or takes_arg; // else the caller submits the completed line
     }
@@ -847,7 +1044,12 @@ const Ui = struct {
                 self.unseen += t.len;
             },
             .meter => |m| self.meter = m,
-            .trimmed => |x| try self.line("{s}[context] omitted {d} earlier turn(s) to fit (~{d} tokens){s}\n", .{ self.paint(term.ansi.dim), x.omitted, x.est_tokens, self.paint(term.ansi.reset) }),
+            .compacted => |x| {
+                var before: [16]u8 = undefined;
+                var after: [16]u8 = undefined;
+                try self.line("{s}↻ context handed off: {s} → {s} tokens{s}\n", .{ self.paint(term.ansi.dim), shortCount(&before, x.before), shortCount(&after, x.after), self.paint(term.ansi.reset) });
+            },
+            .not_compacted => |why| try self.line("{s}the context could not be handed off: {f}{s}\n", .{ self.paint(term.ansi.dim), term.visible(why), self.paint(term.ansi.reset) }),
             .tool_start => |e| {
                 self.call = e;
                 self.started_ms = tools.nowMs(self.io);
@@ -932,6 +1134,7 @@ const Ui = struct {
             self.worker = null;
             self.busy = false;
             self.call = null;
+            try self.saveLabel();
             if (self.extensions.wants(.turn_end)) {
                 try self.extHook(.turn_end, try std.fmt.allocPrint(self.session_alloc, "{{\"turns\":{d}}}", .{self.turns}));
             }
@@ -945,6 +1148,7 @@ const Ui = struct {
             self.shell_running = false;
         }
         if (turn_over or shell_over) self.refresh();
+        try self.takeModels();
     }
 
     // ---- input
@@ -1005,7 +1209,9 @@ const Ui = struct {
     fn cost(self: *Ui) !void {
         const m = self.meter;
         try self.line("{s}calls {d} · prompt {d} · completion {d} · total {d} tokens{s}\n", .{ self.paint(term.ansi.dim), m.calls, m.totals.prompt_tokens, m.totals.completion_tokens, m.totals.total_tokens, self.paint(term.ansi.reset) });
-        try self.line("{s}context ≈ {d} of {d} tokens · {d} turns omitted{s}\n", .{ self.paint(term.ansi.dim), m.context, self.budget.context_tokens, m.omitted, self.paint(term.ansi.reset) });
+        const window = self.window_next orelse m.window;
+        const of = if (window > 0) try std.fmt.allocPrint(self.ui_alloc, " of {d}", .{window}) else "";
+        try self.line("{s}context ≈ {d}{s} tokens · handed off {d} time{s}{s}\n", .{ self.paint(term.ansi.dim), m.context, of, m.compactions, if (m.compactions == 1) "" else "s", self.paint(term.ansi.reset) });
     }
 
     /// Explicit `anyerror`: an extension's chord falls through to the
@@ -1018,56 +1224,6 @@ const Ui = struct {
             try self.onChord(k.chord);
             return;
         }
-        // While something runs: esc interrupts it (both, if both run —
-        // there is one flag), a slash command or a `!command` runs at
-        // once, and anything else is type-ahead.
-        if (self.running()) {
-            switch (k) {
-                .esc => if (self.picker.open) self.picker.dismiss() else self.interrupt(),
-                .ctrl => |c| {
-                    if (c == 'c') self.interrupt();
-                    if (c == 'r') try self.toggleReasoning();
-                },
-                .enter => {
-                    // A slash command or a `!command` runs now (/btw,
-                    // /stop, /help, !ls…); any other text is type-ahead
-                    // for the next prompt and Enter on it does nothing
-                    // until the activity ends. With the menu open, enter
-                    // takes the highlighted entry (an argument-taking
-                    // command is completed in place).
-                    if (self.picker.open and std.mem.indexOfScalar(u8, self.input.buf.items, ' ') == null) {
-                        if (try self.acceptPicker(false)) return;
-                    }
-                    if (try self.runNow(true)) return;
-                    self.dirty = true;
-                },
-                // Editing keys apply to the type-ahead buffer; the menu
-                // works the same as when idle.
-                .backspace => self.input.backspace(),
-                .delete => self.input.delete(),
-                .left => self.input.left(),
-                .right => self.input.right(),
-                .home => self.input.cursor = 0,
-                .end => self.input.cursor = self.input.buf.items.len,
-                .up => if (self.picker.open) self.picker.up() else if (self.input.buf.items.len > 0 and self.input.buf.items[0] == '/') {
-                    self.picker.dismissed = false;
-                },
-                .down => if (self.picker.open) {
-                    if (self.picker.sel + 1 == self.picker.matches.items.len and self.input.buf.items.len <= 1) self.picker.dismiss() else self.picker.down();
-                },
-                .tab => if (self.picker.open) {
-                    _ = try self.acceptPicker(true);
-                    return;
-                },
-                .char => |c| try self.insertChar(c), // type-ahead for the next prompt
-                .paste => |p| {
-                    defer alloc.free(p);
-                    try self.input.insert(alloc, p);
-                },
-                else => {},
-            }
-            return self.syncPicker();
-        }
         switch (k) {
             // Settled above; here only so the switch is complete.
             .chord => {},
@@ -1077,15 +1233,19 @@ const Ui = struct {
                 try self.input.insert(alloc, p);
             },
             .enter => {
-                // With the menu open, enter takes the highlighted entry:
-                // a command that needs an argument is completed in place
-                // (resume, model, skill, btw), anything else runs now.
-                if (self.picker.open and std.mem.indexOfScalar(u8, self.input.buf.items, ' ') == null) {
-                    if (try self.acceptPicker(false)) return;
+                // With the menu open, enter takes the highlighted entry: a
+                // command that needs an argument is completed in place,
+                // anything else runs now.
+                if (self.picker.open and try self.acceptPicker(false)) return;
+                // A `!command` runs at once, and while something runs a
+                // slash command does too (/btw, /stop, …). Any other text
+                // is then for the next prompt, and stays where it is.
+                // (Idle `/btw` is a prompt — see slash.)
+                if (try self.runNow(self.running())) return;
+                if (self.running()) {
+                    self.dirty = true;
+                    return;
                 }
-                // A `!command` runs at once; a `/` line and the rest go
-                // to submit (idle `/btw` is a prompt — see slash).
-                if (try self.runNow(false)) return;
                 const text = try self.input.take(alloc);
                 defer alloc.free(text);
                 self.picker.close();
@@ -1122,7 +1282,9 @@ const Ui = struct {
             },
             // esc closes the menu first; the input stays.
             .esc => {
-                if (self.picker.open) self.picker.dismiss() else self.input.clear();
+                // While something runs it interrupts that (both, if both
+                // run: there is one flag).
+                if (self.picker.open) self.picker.dismiss() else if (self.running()) self.interrupt() else self.input.clear();
             },
             .ctrl => |c| switch (c) {
                 'a' => self.input.cursor = 0,
@@ -1132,13 +1294,16 @@ const Ui = struct {
                 'w' => self.input.killWordBefore(),
                 'j' => try self.input.insert(alloc, "\n"),
                 'd' => if (self.input.buf.items.len == 0) {
+                    if (self.running()) return;
                     self.quit = true;
                 } else {
                     self.input.delete();
                 },
                 // The first one only drops what is typed: quitting with
                 // a prompt half written would lose it.
-                'c' => if (self.input.buf.items.len > 0) {
+                'c' => if (self.running()) {
+                    self.interrupt();
+                } else if (self.input.buf.items.len > 0) {
                     self.input.clear();
                 } else {
                     try self.line("^C\n", .{});
@@ -1171,14 +1336,24 @@ const Ui = struct {
             if (text.len == 1) return self.complain("usage: !<command>  — runs it in bash here; the output prints and is not sent to the model");
             return self.shell(text[1..]);
         }
+        if (self.label.len == 0) return self.complain("there is no model to ask: pick one with /model");
         const block = try markdown.userBlock(self.gpa, self.md.style, self.cardWidth(), text);
         defer self.gpa.free(block);
         try (try self.begin(.prompt)).writeAll(block);
-        const prompt = try self.session_alloc.dupe(u8, text);
+        try self.start(try self.session_alloc.dupe(u8, text), null);
+    }
+
+    /// Run a turn on its thread, or with `focus` a `/compact`.
+    fn start(self: *Ui, prompt: []const u8, focus: ?[]const u8) !void {
+        if (self.window_next) |w| {
+            self.budget.context_tokens = w;
+            self.meter.window = w;
+        }
+        self.window_next = null;
         // The flag is shared with a running `!command` job: a submit
         // while one runs must not un-interrupt what esc just stopped.
         if (!self.shell_running) self.shared.interrupt.store(false, .release);
-        self.worker_state = .{ .turn = .{
+        self.worker_state = .{ .compact = focus, .turn = .{
             .alloc = self.session_alloc,
             .io = self.io,
             .cfg = self.cfg,
@@ -1246,7 +1421,7 @@ const Ui = struct {
 
     fn newSession(self: *Ui) !void {
         const cwd = try std.process.currentPathAlloc(self.io, self.session_alloc);
-        self.session_serial = try self.store.createSession(cwd, self.cfg.model, self.now());
+        self.session_serial = try self.store.createSession(cwd, self.label, self.now());
         self.transcript = &.{};
         self.cwd = cwd;
     }
@@ -1254,10 +1429,71 @@ const Ui = struct {
     fn resumeSession(self: *Ui, serial: u64) !bool {
         const loaded = (try self.store.loadTranscript(self.session_alloc, serial)) orelse return false;
         self.session_serial = loaded.serial;
-        self.transcript = loaded.messages;
+        self.transcript = agent.sinceHandoff(loaded.messages);
         self.cwd = loaded.cwd;
-        if (!self.model_explicit) self.cfg.model = loaded.model;
+        if (!self.model_explicit and !std.mem.eql(u8, loaded.model, self.label)) {
+            var why: []const u8 = "";
+            if (try self.providers.resolve(self.ui_alloc, loaded.model, &why)) |c| self.use(c) else if (self.label.len > 0) {
+                try self.complain(try std.fmt.allocPrint(self.ui_alloc, "its model cannot be used ({s}); going on with {s}", .{ why, self.label }));
+            }
+        }
         return true;
+    }
+
+    /// The model from the next turn on; one that runs has its own copy of
+    /// the settings.
+    fn use(self: *Ui, c: providers.Choice) void {
+        self.cfg.base_url = c.base_url;
+        self.cfg.api_key = c.api_key;
+        self.cfg.model = c.model;
+        self.label = c.label;
+        self.window_next = c.context;
+        self.choices_of = "";
+        self.dirty = true;
+    }
+
+    /// Not while a turn runs: the store is then its thread's.
+    fn saveLabel(self: *Ui) !void {
+        if (!self.label_unsaved) return;
+        self.label_unsaved = false;
+        try self.store.setSessionModel(self.session_serial, self.label);
+    }
+
+    fn switchModel(self: *Ui, arg: ?[]const u8, rest: ?[]const u8) !void {
+        const a = self.ui_alloc;
+        const eql = std.mem.eql;
+        const keep = eql(u8, arg orelse "", "--default") or eql(u8, rest orelse "", "--default");
+        if (rest != null and !eql(u8, rest.?, "--default")) return self.complain("usage: /model NAME [--default]");
+        const name: ?[]const u8 = if (arg) |x| (if (eql(u8, x, "--default")) null else x) else null;
+        if (name == null and !keep) {
+            // In a pipe there is no menu.
+            var list: std.ArrayList(Slash) = .empty;
+            var at: usize = 0;
+            try self.modelItems(&list, &at);
+            for (list.items) |m| try self.line("{f}  {s}{s}{s}\n", .{ term.visible(m.name), self.paint(term.ansi.dim), m.hint, self.paint(term.ansi.reset) });
+            if (list.items.len == 0) try self.complain("no model can be used: see ~/.agents/providers.yaml");
+            return;
+        }
+        if (name) |n| {
+            var why: []const u8 = "";
+            const c = (try self.providers.resolve(a, n, &why)) orelse return self.complain(try std.fmt.allocPrint(a, "{f}", .{term.visible(why)}));
+            if (!eql(u8, c.label, self.label)) {
+                self.use(c);
+                self.label_unsaved = true;
+                if (!self.busy) try self.saveLabel();
+            }
+        } else if (self.label.len == 0) return self.complain("there is no model to keep");
+        if (keep) providers.writeDefault(a, self.io, self.environ.get("HOME") orelse "", self.label) catch |e|
+            return self.complain(try std.fmt.allocPrint(a, "the default could not be written: {s}", .{@errorName(e)}));
+        try self.line("{s}model {f}{s}{s}{s}{s}{s}\n", .{
+            self.paint(term.ansi.bold),
+            term.visible(self.label),
+            self.paint(term.ansi.reset),
+            self.paint(term.ansi.dim),
+            if (keep) ", also for new sessions" else if (self.busy) ", from the next turn on" else "",
+            if (self.providers.unlisted(self.label)) " (not one its provider lists)" else "",
+            self.paint(term.ansi.reset),
+        });
     }
 
     fn slash(self: *Ui, text: []const u8) !void {
@@ -1289,20 +1525,21 @@ const Ui = struct {
             if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
             try self.newSession();
             self.active.clearRetainingCapacity();
-            self.budget = .{ .context_tokens = self.budget.context_tokens, .trim_mode = self.budget.trim_mode };
+            self.budget = .{ .context_tokens = self.window_next orelse self.budget.context_tokens };
             self.refresh();
             try self.line("{s}session {d} created{s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.paint(term.ansi.reset) });
             try self.noticeConventions();
         } else if (eql(u8, cmd, "list")) {
             const list = try self.store.listSessions(self.session_alloc);
-            for (list) |s| try self.line("{d:>6}  {d:>3} turns  {s}  {s}\n", .{ s.serial, s.turn_count, s.model, s.cwd });
+            for (list[0..@min(list.len, 20)]) |s| try self.line("{d:>6}  {s}{f}{s}\n", .{ s.serial, self.paint(term.ansi.dim), term.visible(try term.fit(self.ui_alloc, try self.sessionLine(s), (term.size() orelse term.Size{}).cols -| 9)), self.paint(term.ansi.reset) });
+            if (list.len > 20) try self.line("{s}and {d} older ones: zigharness list{s}\n", .{ self.paint(term.ansi.dim), list.len - 20, self.paint(term.ansi.reset) });
         } else if (eql(u8, cmd, "resume")) {
             if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
             const arg = it.next() orelse return self.complain("usage: /resume N  (see /list)");
             const n = std.fmt.parseInt(u64, arg, 10) catch return self.complain("usage: /resume N  (see /list)");
             if (!(try self.resumeSession(n))) return self.complain("no such session");
             self.active.clearRetainingCapacity();
-            self.budget = .{ .context_tokens = self.budget.context_tokens, .trim_mode = self.budget.trim_mode };
+            self.budget = .{ .context_tokens = self.window_next orelse self.budget.context_tokens };
             self.refresh();
             try self.line("{s}resumed session {d} ({d} messages){s}\n", .{ self.paint(term.ansi.dim), self.session_serial, self.transcript.len, self.paint(term.ansi.reset) });
             try self.noticeConventions();
@@ -1317,18 +1554,11 @@ const Ui = struct {
         } else if (eql(u8, cmd, "cost")) {
             try self.cost();
         } else if (eql(u8, cmd, "model")) {
-            const arg = it.next() orelse return self.line("{s}\n", .{self.cfg.model});
+            try self.switchModel(it.next(), it.next());
+        } else if (eql(u8, cmd, "compact")) {
             if (self.busy) return self.complain("wait for the current turn (esc interrupts)");
-            if (eql(u8, arg, self.cfg.model)) {
-                try self.line("{s}model {s} (unchanged){s}\n", .{ self.paint(term.ansi.dim), arg, self.paint(term.ansi.reset) });
-                return;
-            }
-            // Outlives this call: the agent thread reads cfg.model from
-            // the next Turn onward, so it cannot live in the input buffer.
-            const name = try self.ui_alloc.dupe(u8, arg);
-            self.cfg.model = name;
-            try self.store.setSessionModel(self.session_serial, name);
-            try self.line("{s}model {s}{s}\n", .{ self.paint(term.ansi.bold), name, self.paint(term.ansi.reset) });
+            if (self.transcript.len < 2) return self.complain("nothing to compact yet");
+            try self.start("", try self.session_alloc.dupe(u8, std.mem.trim(u8, it.rest(), " ")));
         } else {
             try self.complain("unknown command; /help lists them");
         }
@@ -1412,7 +1642,7 @@ const Ui = struct {
         const id = id_in.?;
         for (self.extensions.list) |e| {
             if (!std.mem.eql(u8, e.manifest.id, id)) continue;
-            if (e.faulted) return self.complain("that extension is unavailable ({s})");
+            if (e.faulted) return self.complain(try std.fmt.allocPrint(alloc, "extension {s} is unavailable: {f}", .{ id, term.visible(e.why) }));
             const cmd = cmd_in orelse {
                 for (e.commands) |c| try self.line("    {s} {s}  {s}{s}\n", .{ self.paint(term.ansi.bold), c.name, c.description, self.paint(term.ansi.reset) });
                 return;
@@ -1544,24 +1774,17 @@ const Ui = struct {
     }
 
     fn help(self: *Ui) !void {
+        for (slash_commands) |c| {
+            const usage = try std.fmt.allocPrint(self.ui_alloc, "/{s}{s}{s}", .{ c.name, if (c.args.len > 0) " " else "", c.args });
+            try self.line("  {s: <24}  {s}{s}{s}\n", .{ usage, self.paint(term.ansi.dim), c.hint, self.paint(term.ansi.reset) });
+        }
+        try self.line("  {s: <24}  {s}{s}{s}\n", .{ "!COMMAND", self.paint(term.ansi.dim), "run it in bash here; the model does not see it", self.paint(term.ansi.reset) });
         try self.line(
-            \\  /new         start a new session
-            \\  /resume N    switch to session N   /list to see them
-            \\  /model [name]  show or switch the model
-            \\  /stop        interrupt the running turn (same as esc)
-            \\  /ext <id> <cmd> [args]  an extension's command; /ext lists them
-            \\  /btw <note>  reach the model on its next call, without stopping
-            \\  /quit        leave
-            \\  /conventions  the AGENTS.md files that apply here
-            \\  /skills       list skills  ·  /skill <name> toggles one on/off
-            \\  /cost         tokens used; ctrl+r shows or hides reasoning
-            \\  !<command>   run it in bash here; the output prints and is not
-            \\               sent to the model; esc interrupts
             \\
-            \\  enter submit · alt+enter or ctrl+j newline · ↑/↓ history
-            \\  ctrl+a/e start/end · ctrl+u clear · ctrl+k/w kill line/word
-            \\  esc or ctrl+c interrupts a running turn, else clears the line
-            \\  ctrl+d, or ctrl+c on an empty line, quits
+            \\  enter send · alt+enter or ctrl+j new line · ↑/↓ history · tab complete
+            \\  ctrl+a/e start/end · ctrl+u clear · ctrl+k/w delete to the end/a word
+            \\  esc or ctrl+c interrupt, else clear the line · ctrl+r show reasoning
+            \\  ctrl+d, or ctrl+c on an empty line, quit
             \\
         , .{});
     }
@@ -1650,7 +1873,7 @@ pub fn run(o: Options) !u8 {
         .tty_out = try std.Io.File.stdout().isTty(o.io),
         .colors = false,
         .model_explicit = o.model_explicit,
-        .budget = .{ .context_tokens = o.context_tokens, .trim_mode = o.trim_mode },
+        .providers = o.providers,
         .servers = servers,
         .extensions = extensions,
         .shared = .{ .alloc = o.session_alloc },
@@ -1658,6 +1881,7 @@ pub fn run(o: Options) !u8 {
         .frames = .{ .init(o.gpa), .init(o.gpa) },
         .md = markdown.Stream.init(o.gpa, .{}),
     };
+    if (o.choice) |c| ui.use(c);
     ui.colors = ui.tty_out and o.environ.get("NO_COLOR") == null;
     if (ui.colors) ui.md.style = .{
         .heading = term.ansi.bold ++ term.ansi.magenta,
@@ -1744,7 +1968,8 @@ pub fn run(o: Options) !u8 {
     } else {
         try ui.newSession();
     }
-    try ui.line("{s}zigharness · session {d} · {s} · /help{s}\n", .{ ui.paint(term.ansi.dim), ui.session_serial, ui.cfg.model, ui.paint(term.ansi.reset) });
+    try ui.line("{s}zigharness · session {d} · {s} · /help{s}\n", .{ ui.paint(term.ansi.dim), ui.session_serial, if (ui.label.len > 0) ui.label else "no model", ui.paint(term.ansi.reset) });
+    if (o.model_trouble.len > 0) try ui.complain(try std.fmt.allocPrint(o.ui_alloc, "{f}", .{term.visible(o.model_trouble)}));
     for (mcp_notes.items) |note| try ui.line("{s}{f}{s}\n", .{ ui.paint(term.ansi.dim), term.visible(note), ui.paint(term.ansi.reset) });
     for (o.ext_notes) |note| try ui.line("{s}{f}{s}\n", .{ ui.paint(term.ansi.dim), term.visible(note), ui.paint(term.ansi.reset) });
     try ui.noticeConventions();

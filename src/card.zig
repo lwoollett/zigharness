@@ -277,7 +277,7 @@ pub const Elapsed = struct {
 
 /// The built-in tools by name, as a title. A server's tools keep theirs.
 fn title(name: []const u8) []const u8 {
-    for ([_][2][]const u8{ .{ "bash", "Bash" }, .{ "read", "Read" }, .{ "edit", "Edit" }, .{ "write", "Write" }, .{ "trim", "Trim" } }) |t| {
+    for ([_][2][]const u8{ .{ "bash", "Bash" }, .{ "read", "Read" }, .{ "edit", "Edit" }, .{ "write", "Write" } }) |t| {
         if (std.mem.eql(u8, name, t[0])) return t[1];
     }
     return name;

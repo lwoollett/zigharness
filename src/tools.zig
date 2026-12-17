@@ -63,16 +63,6 @@ pub const edit_schema =
     \\{"type":"object","properties":{"path":{"type":"string","description":"File to edit."},"oldText":{"type":"string","description":"The text to replace, exactly as it is in the file, without line numbers. Must occur once."},"newText":{"type":"string","description":"What to put in its place. Empty deletes it."}},"required":["path","oldText","newText"]}
 ++ "";
 
-pub const trim_schema =
-    \\{"type":"object","properties":{"keep_last":{"type":"integer","description":"Keep only the last N turns of conversation in context (a turn is a user message and all the work on it; 1 keeps only the current one); everything older is dropped from view (the full history stays on disk and resumes)."},"note":{"type":"string","description":"Short summary of what the dropped turns established — shown as a note so the facts survive the cut."}},"required":["keep_last"]}
-++ "";
-
-/// For the agent loop, which runs `trim` itself.
-pub const TrimArgs = struct {
-    keep_last: i64,
-    note: []const u8 = "",
-};
-
 pub const write_schema =
     \\{"type":"object","properties":{"path":{"type":"string","description":"File to create or overwrite."},"content":{"type":"string","description":"Full file content."}},"required":["path","content"]}
 ++ "";

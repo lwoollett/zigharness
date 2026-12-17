@@ -850,19 +850,19 @@ test "Picker: prefix filter (case-insensitive), ↑/↓ wrap, dismiss stays unti
     try testing.expectEqualStrings("new", p.selected().?.name);
 
     try p.filter(a, "s");
-    try testing.expectEqual(@as(usize, 3), p.matches.items.len); // stop, skills, skill
+    try testing.expectEqual(@as(usize, 3), p.matches.items.len); // stop, skill, skills
+    p.down();
+    try testing.expectEqualStrings("skill", p.selected().?.name);
     p.down();
     try testing.expectEqualStrings("skills", p.selected().?.name);
     p.down();
-    try testing.expectEqualStrings("skill", p.selected().?.name);
-    p.down();
     try testing.expectEqualStrings("stop", p.selected().?.name); // wraps
     p.up();
-    try testing.expectEqualStrings("skill", p.selected().?.name);
+    try testing.expectEqualStrings("skills", p.selected().?.name);
 
     // Narrowing the text keeps the highlight on the entry still matched.
     try p.filter(a, "sk");
-    try testing.expectEqualStrings("skill", p.selected().?.name);
+    try testing.expectEqualStrings("skills", p.selected().?.name);
     try p.filter(a, "skillx");
     try testing.expect(!p.open);
 
@@ -879,7 +879,7 @@ test "Picker: prefix filter (case-insensitive), ↑/↓ wrap, dismiss stays unti
     try testing.expect(p.open);
     try p.filter(a, "co");
     try testing.expect(p.open);
-    try testing.expectEqual(@as(usize, 2), p.matches.items.len); // cost, conventions
+    try testing.expectEqual(@as(usize, 3), p.matches.items.len); // compact, cost, conventions
     // A match out of range closes too.
     try p.filter(a, "resume 7");
     try testing.expect(!p.open);
@@ -908,9 +908,9 @@ test "gauge: how full the window is, bold past 75% and red past 90%; compact cou
         .{ 64_000, 128_000, "<amber>◑ 64k/128k (50%)<r>" },
         .{ 100_000, 128_000, "<b><amber>◕ 100k/128k (78%)<r>" },
         .{ 120_000, 128_000, "<b><red>● 120k/128k (93%)<r>" },
-        // Over the window: no more than 100%. No window: no divide by zero.
+        // Over the window: no more than 100%. No window known: what is used.
         .{ 200_000, 128_000, "<b><red>● 200k/128k (100%)<r>" },
-        .{ 5, 0, "<amber>○ 5/0 (0%)<r>" },
+        .{ 5, 0, "<amber>○ 5<r>" },
     }) |c| {
         var aw: std.Io.Writer.Allocating = .init(a);
         try tui.gauge(&aw.writer, style, c[0], c[1]);
@@ -1771,217 +1771,301 @@ fn group(alloc: std.mem.Allocator, n: usize, bytes: usize) ![]model.Message {
     return alloc.dupe(model.Message, &.{ .{ .role = .user, .content = u }, .{ .role = .assistant, .content = as } });
 }
 
-test "evictOldest drops turn groups, keeps the current turn, and counts" {
-    var arena = testArena();
-    defer arena.deinit();
-    const a = arena.allocator();
-    var budget = agent.ContextBudget{};
-    var transcript: []model.Message = &.{};
-    for (0..3) |n| transcript = try std.mem.concat(a, model.Message, &.{ transcript, try group(a, n, 10) });
-
-    try testing.expect(try agent.evictOldest(a, &transcript, &budget));
-    try testing.expectEqual(@as(usize, 5), transcript.len);
-    try testing.expect(std.mem.startsWith(u8, transcript[0].content, agent.omitted_prefix));
-    try testing.expect(std.mem.startsWith(u8, transcript[1].content, "u1 "));
-    try testing.expectEqual(@as(usize, 1), budget.omitted);
-    try testing.expect(try agent.evictOldest(a, &transcript, &budget));
-    try testing.expectEqual(@as(usize, 3), transcript.len);
-    try testing.expect(std.mem.startsWith(u8, transcript[1].content, "u2 "));
-    try testing.expectEqual(@as(usize, 2), budget.omitted);
-    try testing.expect(!try agent.evictOldest(a, &transcript, &budget));
+fn contentReply(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const chunk_json = .{ .choices = .{.{ .index = 0, .delta = .{ .content = text }, .finish_reason = "stop" }} };
+    return std.fmt.allocPrint(a, "data: {f}\n\ndata: [DONE]\n\n", .{std.json.fmt(chunk_json, .{})});
 }
 
-test "trimToFit evicts only above 75% of the window and stops at 50%" {
-    var arena = testArena();
-    defer arena.deinit();
-    const a = arena.allocator();
-    var budget = agent.ContextBudget{ .context_tokens = 1000, .trim_mode = .threshold };
-    var small: []model.Message = try group(a, 0, 10);
-    try testing.expectEqual(@as(usize, 0), try agent.trimToFit(a, &small, &budget, 0));
+const too_long = MockLlm.Canned{ .status = "400 Bad Request", .body = "{\"error\":{\"message\":\"This model's maximum context length is 1000 tokens\",\"code\":\"context_length_exceeded\"}}" };
 
-    var big: []model.Message = &.{};
-    for (0..4) |n| big = try std.mem.concat(a, model.Message, &.{ big, try group(a, n, 1000) });
-    // Four groups of ~516 tokens; evict until the estimate is under 500,
-    // which leaves only the current turn (the note plus group 3).
-    const dropped = try agent.trimToFit(a, &big, &budget, 0);
-    try testing.expectEqual(@as(usize, 3), dropped);
-    try testing.expectEqual(@as(usize, 3), big.len);
-    try testing.expect(std.mem.startsWith(u8, big[0].content, agent.omitted_prefix));
-    try testing.expect(std.mem.startsWith(u8, big[1].content, "u3 "));
+test "the limit leaves room above it; an unknown window has none; a small conversation is left alone" {
+    var b = agent.ContextBudget{ .context_tokens = 1_000_000 };
+    try testing.expectEqual(@as(usize, 900_000), b.limit());
+    b.context_tokens = 128_000;
+    try testing.expectEqual(@as(usize, 112_000), b.limit());
+    b.context_tokens = 1000;
+    try testing.expectEqual(@as(usize, 750), b.limit());
+    const long: [3200]u8 = @splat('x');
+    const msgs = [_]model.Message{.{ .role = .user, .content = &long }};
+    try testing.expect(b.full(&msgs, 0));
+    try testing.expect(!b.full(&.{.{ .role = .user, .content = "hi" }}, 5000));
+    b.context_tokens = 0;
+    try testing.expect(!b.full(&msgs, 0));
 }
 
-test "trimToFit last_resort trims only when the request would not fit" {
+/// A turn over a mock, for what happens when the conversation is too long.
+const LongTurn = struct {
+    mock: MockLlm,
+    thread: std.Thread = undefined,
+    tdb: TestDb,
+    st: store_mod.Store = undefined,
+    sink: RecordingSink = .{},
+    budget: agent.ContextBudget = .{},
+    transcript: []model.Message = &.{},
+    serial: u64 = 0,
+
+    fn start(self: *LongTurn, a: std.mem.Allocator, script: []const MockLlm.Canned) !void {
+        self.* = .{ .mock = try MockLlm.start(testing.io), .tdb = try TestDb.init() };
+        self.mock.reply = .scripted;
+        self.mock.script = script;
+        self.thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &self.mock, testing.io });
+        self.st = try store_mod.Store.open(testing.allocator, self.tdb.path);
+        self.serial = try self.st.createSession("/tmp/project", "m", 1000);
+        self.transcript = try std.mem.concat(a, model.Message, &.{ try group(a, 0, 1500), try group(a, 1, 1500) });
+        // As if from turns before this one.
+        _ = try self.st.appendTurn(self.serial, try agent.serializeMessages(a, self.transcript), 1);
+    }
+
+    fn turn(self: *LongTurn, a: std.mem.Allocator) !agent.Turn {
+        return .{
+            .alloc = a,
+            .io = testing.io,
+            .cfg = .{ .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{self.mock.port}), .api_key = "k", .model = "m" },
+            .store = &self.st,
+            .session_serial = self.serial,
+            .transcript = &self.transcript,
+            .prompt = "the task",
+            .budget = &self.budget,
+            .tools_ctx = .{ .alloc = a, .io = testing.io, .cwd = "." },
+            .sink = .{ .ctx = &self.sink, .emit = RecordingSink.emit },
+        };
+    }
+
+    fn compacted(self: *LongTurn) usize {
+        var n: usize = 0;
+        for (self.sink.events.items) |ev| n += @intFromBool(ev == .compacted);
+        return n;
+    }
+
+    fn deinit(self: *LongTurn) void {
+        self.mock.shutdown(testing.io);
+        self.thread.join();
+        self.mock.server.deinit(testing.io);
+        self.st.close();
+        self.tdb.deinit();
+    }
+};
+
+test "handoff: a full window becomes a note, the turn goes on from it, and so does resume" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
-    var budget = agent.ContextBudget{ .context_tokens = 1000, .trim_mode = .last_resort };
-    var big: []model.Message = &.{};
-    for (0..8) |n| big = try std.mem.concat(a, model.Message, &.{ big, try group(a, n, 300) });
-    // ~8 groups ≈ 3k tokens, well over the 1000 window: last_resort
-    // trims down until it fits (the same 50% stop rule keeps a margin).
-    const dropped = try agent.trimToFit(a, &big, &budget, 0);
-    try testing.expect(dropped > 0);
-    try testing.expect(budget.estimate(big) + budget.overhead <= 1600); // margin from the 50% stop
+    var lt: LongTurn = undefined;
+    try lt.start(a, &.{.{ .body = try contentReply(a, "## Goal\nport is 8443") }});
+    defer lt.deinit();
+    lt.budget.context_tokens = 1800;
+    try agent.runTurn(try lt.turn(a));
+    try testing.expectEqual(@as(usize, 1), lt.compacted());
+    try testing.expectEqual(@as(usize, 1), lt.budget.compactions);
+    try testing.expectEqual(@as(usize, 2), lt.mock.requests.load(.acquire));
+    {
+        lt.mock.body_mutex.lock();
+        defer lt.mock.body_mutex.unlock();
+        const body = lt.mock.last_body.items;
+        try testing.expect(std.mem.indexOf(u8, body, "port is 8443") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "word for word:\\n\\nthe task") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "u1 xxx") == null);
+    }
+    // The note and the reply.
+    try testing.expectEqual(@as(usize, 2), lt.transcript.len);
+    try testing.expectEqualStrings("the end", lt.transcript[1].content);
+    // The store has it all; the model goes on from the note.
+    const loaded = (try lt.st.loadTranscript(a, lt.serial)).?;
+    try testing.expectEqual(@as(usize, 4 + 1 + 2), loaded.messages.len);
+    try testing.expectEqualStrings("the task", loaded.messages[4].content);
+    const seen = agent.sinceHandoff(loaded.messages);
+    try testing.expectEqual(@as(usize, 2), seen.len);
+    try testing.expect(std.mem.startsWith(u8, seen[0].content, agent.handoff_prefix));
 }
 
-test "trimTranscript counts turns, and its notes outlast later trims and evictions" {
+test "handoff: a refusal teaches the window; a conversation too long even for the note goes as text, cut" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
-    var budget = agent.ContextBudget{ .context_tokens = 100_000 };
-    var transcript: []model.Message = &.{};
-    for (0..5) |n| transcript = try std.mem.concat(a, model.Message, &.{ transcript, try group(a, n, 50) });
-
-    // Dropping u0..a2 is three turns; their six messages were reported.
-    const report = try agent.trimTranscript(&transcript, &budget, a, 2, "the flag is --fast; port is 8443");
-    try testing.expect(std.mem.startsWith(u8, report, "trimmed 3 turn(s); "));
-    try testing.expectEqual(@as(usize, 3), budget.omitted);
-    try testing.expectEqual(@as(usize, 1 + 4), transcript.len);
-    try testing.expect(std.mem.startsWith(u8, transcript[0].content, agent.omitted_prefix ++ " 3 turns "));
-    try testing.expect(std.mem.endsWith(u8, transcript[0].content, "\nYour notes on them:\n- the flag is --fast; port is 8443"));
-    try testing.expect(std.mem.startsWith(u8, transcript[1].content, "u3 "));
-
-    // keep_last covering everything is a no-op; the head is not a turn.
-    const report2 = try agent.trimTranscript(&transcript, &budget, a, 2, "");
-    try testing.expect(std.mem.indexOf(u8, report2, "nothing older") != null);
-
-    // A second trim erased the first one's note, and an eviction both.
-    _ = try agent.trimTranscript(&transcript, &budget, a, 1, "the tests pass");
-    const both = "\nYour notes on them:\n- the flag is --fast; port is 8443\n- the tests pass";
-    try testing.expect(std.mem.startsWith(u8, transcript[0].content, agent.omitted_prefix ++ " 4 turns "));
-    try testing.expect(std.mem.endsWith(u8, transcript[0].content, both));
-    transcript = try std.mem.concat(a, model.Message, &.{ transcript, try group(a, 5, 50) });
-    try testing.expect(try agent.evictOldest(a, &transcript, &budget));
-    try testing.expect(std.mem.startsWith(u8, transcript[0].content, agent.omitted_prefix ++ " 5 turns "));
-    try testing.expect(std.mem.endsWith(u8, transcript[0].content, both));
-    try testing.expect(std.mem.startsWith(u8, transcript[1].content, "u5 "));
+    var lt: LongTurn = undefined;
+    try lt.start(a, &.{ too_long, too_long, .{ .body = try contentReply(a, "the note") } });
+    defer lt.deinit();
+    try agent.runTurn(try lt.turn(a));
+    try testing.expectEqual(@as(usize, 4), lt.mock.requests.load(.acquire));
+    try testing.expect(lt.budget.context_tokens > 0);
+    try testing.expectEqual(@as(usize, 1), lt.compacted());
+    for (lt.sink.events.items) |ev| try testing.expect(ev != .failed);
+    try testing.expectEqualStrings("the end", lt.transcript[lt.transcript.len - 1].content);
 }
 
-test "trimTranscript never cuts into the turn in progress, not even at a /btw note" {
+test "handoff: no note, and the turn still goes ahead if it fits, else says why it ends" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
-    var budget = agent.ContextBudget{};
-    const old = try group(a, 0, 10);
-    const current = [_]model.Message{
-        .{ .role = .user, .content = "the task" },
-        .{ .role = .assistant, .content = "", .tool_calls_json = "[]" },
-        .{ .role = .tool, .content = "a result" },
-        .{ .role = .user, .content = "a note" },
-        .{ .role = .user, .content = "another" },
-        .{ .role = .assistant, .content = "", .tool_calls_json = "[]" },
-    };
-    // As a turn of its own, the note would take the task with it.
-    for ([_]usize{ 0, 1 }) |keep_last| {
-        var transcript: []model.Message = try std.mem.concat(a, model.Message, &.{ old, &current });
-        _ = try agent.trimTranscript(&transcript, &budget, a, keep_last, "");
-        try testing.expectEqual(1 + current.len, transcript.len);
-        try testing.expectEqualStrings("the task", transcript[1].content);
+    const broken = MockLlm.Canned{ .status = "400 Bad Request", .body = "{\"error\":{\"message\":\"no such luck\"}}" };
+    {
+        var lt: LongTurn = undefined;
+        try lt.start(a, &.{broken});
+        defer lt.deinit();
+        lt.budget.context_tokens = 1800;
+        try agent.runTurn(try lt.turn(a));
+        try testing.expectEqual(@as(usize, 0), lt.compacted());
+        try testing.expectEqualStrings("the end", lt.transcript[lt.transcript.len - 1].content);
+        var told = false;
+        for (lt.sink.events.items) |ev| if (ev == .not_compacted) {
+            told = std.mem.indexOf(u8, ev.not_compacted, "no such luck") != null;
+        };
+        try testing.expect(told);
+    }
+    {
+        var lt: LongTurn = undefined;
+        try lt.start(a, &.{ too_long, broken });
+        defer lt.deinit();
+        try testing.expectError(error.ContextLengthExceeded, agent.runTurn(try lt.turn(a)));
+        try testing.expectEqualStrings("the conversation no longer fits the model's context window", lt.sink.events.items[lt.sink.events.items.len - 1].failed);
+        // The prompt was kept.
+        const loaded = (try lt.st.loadTranscript(a, lt.serial)).?;
+        try testing.expectEqualStrings("the task", loaded.messages[4].content);
+        try testing.expectEqual(@as(usize, 5), loaded.messages.len);
     }
 }
 
-test "trim: the model is offered it, and a call drops the older turns from the next request" {
+test "handoff: interrupted, the conversation is as it was; /compact does it on demand, with a focus" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var lt: LongTurn = undefined;
+    // Twice: the interrupted request may or may not have gone out.
+    const note = MockLlm.Canned{ .body = try contentReply(a, "the note") };
+    try lt.start(a, &.{ note, note });
+    defer lt.deinit();
+    var flag = std.atomic.Value(bool).init(true);
+    var t = try lt.turn(a);
+    t.interrupt = &flag;
+    try agent.compact(t, "");
+    try testing.expectEqual(@as(usize, 4), lt.transcript.len);
+    try testing.expect(lt.sink.events.items[lt.sink.events.items.len - 1] == .interrupted);
+    flag.store(false, .release);
+    try agent.compact(t, "the port");
+    try testing.expectEqual(@as(usize, 1), lt.transcript.len);
+    try testing.expectEqualStrings(agent.handoff_prefix ++ "\n\nthe note", lt.transcript[0].content);
+    lt.mock.body_mutex.lock();
+    defer lt.mock.body_mutex.unlock();
+    try testing.expect(std.mem.indexOf(u8, lt.mock.last_body.items, "above all: the port") != null);
+    try testing.expect(std.mem.indexOf(u8, lt.mock.last_body.items, "u1 xxx") != null);
+}
+
+test "providers.yaml: a run uses its first model, the .env beside it, and --default; a bad file is said" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
     const io = testing.io;
     var mock = try MockLlm.start(io);
-    mock.reply = .scripted;
-    mock.script = &.{.{ .body =
-        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"trim","arguments":"{\"note\":\"no keep_last\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"trim","arguments":"{\"keep_last\":1,\"note\":\"port is 8443\"}"}}]},"finish_reason":"tool_calls"}]}
-        \\
-        \\data: [DONE]
-        \\
-        \\
-    }};
     defer mock.server.deinit(io);
+    mock.reply = .scripted;
     const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
     defer {
         mock.shutdown(io);
         server_thread.join();
     }
-    var tdb = try TestDb.init();
-    defer tdb.deinit();
-    var st = try store_mod.Store.open(testing.allocator, tdb.path);
-    defer st.close();
-    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port});
-
-    // The tool was never offered: nothing set the hook it waited for.
-    var budget = agent.ContextBudget{};
-    var sink = RecordingSink{};
-    var transcript: []model.Message = try std.mem.concat(a, model.Message, &.{ try group(a, 0, 10), try group(a, 1, 10) });
-    try agent.runTurn(.{
-        .alloc = a,
-        .io = io,
-        .cfg = .{ .base_url = base_url, .api_key = "k", .model = "m" },
-        .store = &st,
-        .session_serial = try st.createSession("/tmp/project", "m", 1000),
-        .transcript = &transcript,
-        .prompt = "the task",
-        .budget = &budget,
-        .tools_ctx = .{ .alloc = a, .io = io, .cwd = "." },
-        .sink = .{ .ctx = &sink, .emit = RecordingSink.emit },
-    });
-    try testing.expectEqual(@as(usize, 2), budget.omitted);
-    // A UI hears how many tokens are in use before each call and after it:
-    // the budget is not its to read while the turn runs.
-    var heard: std.ArrayList([2]usize) = .empty;
-    for (sink.events.items) |ev| if (ev == .meter) try heard.append(a, .{ ev.meter.calls, ev.meter.omitted });
-    try testing.expectEqualSlices([2]usize, &.{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 2 }, .{ 2, 2 } }, heard.items);
-    {
-        mock.body_mutex.lock();
-        defer mock.body_mutex.unlock();
-        const body = mock.last_body.items;
-        try testing.expect(std.mem.indexOf(u8, body, "\"name\":\"trim\",\"description\"") != null);
-        try testing.expect(std.mem.indexOf(u8, body, "the task") != null);
-        try testing.expect(std.mem.indexOf(u8, body, "port is 8443") != null);
-        try testing.expect(std.mem.indexOf(u8, body, "u1 xxx") == null);
-        // Without keep_last it is an error that says so, not a guess.
-        try testing.expect(std.mem.indexOf(u8, body, "required field(s) absent: keep_last") != null);
-        mock.last_body.clearRetainingCapacity();
-    }
-    // The app offers it too, not only a turn put together by a test.
-    const home = try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), std.fs.path.dirname(tdb.path) orelse "." });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, ".agents");
+    try tmp.dir.createDirPath(io, ".zigharness");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".agents/providers.yaml", .data = try std.fmt.allocPrint(a, "away:\n  api_base: http://127.0.0.1:1\n  api_key: ${{NOT_SET}}\n  models: [x]\nhere:\n  api_base: http://127.0.0.1:{d}\n  api_key: ${{HERE_KEY}}\n  models:\n    - one: 5000\n    - two\n", .{mock.port}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".agents/.env", .data = "HERE_KEY=k\n" });
     var env = procMap(a);
     try env.put("HOME", home);
-    try env.put("ZIGHARNESS_BASE_URL", base_url);
-    try env.put("ZIGHARNESS_API_KEY", "k");
-    try env.put("ZIGHARNESS_MODEL", "m");
-    const run = try std.process.run(a, io, .{ .argv = &.{ try harnessBin(a), "run", "hi" }, .environ_map = &env });
-    try testing.expect(run.term.success());
-    mock.body_mutex.lock();
-    defer mock.body_mutex.unlock();
-    try testing.expect(std.mem.indexOf(u8, mock.last_body.items, "\"name\":\"trim\",\"description\"") != null);
+    try env.put("PATH", "/usr/bin:/bin");
+    const argv = [_][]const u8{ try harnessBin(a), "run", "hi" };
+    const Try = struct {
+        fn model(al: std.mem.Allocator, m: *MockLlm, args: []const []const u8, cwd: []const u8, e: *std.process.Environ.Map) ![]const u8 {
+            const r = try std.process.run(al, testing.io, .{ .argv = args, .cwd = .{ .path = cwd }, .environ_map = e });
+            if (!r.term.success()) return error.RunFailed;
+            m.body_mutex.lock();
+            defer m.body_mutex.unlock();
+            const at = std.mem.indexOf(u8, m.last_body.items, "\"model\":\"").? + 9;
+            return al.dupe(u8, m.last_body.items[at..std.mem.indexOfScalarPos(u8, m.last_body.items, at, '"').?]);
+        }
+    };
+    try testing.expectEqualStrings("one", try Try.model(a, &mock, &argv, home, &env));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zigharness/model", .data = "here/two\n" });
+    try testing.expectEqualStrings("two", try Try.model(a, &mock, &argv, home, &env));
+    // The session keeps the one it had.
+    try testing.expectEqualStrings("one", try Try.model(a, &mock, &.{ argv[0], "resume", "2", "go on" }, home, &env));
+    try env.put("ZIGHARNESS_MODEL", "here/three");
+    try testing.expectEqualStrings("three", try Try.model(a, &mock, &argv, home, &env));
+
+    try env.put("ZIGHARNESS_MODEL", "x");
+    const locked = try std.process.run(a, io, .{ .argv = &argv, .cwd = .{ .path = home }, .environ_map = &env });
+    try testing.expect(!locked.term.success());
+    try testing.expect(std.mem.indexOf(u8, locked.stderr, "provider away needs NOT_SET, which is not set") != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".agents/providers.yaml", .data = "here:\n  api_key: abcdefgh\n" });
+    const bad = try std.process.run(a, io, .{ .argv = &argv, .cwd = .{ .path = home }, .environ_map = &env });
+    try testing.expect(std.mem.indexOf(u8, bad.stderr, "providers.yaml was not read: line 2: api_key names a variable") != null);
+    try testing.expect(std.mem.indexOf(u8, bad.stderr, "abcdefgh") == null);
 }
 
-test "systemPromptMetered carries the meter; bare systemPrompt does not" {
+test "menu of arguments: anywhere in the name, an exact one first, the one in use to start with" {
+    const alloc = testing.allocator;
+    var p = tui.Picker{};
+    defer p.deinit(alloc);
+    const items = [_]tui.Slash{ .{ .name = "z/m-flash", .hint = "" }, .{ .name = "z/m", .hint = "" }, .{ .name = "120", .hint = "" }, .{ .name = "12", .hint = "" } };
+    p.offer(&items, true, 1);
+    try p.filter(alloc, "");
+    try testing.expectEqualStrings("z/m", p.selected().?.name);
+    try p.filter(alloc, "fla");
+    try testing.expectEqualStrings("z/m-flash", p.selected().?.name);
+    try p.filter(alloc, "m");
+    try testing.expectEqualStrings("z/m", p.selected().?.name);
+    try p.filter(alloc, "12");
+    try testing.expectEqualStrings("12", p.selected().?.name);
+    try p.filter(alloc, "nope");
+    try testing.expect(p.selected() == null);
+    p.offer(&tui.slash_commands, false, 0);
+    try p.filter(alloc, "mod");
+    try testing.expectEqualStrings("model", p.selected().?.name);
+}
+
+test "run --system, --tools: its own prompt, the rules of care kept; a tool it was not given does not run" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
     const io = testing.io;
-    const plain = try agent.systemPrompt(a, io, "/tmp", null, &.{});
-    try testing.expect(std.mem.indexOf(u8, plain, "Session meter") == null);
-    const metered = try agent.systemPromptMetered(a, io, "/tmp", null, &.{}, "context ≈ 900 of 1000 tokens · 7 model calls · 2 turns omitted from view");
-    try testing.expect(std.mem.indexOf(u8, metered, "## Session meter") != null);
-    try testing.expect(std.mem.indexOf(u8, metered, "900 of 1000") != null);
-    // Last, so that all before it is the same from call to call.
-    try testing.expect(std.mem.startsWith(u8, metered, plain));
-}
+    var mock = try MockLlm.start(io);
+    defer mock.server.deinit(io);
+    mock.reply = .scripted;
+    mock.script = &.{.{ .body = try MockLlm.toolCall(a, "bash", .{ .command = "touch ran" }) }};
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "who.md", .data = "You are a careful reader.\n" });
+    var env = procMap(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("ZIGHARNESS_BASE_URL", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    try env.put("ZIGHARNESS_API_KEY", "k");
+    const bin = try harnessBin(a);
+    const r = try std.process.run(a, io, .{ .argv = &.{ bin, "run", "--json", "--system", "who.md", "--tools", "read, x__*", "hi" }, .cwd = .{ .path = home }, .environ_map = &env });
+    try testing.expect(r.term.success());
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "ran", .{}));
+    {
+        mock.body_mutex.lock();
+        defer mock.body_mutex.unlock();
+        const sent = mock.last_body.items;
+        try testing.expect(std.mem.indexOf(u8, sent, "\"content\":\"You are a careful reader.\\n") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "You are zigharness") == null);
+        try testing.expect(std.mem.indexOf(u8, sent, "## Care") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "bash is not one of your tools.") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"read\",\"description\"") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"bash\",\"description\"") == null);
+    }
+    const who = agent.Persona{ .tools = &.{"x__*"} };
+    try testing.expect(who.allows("x__y") and !who.allows("xx__y") and !who.allows("read"));
 
-test "the meter the model reads holds still while the context grows a little" {
-    var arena = testArena();
-    defer arena.deinit();
-    const a = arena.allocator();
-    const long: [400]u8 = @splat('a');
-    const msgs = [_]model.Message{ .{ .role = .user, .content = &long }, .{ .role = .assistant, .content = long[0..40] } };
-    var b = agent.ContextBudget{ .context_tokens = 10_000 };
-    const first = try b.pace(a, msgs[0..1]);
-    b.calls += 1;
-    try testing.expectEqualStrings(first, try b.pace(a, &msgs));
-    try testing.expectEqualStrings("Under 10% of your 10000-token context is used.", first);
-    b.context_tokens = 200;
-    b.omitted = 2;
-    try testing.expect(std.mem.endsWith(u8, try b.pace(a, &msgs), "0% of your 200-token context is used. 2 earlier turns are no longer in view."));
+    for ([_][]const []const u8{ &.{ bin, "run", "--system", "none.md", "hi" }, &.{ bin, "run", "--nope", "hi" }, &.{ bin, "run", "--tools", "hi" } }) |argv|
+        try testing.expect(!(try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = home }, .environ_map = &env })).term.success());
 }
 
 // ---- tools.zig: bash under interrupt and timeout
@@ -2466,7 +2550,7 @@ test "McpServers.defs returns only the servers' tools, never the built-ins" {
     const d = try servers.defs(a);
     try testing.expectEqual(@as(usize, 2), d.len);
     for (d) |t| {
-        for ([_][]const u8{ "read", "bash", "edit", "write", "trim" }) |builtin| {
+        for ([_][]const u8{ "read", "bash", "edit", "write" }) |builtin| {
             try testing.expect(!std.mem.eql(u8, t.name, builtin));
         }
     }
@@ -2718,12 +2802,21 @@ const PtyTui = struct {
         return spawnExt(a, io, base_url, row, col, null);
     }
 
-    /// With the extension in `ext_dir` (absolute) loaded.
     fn spawnExt(a: std.mem.Allocator, io: std.Io, base_url: []const u8, row: u16, col: u16, ext_dir: ?[]const u8) !PtyTui {
+        return spawnWith(a, io, base_url, row, col, ext_dir, null);
+    }
+
+    /// With the extension in `ext_dir` (absolute) loaded, and with a
+    /// providers.yaml.
+    fn spawnWith(a: std.mem.Allocator, io: std.Io, base_url: []const u8, row: u16, col: u16, ext_dir: ?[]const u8, yaml: ?[]const u8) !PtyTui {
         const bin = try harnessBin(a);
         var home = std.testing.tmpDir(.{});
         errdefer home.cleanup();
         const home_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{home.sub_path});
+        if (yaml) |y| {
+            try home.dir.createDirPath(io, ".agents");
+            try home.dir.writeFile(io, .{ .sub_path = ".agents/providers.yaml", .data = y });
+        }
 
         var master: c_int = undefined;
         var slave: c_int = undefined;
@@ -2737,12 +2830,14 @@ const PtyTui = struct {
         const tty = std.Io.File{ .handle = slave, .flags = .{ .nonblocking = false } };
 
         var env = procMap(a);
-        try env.put("HOME", home_path);
+        // Seen from the child, which runs there.
+        try env.put("HOME", if (yaml != null) try home.dir.realPathFileAlloc(io, ".", a) else home_path);
         try env.put("PATH", "/usr/bin:/bin");
         try env.put("NO_COLOR", "1");
         try env.put("ZIGHARNESS_BASE_URL", base_url);
         try env.put("ZIGHARNESS_API_KEY", "k");
         try env.put("ZIGHARNESS_MODEL", "m");
+        try env.put("ZIGHARNESS_CONTEXT_TOKENS", "128000");
         if (ext_dir) |d| try env.put("ZIGHARNESS_EXTENSIONS", d);
 
         const child = try std.process.spawn(io, .{
@@ -3260,8 +3355,8 @@ test "tui: the footer shows what is used; / opens the slash menu, ↓ moves in p
     try tui_pty.send("\x1b[A");
     _ = try tui_pty.expectPos(a, after_esc, "● new ", 20);
 
-    // Typing filters: `/co` leaves cost and conventions, cost on top.
-    try tui_pty.send("co");
+    // Typing filters: `/cos` leaves cost.
+    try tui_pty.send("cos");
     try tui_pty.expect(a, "● cost ", 20);
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items[after_esc..], "● conventions") == null);
     // tab completes the highlighted name and closes the menu.
@@ -3280,7 +3375,7 @@ test "tui: the footer shows what is used; / opens the slash menu, ↓ moves in p
     try tui_pty.expect(a, " created", 40); // a fresh session (the startup one is #1)
     try tui_pty.expectQuiet(a, 400);
     try tui_pty.send("/li\r");
-    try tui_pty.expect(a, "  0 turns  ", 40); // the one session, listed
+    try tui_pty.expect(a, " · 0 turns · ", 40); // the one session, listed
     try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "unknown command") == null);
     try tui_pty.expectQuiet(a, 400);
 
@@ -4190,8 +4285,7 @@ test "tui: every frame of a long reply is whole, at the bottom margin included; 
         try tui_pty.expect(a, try std.fmt.allocPrint(a, "❯ {s}", .{"abcde"[0..n]}), 20);
         try tui_pty.expect(a, try std.fmt.allocPrint(a, "r {d:0>2}", .{n * 6}), 100);
     }
-    // Cleared again before the turn ends: backspace edits the type-ahead
-    // while one runs (ctrl-u is not bound there).
+    // Cleared again before the turn ends.
     try tui_pty.send("\x7f\x7f\x7f\x7f\x7f");
     try tui_pty.expect(a, "r 41", 200);
     try tui_pty.expectQuiet(a, 400);
@@ -4320,7 +4414,7 @@ test "tui: a low window keeps the prompt in sight, the menu too; a new size is d
     try tui_pty.finish(a, io);
 }
 
-test "tui: the prompt is whole while the model reasons, and after a trim" {
+test "tui: the prompt is whole while the model reasons, and after a handoff" {
     var arena = testArena();
     defer arena.deinit();
     const a = arena.allocator();
@@ -4359,12 +4453,12 @@ test "tui: the prompt is whole while the model reasons, and after a trim" {
     try testing.expect(y > last);
     try tui_pty.expectQuiet(a, 400);
 
-    // Seen live: once older turns had been dropped to fit, the prompt and
-    // the footer were gone until the reply began.
-    mock.script = &.{ .{ .body = "" }, .{ .status = "400 Bad Request", .body = "{\"error\":{\"message\":\"This model's maximum context length is 8192 tokens\"}}" } };
+    // Seen live: once the conversation had been shortened to fit, the
+    // prompt and the footer were gone until the reply began.
+    mock.script = &.{ .{ .body = "" }, too_long, .{ .body = try contentReply(a, "the note") } };
     mock.reply = .scripted;
     try tui_pty.send("\x15more\r");
-    seen = try tui_pty.screen(a, from, "[context] omitted 1 earlier turn(s)", 100);
+    seen = try tui_pty.screen(a, from, "↻ context handed off: ", 100);
     _ = try seen.promptRow(a);
     _ = try tui_pty.expectPos(a, from, "the end", 100);
     try tui_pty.expectQuiet(a, 400);
@@ -4579,7 +4673,8 @@ test "tui: a failed render waits for the agent thread before returning" {
         .session_alloc = a,
         .ui_alloc = ui_arena.allocator(),
         .io = io,
-        .cfg = .{ .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}), .api_key = "k", .model = "test-model" },
+        .cfg = .{},
+        .choice = .{ .label = "m", .model = "m", .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}), .api_key = "k" },
         .store = &st,
         .environ = &env,
     });
@@ -4646,3 +4741,65 @@ test "Shared.ownStatus copies stack-backed status slices; the queued event keeps
 // v5
 // v6
 // diag
+
+test "tui: /model offers what there is and switches; --default keeps it; editing keys work while a turn runs" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    mock.reply = .scripted;
+    mock.script = &.{.{ .body = try MockLlm.toolCall(a, "bash", .{ .command = "sleep 1.5; echo slept" }) }};
+    defer mock.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port});
+    var tui_pty = try PtyTui.spawnWith(a, io, url, 24, 80, null, try std.fmt.allocPrint(a, "here:\n  api_base: {s}\n  models: [alpha, beta: 64000]\n", .{url}));
+    defer tui_pty.abort(io);
+
+    // The name is found by any part of it; enter switches at once.
+    try tui_pty.send("/model ");
+    _ = try tui_pty.expectPos(a, 0, "here/alpha", 40);
+    var from = tui_pty.out.items.len;
+    try tui_pty.send("bet");
+    _ = try tui_pty.expectPos(a, from, "● here/beta", 40);
+    try tui_pty.send("\r");
+    _ = try tui_pty.expectPos(a, from, "model here/beta\r\n", 40);
+    from = tui_pty.out.items.len;
+    try tui_pty.send("/model here/beta nonsense\r");
+    _ = try tui_pty.expectPos(a, from, "usage: /model", 40);
+    from = tui_pty.out.items.len;
+    try tui_pty.send("/model --default\r");
+    _ = try tui_pty.expectPos(a, from, "also for new sessions", 40);
+    const kept = try tui_pty.home.dir.readFileAlloc(io, ".zigharness/model", a, .limited(100));
+    try testing.expectEqualStrings("here/beta\n", kept);
+
+    // Type-ahead is edited like any other line: start, "X", end, a word off.
+    from = tui_pty.out.items.len;
+    try tui_pty.send("go\r");
+    _ = try tui_pty.expectPos(a, from, "Running bash", 60);
+    from = tui_pty.out.items.len;
+    try tui_pty.send("one two\x01X\x05 three\x17end");
+    _ = try tui_pty.expectPos(a, from, "❯ Xone two end", 40);
+    // And the model can be changed for the turn after this one.
+    try tui_pty.send("\x15/model m\r");
+    _ = try tui_pty.expectPos(a, from, "from the next turn on", 40);
+    _ = try tui_pty.expectPos(a, from, "the end", 100);
+    {
+        mock.body_mutex.lock();
+        defer mock.body_mutex.unlock();
+        try testing.expect(std.mem.indexOf(u8, mock.last_body.items, "\"model\":\"beta\"") != null);
+    }
+    from = tui_pty.out.items.len;
+    try tui_pty.send("again\r");
+    _ = try tui_pty.expectPos(a, from, "the end", 100);
+    {
+        mock.body_mutex.lock();
+        defer mock.body_mutex.unlock();
+        try testing.expect(std.mem.indexOf(u8, mock.last_body.items, "\"model\":\"m\"") != null);
+    }
+    try tui_pty.finish(a, io);
+}

@@ -15,6 +15,7 @@ const std = @import("std");
 const zom = @import("zom");
 const model = @import("model.zig");
 const llm = @import("llm.zig");
+const providers = @import("providers.zig");
 const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const agent = @import("agent.zig");
@@ -35,6 +36,8 @@ const usage =
     \\  (no command)          same as tui
     \\  run "prompt"          start a session and run one turn
     \\  run --json "prompt"   the same, one JSON line per event (for programs)
+    \\      --system FILE       with this as its system prompt
+    \\      --tools a,b         and only these tools (x__* for all of x's)
     \\  resume "prompt"       continue the last session (no prompt: the TUI)
     \\  resume N "prompt"     continue session N
     \\  improve [hint]        run a self-improvement cycle on this repo
@@ -73,7 +76,7 @@ pub fn main(init: std.process.Init) !u8 {
         const list = try st.listSessions(arena_alloc);
         var w: std.Io.Writer.Allocating = .init(arena_alloc);
         for (list) |s| {
-            try w.writer.print("{d}\t{d} turns\t{s}\t{s}\t{s}\n", .{ s.serial, s.turn_count, s.model, isoTime(@divTrunc(s.created_ms, 1000)), s.cwd });
+            try w.writer.print("{d}\t{d} turns\t{s}\t{s}\t{s}\t{s}\n", .{ s.serial, s.turn_count, s.model, isoTime(@divTrunc(s.created_ms, 1000)), s.cwd, try term.oneLine(arena_alloc, s.title) });
         }
         try writeOut(io, w.written());
         return 0;
@@ -109,6 +112,7 @@ pub fn main(init: std.process.Init) !u8 {
     var cwd_override: ?[]const u8 = null;
     // One JSON line per event on stdout, for a program that runs this one.
     var json = false;
+    var persona: agent.Persona = .{};
     if (is_resume) {
         if (argv.len == 2) {
             prompt = argv[1];
@@ -119,11 +123,29 @@ pub fn main(init: std.process.Init) !u8 {
             try writeOut(io, usage);
             return 1;
         }
-    } else if (std.mem.eql(u8, cmd, "run") and argv.len == 2) {
-        prompt = argv[1];
-    } else if (std.mem.eql(u8, cmd, "run") and argv.len == 3 and std.mem.eql(u8, argv[1], "--json")) {
-        json = true;
-        prompt = argv[2];
+    } else if (std.mem.eql(u8, cmd, "run") and argv.len >= 2) {
+        var i: usize = 1;
+        while (i + 1 < argv.len) : (i += 1) {
+            if (std.mem.eql(u8, argv[i], "--json")) {
+                json = true;
+            } else if (std.mem.eql(u8, argv[i], "--system") and i + 2 < argv.len) {
+                i += 1;
+                persona.system = std.Io.Dir.cwd().readFileAlloc(io, argv[i], arena_alloc, .limited(1 << 20)) catch |e| {
+                    try writeOut(io, try std.fmt.allocPrint(arena_alloc, "run: cannot read {s}: {s}\n", .{ argv[i], @errorName(e) }));
+                    return 1;
+                };
+            } else if (std.mem.eql(u8, argv[i], "--tools") and i + 2 < argv.len) {
+                i += 1;
+                var names: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.tokenizeAny(u8, argv[i], ", ");
+                while (it.next()) |n| try names.append(arena_alloc, n);
+                persona.tools = names.items;
+            } else {
+                try writeOut(io, usage);
+                return 1;
+            }
+        }
+        prompt = argv[argv.len - 1];
     } else if (is_improve and argv.len <= 2) {
         // A self-improvement cycle: a normal session whose working
         // directory is the harness's own source tree and whose first
@@ -146,7 +168,9 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
 
-    const cfg = loadConfig(&env);
+    const set = try loadModels(init, &env);
+    if (set.trouble.len > 0) std.debug.print("{f}\n", .{term.visible(set.trouble)});
+    var chosen = set.chosen;
     var st = try openStore(init);
     defer st.close();
     const now: i64 = @intCast(zom.wallClockMillis());
@@ -154,7 +178,6 @@ pub fn main(init: std.process.Init) !u8 {
     var transcript: []model.Message = &.{};
     var session_serial: u64 = 0;
     var session_cwd: []const u8 = cwd_override orelse (try std.process.currentPathAlloc(io, arena_alloc));
-    var session_model: []const u8 = cfg.model;
 
     if (is_resume) {
         const target = resume_serial orelse (try st.lastSession()) orelse {
@@ -165,17 +188,24 @@ pub fn main(init: std.process.Init) !u8 {
             try writeOut(io, "no such session\n");
             return 1;
         };
-        transcript = loaded.messages;
+        transcript = agent.sinceHandoff(loaded.messages);
         session_serial = loaded.serial;
         session_cwd = loaded.cwd;
-        session_model = loaded.model;
+        // The session's model, unless the environment names another.
+        if (processModel(init) == null) {
+            var why: []const u8 = "";
+            chosen = (try set.providers.resolve(arena_alloc, loaded.model, &why)) orelse {
+                try writeOut(io, try std.fmt.allocPrint(arena_alloc, "the session's model cannot be used: {s}\n", .{why}));
+                return 1;
+            };
+        }
     } else {
-        session_serial = try st.createSession(session_cwd, cfg.model, now);
+        session_serial = try st.createSession(session_cwd, if (chosen) |c| c.label else "", now);
     }
 
-    // The session's model wins on resume unless the env overrides it.
+    const choice = chosen orelse return 1; // `trouble` said why
     var active: std.ArrayList([]const u8) = .empty;
-    var budget = agent.ContextBudget{ .context_tokens = cfg.context_tokens, .trim_mode = if (cfg.compact) .threshold else .last_resort };
+    var budget = agent.ContextBudget{ .context_tokens = choice.context };
     var sink = CliSink{ .io = io, .alloc = arena_alloc, .session = session_serial, .show_reasoning = envSet(&env, "ZIGHARNESS_REASONING") };
     // The reply is rendered as markdown when stdout is a terminal, and
     // passes through as the model wrote it when it is piped.
@@ -232,11 +262,11 @@ pub fn main(init: std.process.Init) !u8 {
         .interrupt = &interrupt_flag,
         .io = io,
         .cfg = .{
-            .base_url = cfg.base_url,
-            .api_key = cfg.api_key,
-            .model = if (init.environ_map.get("ZIGHARNESS_MODEL") != null) cfg.model else session_model,
+            .base_url = choice.base_url,
+            .api_key = choice.api_key,
+            .model = choice.model,
             .debug = envSet(&env, "ZIGHARNESS_DEBUG"),
-            .stall_timeout_ms = cfg.stall_timeout_ms,
+            .stall_timeout_ms = stallTimeout(&env),
         },
         .store = &st,
         .session_serial = session_serial,
@@ -244,6 +274,7 @@ pub fn main(init: std.process.Init) !u8 {
         .prompt = prompt,
         .home = init.environ_map.get("HOME"),
         .active_conventions = &active,
+        .persona = persona,
         .budget = &budget,
         .mcp_servers = &mcp_servers,
         .extensions = &exts,
@@ -333,7 +364,7 @@ const CliSink = struct {
     fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
         const self: *CliSink = @ptrCast(@alignCast(ctx));
         const prints = switch (ev) {
-            .text, .interrupted, .conventions, .trimmed, .failed => true,
+            .text, .interrupted, .conventions, .compacted, .not_compacted, .failed => true,
             .reasoning => self.show_reasoning,
             else => false,
         };
@@ -415,7 +446,8 @@ const CliSink = struct {
                 try writeOut(self.io, e.exit_line);
                 e.arena.deinit();
             },
-            .trimmed => |x| try self.print("[context] omitted {d} earlier turn(s) (~{d} tokens)\n", .{ x.omitted, x.est_tokens }),
+            .compacted => |x| try self.print("[context] {d} tokens handed off as a note of {d}\n", .{ x.before, x.after }),
+            .not_compacted => |why| try self.print("[context] no handoff: {f}\n", .{term.visible(why)}),
             .failed => |name| try self.print("[harness] turn failed: {f} — session {d} is resumable\n", .{ term.visible(name), self.session }),
         }
     }
@@ -438,7 +470,7 @@ fn launchTui(init: std.process.Init, env: *const env_mod.Overlay, resume_target:
     const arena_alloc = init.arena.allocator();
     const io = init.io;
     reportRefused(env);
-    const cfg = loadConfig(env);
+    const set = try loadModels(init, env);
     var st = try openStore(init);
     defer st.close();
     var ui_arena = std.heap.ArenaAllocator.init(init.gpa);
@@ -458,18 +490,19 @@ fn launchTui(init: std.process.Init, env: *const env_mod.Overlay, resume_target:
         .session_alloc = arena_alloc,
         .ui_alloc = ui_arena.allocator(),
         .io = io,
-        .cfg = .{ .base_url = cfg.base_url, .api_key = cfg.api_key, .model = cfg.model, .stall_timeout_ms = cfg.stall_timeout_ms },
+        .cfg = .{ .stall_timeout_ms = stallTimeout(env) },
+        .providers = set.providers,
+        .choice = set.chosen,
+        .model_trouble = set.trouble,
         .store = &st,
         .environ = init.environ_map,
-        .context_tokens = cfg.context_tokens,
-        .trim_mode = if (cfg.compact) .threshold else .last_resort,
         .mcp_cfgs = mcp_cfgs,
         .extensions = exts,
         .ext_notes = ext_notes.items,
         // Only the process environment counts as deliberate: a model
         // that merely sits in a .env is a default, so a resumed session
         // keeps the model it was created with.
-        .model_explicit = init.environ_map.get("ZIGHARNESS_MODEL") != null,
+        .model_explicit = processModel(init) != null,
         .resume_session = resume_target,
     });
 }
@@ -560,7 +593,7 @@ const improve_protocol =
     \\Protocol:
     \\1. Read CYCLE-NOTES.md at the repo root, then `git log --oneline -30`. Don't repeat past work; verify any next-cycle candidate against the log before trusting it — lists go stale.
     \\2. Pick exactly ONE improvement, small enough to implement, gate and commit inside this session. The project's direction is minimal: fix, tighten or document what exists; add new surface only when a notes entry explicitly asks for it. In doubt, pick the smallest safe thing.
-    \\3. Implement it with your tools (read / bash / edit / write, and trim to manage your own context). Touch nothing outside this repository.
+    \\3. Implement it with your tools (read / bash / edit / write). Touch nothing outside this repository.
     \\4. Gate: run `zig build test` yourself; exit 0 or nothing is committed. Never commit on a red or unrun gate.
     \\5. Commit the change to the current branch — one line, lowercase, "what: summary" style, e.g. "trim tool: the model manages its own context". Do not create branches, merges or tags.
     \\6. Append a dated entry to CYCLE-NOTES.md — heading `## YYYY-MM-DD (cycle N) — title`, sections What / Learned / Tests / Next-cycle candidates — and commit it separately as `cycle-notes: cycle N — one line`. N is one more than the newest entry's.
@@ -692,15 +725,6 @@ test "improvePrompt: protocol, date and hint" {
     try testing.expect(std.mem.indexOf(u8, h, "Operator hint (steering, not an order): write the missing AGENTS.md") != null);
 }
 
-const Config = struct {
-    base_url: []const u8,
-    api_key: []const u8,
-    model: []const u8,
-    context_tokens: usize = agent.default_context_tokens,
-    compact: bool = false,
-    stall_timeout_ms: i64 = 120_000,
-};
-
 fn getEnv(ov: *const env_mod.Overlay, names: []const []const u8) ?[]const u8 {
     return ov.getAny(names);
 }
@@ -717,16 +741,62 @@ fn reportRefused(ov: *const env_mod.Overlay) void {
     }
 }
 
-fn loadConfig(ov: *const env_mod.Overlay) Config {
-    const defaults = llm.Config{};
-    return .{
-        .base_url = getEnv(ov, &.{ "ZIGHARNESS_BASE_URL", "OPENAI_BASE_URL" }) orelse defaults.base_url,
-        .api_key = getEnv(ov, &.{ "ZIGHARNESS_API_KEY", "OPENAI_API_KEY" }) orelse "",
-        .model = getEnv(ov, &.{"ZIGHARNESS_MODEL"}) orelse defaults.model,
-        .context_tokens = if (getEnv(ov, &.{"ZIGHARNESS_CONTEXT_TOKENS"})) |v| std.fmt.parseInt(usize, v, 10) catch agent.default_context_tokens else agent.default_context_tokens,
-        .compact = if (getEnv(ov, &.{"ZIGHARNESS_COMPACT"})) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
-        .stall_timeout_ms = if (getEnv(ov, &.{"ZIGHARNESS_STALL_TIMEOUT_MS"})) |v| std.fmt.parseInt(i64, v, 10) catch 120_000 else 120_000,
+fn stallTimeout(ov: *const env_mod.Overlay) i64 {
+    return std.fmt.parseInt(i64, ov.get("ZIGHARNESS_STALL_TIMEOUT_MS") orelse "", 10) catch 120_000;
+}
+
+/// The model the process environment names.
+fn processModel(init: std.process.Init) ?[]const u8 {
+    const name = init.environ_map.get("ZIGHARNESS_MODEL") orelse return null;
+    return if (name.len > 0) name else null;
+}
+
+const Models = struct {
+    providers: providers.Providers,
+    /// What a new session uses; null when there is nothing it could.
+    chosen: ?providers.Choice,
+    /// What is wrong with the settings, in words.
+    trouble: []const u8,
+};
+
+/// The providers, and the model a new session starts with: the process
+/// environment's, else the one kept with `/model --default`, else a .env
+/// file's, else the first there is.
+fn loadModels(init: std.process.Init, ov: *const env_mod.Overlay) !Models {
+    const a = init.arena.allocator();
+    const home = init.environ_map.get("HOME") orelse "";
+    var trouble: []const u8 = "";
+    var out = Models{ .providers = .{}, .chosen = null, .trouble = "" };
+    out.providers.list = providers.load(a, init.io, home, ov, &trouble) catch |e| switch (e) {
+        error.Invalid => blk: {
+            trouble = try std.fmt.allocPrint(a, "~/.agents/providers.yaml was not read: {s}", .{trouble});
+            break :blk &.{};
+        },
+        else => return e,
     };
+    out.providers.context = std.fmt.parseInt(usize, ov.get("ZIGHARNESS_CONTEXT_TOKENS") orelse "", 10) catch 0;
+    const base = getEnv(ov, &.{ "ZIGHARNESS_BASE_URL", "OPENAI_BASE_URL" });
+    const key = getEnv(ov, &.{ "ZIGHARNESS_API_KEY", "OPENAI_API_KEY" });
+    // Without providers it is OpenAI's, as it always was. With them, only
+    // what the user set: a key alone must not send a session there.
+    if (base != null or out.providers.list.len == 0) out.providers.env = .{
+        .name = "",
+        .api_base = base orelse (llm.Config{}).base_url,
+        .api_key = key orelse "",
+    };
+    const wanted = processModel(init) orelse
+        providers.readDefault(a, init.io, home) orelse
+        ov.get("ZIGHARNESS_MODEL") orelse
+        (try out.providers.first(a)) orelse
+        if (out.providers.env != null) (llm.Config{}).model else "";
+    var why: []const u8 = "";
+    out.chosen = try out.providers.resolve(a, wanted, &why);
+    if (out.chosen == null) {
+        if (wanted.len == 0) why = "no model to use: none of the providers in ~/.agents/providers.yaml has its key set and a model listed";
+        trouble = if (trouble.len > 0) try std.fmt.allocPrint(a, "{s}\n{s}", .{ trouble, why }) else why;
+    }
+    out.trouble = trouble;
+    return out;
 }
 
 fn isoTime(secs: i64) [19]u8 {

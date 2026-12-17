@@ -25,8 +25,9 @@ needed for the unit suite.
 - Read a file before editing it. Prefer a focused edit over a rewrite.
 - Keep changes inside this repository. Do not commit `.env`, credentials,
   `zig-out/`, or `.zig-cache/`.
-- `README.md` documents behavior and configuration; update it when a change
-  makes it stale. `CYCLE-NOTES.md` records improvement-cycle history; check
+- `docs/` documents behavior and configuration, `README.md` only what a new
+  user needs; update them when a change makes them stale, and keep the README
+  short. `CYCLE-NOTES.md` records improvement-cycle history; check
   its candidates against `git log` before trusting them.
 - Preserve the small tool surface and the separation between the UI, agent
   loop, LLM transport, tools, and zom persistence. Add a regression test for
