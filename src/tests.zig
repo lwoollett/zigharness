@@ -2,6 +2,7 @@
 test {
     _ = @import("model.zig");
     _ = @import("llm.zig");
+    _ = @import("providers.zig");
     _ = @import("tools.zig");
     _ = @import("store.zig");
     _ = @import("agent.zig");

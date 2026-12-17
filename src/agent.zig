@@ -17,67 +17,8 @@ pub const tool_defs: []const llm.Tool = &.{
     .{ .name = "write", .description = "Create a file, or replace everything in it. Makes missing parent directories. To change part of a file, use edit.", .parameters_json = tools.write_schema },
 };
 
-/// The self-managed-memory tool: the model drops old turns from its own
-/// view when it judges them spent, optionally leaving a note. Offered
-/// whenever the turn has a budget.
-pub const trim_tool_def: llm.Tool = .{
-    .name = "trim",
-    .description = "Drop older turns from your context. Use it when the session meter is high and the early turns are spent, not before. You cannot get them back, so put in the note whatever still matters: what the user asked for, decisions, files changed, what is left.",
-    .parameters_json = tools.trim_schema,
-};
-
-/// The `trim` tool. The loop runs it itself, because the transcript and
-/// the budget are its own.
-fn trim(t: *const Turn, ctx: tools.Context, args_json: []const u8) tools.Result {
-    const b = t.budget orelse return .{ .text = "trim is not available in this session.", .failed = true };
-    const Args = tools.Args(tools.TrimArgs);
-    const args = switch (Args.parse(ctx, args_json)) {
-        .ok => |v| v,
-        else => |bad| return Args.failResult(ctx, "trim", bad),
-    };
-    const text = trimTranscript(t.transcript, b, t.alloc, @intCast(@max(args.keep_last, 1)), args.note) catch
-        return .{ .text = "Out of memory.", .failed = true };
-    return .{ .text = text };
-}
-
-/// Drop every turn but the last `keep_last` from the model's view, and
-/// add its note to those it left before, so the facts survive the cut.
-/// The turn in progress always stays: it holds the call being answered.
-/// The store keeps the full history.
-pub fn trimTranscript(transcript: *[]model.Message, budget: *ContextBudget, alloc: std.mem.Allocator, keep_last: usize, note: []const u8) ![]const u8 {
-    const msgs = transcript.*;
-    const turns = msgs[headLen(msgs)..];
-    var cut = turns.len;
-    var kept: usize = 0;
-    while (cut > 0 and kept < @max(keep_last, 1)) {
-        cut -= 1;
-        if (startsTurn(turns, cut)) kept += 1;
-    }
-    var dropped: usize = 0;
-    for (0..cut) |i| dropped += @intFromBool(startsTurn(turns, i));
-    if (dropped == 0) return "nothing older to trim — the whole conversation fits in keep_last.";
-    budget.omitted += dropped;
-    const before = headNotes(msgs);
-    const added = std.mem.trim(u8, note, " \t\r\n");
-    const notes = if (added.len == 0) before else try std.mem.concat(alloc, u8, &.{
-        if (before.len == 0) "\nYour notes on them:" else before,
-        "\n- ",
-        added,
-    });
-    transcript.* = try withHead(alloc, budget.omitted, notes, turns[cut..]);
-    return std.fmt.allocPrint(alloc, "trimmed {d} turn(s); context now ≈ {d} tokens of the {d}-token window.", .{ dropped, budget.estimate(transcript.*), budget.context_tokens }) catch "trimmed.";
-}
-
-/// Whether a turn starts at `turns[i]`: at a user message, but not at a
-/// `/btw` note, which follows a tool result or another note. (So does a
-/// prompt after a turn cut short in a tool call, and it counts with that
-/// turn: better to keep too much than to drop the task in hand.)
-fn startsTurn(turns: []const model.Message, i: usize) bool {
-    return turns[i].role == .user and (i == 0 or turns[i - 1].role == .assistant);
-}
-
 /// Live MCP connections for a turn. `defs` returns the servers' tools
-/// ONLY — the built-ins and trim are assembled by the caller (`runTurn`),
+/// ONLY — the built-ins are assembled by the caller (`requestFor`),
 /// so no request ever lists a tool twice; a model tool call whose name
 /// carries a connected server's prefix dispatches to that server's
 /// `tools/call`.
@@ -359,15 +300,7 @@ pub fn findSkill(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[
 }
 
 pub fn systemPrompt(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, active: []const []const u8) ![]u8 {
-    return systemPromptMetered(alloc, io, cwd, home, active, null);
-}
-
-/// Same, with the session meter shown to the model: context size and
-/// call count after every turn — it can pace itself (the Freehand
-/// finding: a visible meter is cheaper than a compaction policy).
-/// `meter` is null before the first measured call.
-pub fn systemPromptMetered(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, active: []const []const u8, meter: ?[]const u8) ![]u8 {
-    return systemPromptFor(alloc, io, cwd, home, active, meter, .{});
+    return systemPromptFor(alloc, io, cwd, home, active, .{});
 }
 
 /// Who the turn's agent is, when not zigharness itself.
@@ -382,8 +315,6 @@ pub const Persona = struct {
 
     pub fn allows(self: Persona, name: []const u8) bool {
         const list = self.tools orelse return true;
-        // Over its own context only, and the loop relies on it.
-        if (std.mem.eql(u8, name, "trim")) return true;
         for (list) |t| {
             if (std.mem.eql(u8, t, name)) return true;
             if (std.mem.endsWith(u8, t, "__*") and std.mem.startsWith(u8, name, t[0 .. t.len - 1])) return true;
@@ -392,7 +323,7 @@ pub const Persona = struct {
     }
 };
 
-pub fn systemPromptFor(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, active: []const []const u8, meter: ?[]const u8, who: Persona) ![]u8 {
+pub fn systemPromptFor(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, active: []const []const u8, who: Persona) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(alloc);
     if (who.system) |own| try aw.writer.print("{s}\n\n", .{std.mem.trim(u8, own, " \r\n\t")}) else try aw.writer.writeAll(
         \\You are zigharness, a coding agent in the user's terminal. You work on their machine, with their permissions, and nothing asks them before a tool runs: judging what is safe is up to you.
@@ -421,6 +352,7 @@ pub fn systemPromptFor(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, ho
         \\- Commands cannot prompt: pass flags such as `--yes`, and avoid pagers and editors. Give a slow, silent command a `timeout`. Start a server in the background with its output in a file.
         \\- When a call fails, read the error and change something before trying again.
         \\- Tools named `x__y` come from a server or an extension called x. Use one when it fits the job better.
+        \\- If a tool's description lists specialists, compare the task with that list before anything else. When one fits, your first call is to hand the task over, not to look around yourself.
         \\
     );
     if (who.tools) |list| {
@@ -457,47 +389,33 @@ pub fn systemPromptFor(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, ho
         try aw.writer.writeAll(body.text);
         try aw.writer.writeByte('\n');
     }
-    if (meter) |m| try aw.writer.print("\n## Session meter\n{s}\n", .{m});
     return aw.toOwnedSlice();
 }
-
-pub const default_context_tokens: usize = 128_000;
-
-/// Session-wide context accounting; owned by the UI, mutated only by the
-/// agent thread while a turn runs. The estimate is bytes/4, corrected by
-/// the last measured prompt_tokens.
-/// Automatic compaction policy. Freehand's finding: fixed-threshold
-/// trimming helps weaker models and cages frontier ones, so the
-/// threshold mode is opt-in (ZIGHARNESS_COMPACT=1). The default trims
-/// ONLY as a last resort — when the next request would not fit the
-/// window at all — so a small model never ends its turn there.
-pub const TrimMode = enum {
-    /// Only trim when the next request would exceed the window.
-    last_resort,
-    /// Threshold trim at 75%/50% (the old behaviour).
-    threshold,
-};
 
 /// Where a session's tokens stand.
 pub const Meter = struct {
     /// What the next request would hold, as far as we can tell.
     context: usize = 0,
-    /// Turns dropped from the model's view.
-    omitted: usize = 0,
+    /// The model's window; 0 is unknown.
+    window: usize = 0,
+    /// Times the conversation was replaced by a handoff note.
+    compactions: usize = 0,
     /// Calls so far, and what they came to.
     calls: usize = 0,
     totals: llm.Usage = .{},
 };
 
+/// Session-wide context accounting; owned by the UI, mutated only by the
+/// agent thread while a turn runs. The estimate is bytes/4, corrected by
+/// the last measured prompt_tokens.
 pub const ContextBudget = struct {
-    context_tokens: usize = default_context_tokens,
-    trim_mode: TrimMode = .last_resort,
-    /// Turn groups dropped from the model's view (the store keeps them).
-    omitted: usize = 0,
+    /// The model's window; 0 is unknown, and then only the API's refusal
+    /// says that it is full.
+    context_tokens: usize = 0,
+    compactions: usize = 0,
     /// prompt_tokens not explained by the transcript: tool schemas, the
     /// system prompt, framing. Learned from the first measured call.
     overhead: usize = 0,
-    last: ?llm.Usage = null,
     calls: usize = 0,
     totals: llm.Usage = .{},
 
@@ -516,81 +434,176 @@ pub const ContextBudget = struct {
         return self.overhead + transcriptTokens(msgs);
     }
 
-    /// The meter as the model is told it. In tenths, because this is in
-    /// the system prompt: a provider reuses a request only up to the first
-    /// byte that differs, so a figure that moved on every call had the
-    /// whole conversation read afresh each time.
-    pub fn pace(self: *const ContextBudget, alloc: std.mem.Allocator, msgs: []const model.Message) ![]const u8 {
-        const tenths: usize = @min(self.estimate(msgs) * 10 / @max(self.context_tokens, 1), 9);
-        const omitted = if (self.omitted > 0) try std.fmt.allocPrint(alloc, " {d} earlier turns are no longer in view.", .{self.omitted}) else "";
-        return std.fmt.allocPrint(alloc, "Under {d}% of your {d}-token context is used.{s}", .{ tenths * 10 + 10, self.context_tokens, omitted });
+    /// Past this many tokens the conversation is handed off. What is left
+    /// above it is for the note, the next reply and an estimate that was
+    /// too low.
+    pub fn limit(self: *const ContextBudget) usize {
+        const w = self.context_tokens;
+        if (w == 0) return std.math.maxInt(usize);
+        return w - @max(w / 10, @min(16_000, w / 4));
+    }
+
+    /// Whether it is time. Not while the conversation is too small a part
+    /// of what is sent for its going to make a difference.
+    pub fn full(self: *const ContextBudget, msgs: []const model.Message, unmeasured: usize) bool {
+        const extra = if (self.overhead == 0) unmeasured else 0;
+        return self.estimate(msgs) + extra > self.limit() and transcriptTokens(msgs) > self.limit() / 4;
+    }
+
+    pub fn add(self: *ContextBudget, u: llm.Usage) void {
+        self.totals.prompt_tokens += u.prompt_tokens;
+        self.totals.completion_tokens += u.completion_tokens;
+        self.totals.total_tokens += u.total_tokens;
     }
 
     pub fn meter(self: *const ContextBudget, msgs: []const model.Message) Meter {
-        return .{ .context = self.estimate(msgs), .omitted = self.omitted, .calls = self.calls, .totals = self.totals };
+        return .{ .context = self.estimate(msgs), .window = self.context_tokens, .compactions = self.compactions, .calls = self.calls, .totals = self.totals };
     }
 };
 
-pub const omitted_prefix = "[Earlier turns omitted:";
+// ---- handoff: what becomes of a conversation that is too long
 
-/// 1 when the transcript opens with the message that stands in for the
-/// turns no longer in view, else 0.
-fn headLen(msgs: []const model.Message) usize {
-    return @intFromBool(msgs.len > 0 and std.mem.startsWith(u8, msgs[0].content, omitted_prefix));
-}
+pub const handoff_prefix = "[Handoff: the conversation before this was replaced by the note below.]";
 
-/// The notes the model left there when it trimmed: all but the first line.
-fn headNotes(msgs: []const model.Message) []const u8 {
-    if (headLen(msgs) == 0) return "";
-    const head = msgs[0].content;
-    return head[std.mem.indexOfScalar(u8, head, '\n') orelse head.len ..];
-}
+const handoff_ask =
+    \\This conversation is about to be replaced by a handoff note that you write now. Whoever carries on, most likely you, will have that note, the project and nothing else. Do not call any tools. Write the note, under these headings:
+    \\
+    \\## Goal
+    \\What the user wants, including everything they asked for that is still open, and every constraint and preference they gave. Quote them where the wording matters.
+    \\
+    \\## State
+    \\What is done and how it was checked. Each file created or changed, by path, and what changed in it. What is half done.
+    \\
+    \\## Worth knowing
+    \\Decisions and why, what was tried and did not work, and facts that took effort to find: commands that work, places in the code as path:line, exact values and error messages.
+    \\
+    \\## Next
+    \\The next step, then the rest in order.
+    \\
+    \\Be specific and complete, but leave out what reading the project would show at once. Say what is not certain. Never write out a password or key.
+;
 
-/// `kept` behind that message, whoever dropped the turns.
-fn withHead(alloc: std.mem.Allocator, omitted: usize, notes: []const u8, kept: []const model.Message) ![]model.Message {
-    var out: std.ArrayList(model.Message) = .empty;
-    try out.append(alloc, .{ .role = .user, .content = try std.fmt.allocPrint(
-        alloc,
-        "{s} {d} turns of conversation before this point were dropped from your context. The full history is still stored; ask the user if you need what was said.]{s}",
-        .{ omitted_prefix, omitted, notes },
-    ) });
-    try out.appendSlice(alloc, kept);
-    return out.toOwnedSlice(alloc);
-}
-
-/// Drop the oldest turn group (up to the next user message) from the
-/// model's view and refresh the note. False when only the current turn is
-/// left.
-pub fn evictOldest(alloc: std.mem.Allocator, transcript: *[]model.Message, b: *ContextBudget) !bool {
-    const msgs = transcript.*;
-    const start = headLen(msgs);
-    var i = start + 1;
-    while (i < msgs.len and msgs[i].role != .user) : (i += 1) {}
-    if (i >= msgs.len or start >= msgs.len) return false;
-    b.omitted += 1;
-    transcript.* = try withHead(alloc, b.omitted, headNotes(msgs), msgs[i..]);
-    return true;
-}
-
-/// Evict oldest turns until the transcript fits the budget's target.
-/// Returns the number of groups dropped.
-pub fn trimToFit(alloc: std.mem.Allocator, transcript: *[]model.Message, b: *ContextBudget, extra_tokens: usize) !usize {
-    const cap: f64 = @floatFromInt(b.context_tokens);
-    const next = b.estimate(transcript.*) + extra_tokens;
-    switch (b.trim_mode) {
-        .last_resort => if (@as(f64, @floatFromInt(next)) <= cap) return 0,
-        .threshold => if (@as(f64, @floatFromInt(next)) <= cap * 0.75) return 0,
+/// The part of a stored conversation that the model still sees: from the
+/// last handoff on.
+pub fn sinceHandoff(msgs: []model.Message) []model.Message {
+    var i = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        if (msgs[i].role == .user and std.mem.startsWith(u8, msgs[i].content, handoff_prefix)) return msgs[i..];
     }
-    var dropped: usize = 0;
-    var prev: usize = b.estimate(transcript.*) + extra_tokens;
-    while (@as(f64, @floatFromInt(prev)) > cap * 0.5) {
-        if (!try evictOldest(alloc, transcript, b)) break;
-        dropped += 1;
-        const now = b.estimate(transcript.*) + extra_tokens;
-        if (now >= prev) break; // the note outweighs what it replaced
-        prev = now;
+    return msgs;
+}
+
+/// The conversation as one text of at most about `max` bytes, the middle
+/// left out: for a request that has to fit when the conversation itself
+/// does not.
+fn asText(alloc: std.mem.Allocator, msgs: []const model.Message, max: usize) ![]const u8 {
+    var all: std.Io.Writer.Allocating = .init(alloc);
+    for (msgs) |m| {
+        try all.writer.print("\n### {s}\n{s}\n", .{ m.role.name(), m.content });
+        if (m.tool_calls_json) |tc| try all.writer.print("{s}\n", .{tc});
     }
-    return dropped;
+    const text = all.written();
+    if (text.len <= max) return text;
+    return std.fmt.allocPrint(alloc, "{s}\n\n[{d} bytes left out here]\n\n{s}", .{ text[0 .. max / 4], text.len - max, text[text.len - (max - max / 4) ..] });
+}
+
+/// Have the model write the note, and put it in the conversation's place:
+/// in `transcript`, and in the store, which keeps what was before it.
+/// `pending` is stored first. `goes_on` is for the middle of a turn.
+fn handOff(t: *const Turn, r: Request, pending: *std.ArrayList(model.Message), focus: []const u8, goes_on: bool, why: *[]const u8) !void {
+    const alloc = t.alloc;
+    if (pending.items.len > 0) {
+        try persist(t, pending.items);
+        pending.clearRetainingCapacity();
+    }
+    try t.sink.emit(t.sink.ctx, .{ .status = "writing a handoff note…" });
+    const before = if (t.budget) |b| b.estimate(t.transcript.*) else ContextBudget.transcriptTokens(t.transcript.*);
+    const ask = if (focus.len == 0) handoff_ask else try std.fmt.allocPrint(alloc, "{s}\n\nThe user asks that it pay attention to this above all: {s}", .{ handoff_ask, focus });
+
+    // As one more message, so that a provider can reuse all before it.
+    var msgs = t.transcript.*;
+    try appendMessage(&msgs, alloc, .{ .role = .user, .content = ask });
+    var defs = r.defs;
+    var system = r.system;
+    var room = before * 4 / 2;
+    var tries: usize = 0;
+    const note = while (tries < 5) : (tries += 1) {
+        var hs = HandlerState{ .t = t };
+        const reply = llm.stream(alloc, t.io, t.cfg, system, msgs, defs, .{
+            .ctx = @ptrCast(&hs),
+            .on_status = HandlerState.onStatus,
+            .on_error = HandlerState.onError,
+            .tick = HandlerState.onTick,
+        }) catch |e| {
+            if (e != error.ContextLengthExceeded) {
+                why.* = hs.why orelse @errorName(e);
+                return e;
+            }
+            // It does not fit even for this: send what does, as text.
+            const text = try asText(alloc, t.transcript.*, room);
+            room /= 2;
+            const one = try alloc.alloc(model.Message, 1);
+            one[0] = .{ .role = .user, .content = try std.mem.concat(alloc, u8, &.{ "The conversation so far:\n", text, "\n\n---\n\n", ask }) };
+            msgs = one;
+            defs = &.{};
+            system = "";
+            continue;
+        };
+        if (t.budget) |b| if (reply.usage) |u| b.add(u);
+        const text = std.mem.trim(u8, reply.content, " \t\r\n");
+        if (text.len > 0 and reply.tool_calls.len == 0) break text;
+        // It went for a tool after all.
+        defs = &.{};
+    } else {
+        why.* = "the model wrote no handoff note";
+        return error.NoHandoff;
+    };
+
+    const m = model.Message{ .role = .user, .content = try std.fmt.allocPrint(alloc, "{s}\n\n{s}{s}{s}{s}", .{
+        handoff_prefix,
+        note,
+        if (goes_on) "\n\n---\n\nThe request being worked on, word for word:\n\n" else "",
+        if (goes_on) try tools.clip(alloc, t.prompt, 16 * 1024, "") else "",
+        if (goes_on) "\n\nCarry on from where the note leaves off." else "",
+    }) };
+    try persist(t, &.{m});
+    const only = try alloc.alloc(model.Message, 1);
+    only[0] = m;
+    t.transcript.* = only;
+    if (t.budget) |b| {
+        b.compactions += 1;
+        try t.sink.emit(t.sink.ctx, .{ .compacted = .{ .before = before, .after = b.estimate(only) } });
+        try t.sink.emit(t.sink.ctx, .{ .meter = b.meter(only) });
+    }
+}
+
+/// `/compact`: hand off now, between turns.
+pub fn compact(t: Turn, focus: []const u8) !void {
+    var why: []const u8 = "";
+    var none: std.ArrayList(model.Message) = .empty;
+    if (t.transcript.*.len < 2) return t.sink.emit(t.sink.ctx, .{ .failed = "nothing to compact yet" });
+    handOff(&t, try requestFor(&t), &none, focus, false, &why) catch |e| {
+        if (e == error.Interrupted) return t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
+        try t.sink.emit(t.sink.ctx, .{ .failed = if (why.len > 0) why else @errorName(e) });
+    };
+}
+
+/// What goes with the conversation in every request. Built per call: a
+/// tool call last round may have activated a nested AGENTS.md that applies
+/// from here on.
+const Request = struct { system: []const u8, defs: []const llm.Tool };
+
+fn requestFor(t: *const Turn) !Request {
+    const active: []const []const u8 = if (t.active_conventions) |a| a.items else &.{};
+    var defs: std.ArrayList(llm.Tool) = .empty;
+    for ([_][]const llm.Tool{ tool_defs, try t.mcp_servers.defs(t.alloc), try t.extensions.defs(t.alloc) }) |some| {
+        for (some) |d| if (t.persona.allows(d.name)) try defs.append(t.alloc, d);
+    }
+    return .{
+        .system = try systemPromptFor(t.alloc, t.io, t.tools_ctx.cwd, t.home, active, t.persona),
+        .defs = defs.items,
+    };
 }
 
 pub const Event = union(enum) {
@@ -623,8 +636,10 @@ pub const Event = union(enum) {
     /// Sent before each model call and after it. A copy: the budget and
     /// the transcript behind it change while a UI reads this.
     meter: Meter,
-    /// Older turns were dropped from the model's view to fit the window.
-    trimmed: struct { omitted: usize, est_tokens: usize },
+    /// The conversation was replaced by a handoff note; in tokens.
+    compacted: struct { before: usize, after: usize },
+    /// It was to be, and why it was not. The turn goes on.
+    not_compacted: []const u8,
     /// A `!command` finished. Not from the agent: the TUI's own shell
     /// job puts this in the queue so the result reaches the UI thread
     /// by the one path events already take. The output prints as it
@@ -726,46 +741,47 @@ pub fn runTurn(t: Turn) !void {
     var turn_messages: std.ArrayList(model.Message) = .empty;
     defer turn_messages.deinit(alloc);
     try turn_messages.append(alloc, .{ .role = .user, .content = t.prompt });
+    // The API found the request too long, and the conversation was handed
+    // off for it: if it still does, that is the end.
+    var refused = false;
 
     while (true) {
         if (try takeSteered(&t, &turn_messages)) {
             // The user's message is in; the model reads it on this call.
         } else if (isInterrupted(&t)) {
-            try persist(&t, turn_messages.items);
+            if (turn_messages.items.len > 0) try persist(&t, turn_messages.items);
             try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
             return;
         }
         try t.sink.emit(t.sink.ctx, .{ .status = "thinking…" });
-        // Built per call: a tool call last round may have activated a
-        // nested AGENTS.md that applies from here on.
-        const active: []const []const u8 = if (t.active_conventions) |a| a.items else &.{};
-        const meter: ?[]const u8 = if (t.budget) |b| try b.pace(alloc, t.transcript.*) else null;
-        const system = try systemPromptFor(alloc, t.io, t.tools_ctx.cwd, t.home, active, meter, t.persona);
-        var all_defs: std.ArrayList(llm.Tool) = .empty;
-        try all_defs.appendSlice(alloc, tool_defs);
-        if (t.budget != null) try all_defs.append(alloc, trim_tool_def);
-        try all_defs.appendSlice(alloc, try t.mcp_servers.defs(alloc));
-        try all_defs.appendSlice(alloc, try t.extensions.defs(alloc));
-        var n_allowed: usize = 0;
-        for (all_defs.items) |d| if (t.persona.allows(d.name)) {
-            all_defs.items[n_allowed] = d;
-            n_allowed += 1;
-        };
-        all_defs.shrinkRetainingCapacity(n_allowed);
-        const defs = try all_defs.toOwnedSlice(alloc);
+        const req = try requestFor(&t);
+        const shortens = t.budget != null and t.transcript.*.len > 1 and !refused;
         if (t.budget) |b| {
-            const dropped = try trimToFit(alloc, t.transcript, b, system.len / 4);
-            if (dropped > 0) try t.sink.emit(t.sink.ctx, .{ .trimmed = .{ .omitted = dropped, .est_tokens = b.estimate(t.transcript.*) } });
+            var unmeasured = req.system.len / 4;
+            for (req.defs) |d| unmeasured += (d.description.len + d.parameters_json.len) / 4;
+            if (shortens and b.full(t.transcript.*, unmeasured)) {
+                // Should it fail, the request may fit all the same.
+                if (try handOffMidTurn(&t, req, &turn_messages)) continue;
+                if (isInterrupted(&t)) continue;
+            }
             try t.sink.emit(t.sink.ctx, .{ .meter = b.meter(t.transcript.*) });
         }
-        const reply = try callModel(&t, system, defs, &turn_messages);
+        const reply = callModel(&t, req, &turn_messages, shortens) catch |e| {
+            if (e != error.ContextLengthExceeded or !shortens) return e;
+            const b = t.budget.?;
+            // Now we know about how much it takes.
+            if (b.context_tokens == 0) b.context_tokens = b.estimate(t.transcript.*);
+            refused = true;
+            if (try handOffMidTurn(&t, req, &turn_messages)) continue;
+            if (isInterrupted(&t)) continue;
+            try t.sink.emit(t.sink.ctx, .{ .failed = "the conversation no longer fits the model's context window" });
+            return e;
+        };
+        refused = false;
         if (t.budget) |b| {
             b.calls += 1;
             if (reply.usage) |u| {
-                b.totals.prompt_tokens += u.prompt_tokens;
-                b.totals.completion_tokens += u.completion_tokens;
-                b.totals.total_tokens += u.total_tokens;
-                b.last = u;
+                b.add(u);
                 const base = ContextBudget.transcriptTokens(t.transcript.*);
                 const measured: usize = @intCast(@max(u.prompt_tokens, 0));
                 b.overhead = if (measured > base) measured - base else 0;
@@ -827,8 +843,6 @@ pub fn runTurn(t: Turn) !void {
             const res = if (!t.persona.allows(name))
                 // A model may call what it was not offered.
                 tools.Result{ .text = try std.fmt.allocPrint(alloc, "{s} is not one of your tools.", .{name}), .failed = true }
-            else if (std.mem.eql(u8, name, "trim"))
-                trim(&t, tctx, resArgs(call.arguments_json))
             else if (t.mcp_servers.dispatch(alloc, name, resArgs(call.arguments_json))) |r|
                 r
             else if (t.extensions.dispatch(alloc, name, resArgs(call.arguments_json))) |r|
@@ -892,50 +906,51 @@ pub fn steerPending(t: *const Turn) bool {
 /// One model call with the interrupt and context-length handling. A call
 /// that is cut short, by the user or by an error, still persists the
 /// prompt and the text that arrived.
-fn callModel(t: *const Turn, system: []const u8, defs: []const llm.Tool, turn_messages: *std.ArrayList(model.Message)) !llm.Reply {
+/// False when it did not work, which the user is told, or was interrupted.
+fn handOffMidTurn(t: *const Turn, r: Request, pending: *std.ArrayList(model.Message)) !bool {
+    var why: []const u8 = "";
+    handOff(t, r, pending, "", true, &why) catch |e| {
+        if (e != error.Interrupted) try t.sink.emit(t.sink.ctx, .{ .not_compacted = if (why.len > 0) why else @errorName(e) });
+        return false;
+    };
+    return true;
+}
+
+/// With `shortens`, a request that is too long is the caller's to deal
+/// with, and nothing is reported.
+fn callModel(t: *const Turn, r: Request, turn_messages: *std.ArrayList(model.Message), shortens: bool) !llm.Reply {
     const alloc = t.alloc;
-    while (true) {
-        var hs = HandlerState{ .t = t };
-        defer hs.partial.deinit(alloc);
-        const reply = llm.stream(alloc, t.io, t.cfg, system, t.transcript.*, defs, .{
-            .ctx = @ptrCast(&hs),
-            .on_text = HandlerState.onText,
-            .on_reason = HandlerState.onReason,
-            .on_status = HandlerState.onStatus,
-            .on_error = HandlerState.onError,
-            .tick = HandlerState.onTick,
-        }) catch |e| {
-            // The estimate was off: drop a group and try again.
-            if (e == error.ContextLengthExceeded) {
-                if (t.budget) |b| {
-                    if (try evictOldest(alloc, t.transcript, b)) {
-                        try t.sink.emit(t.sink.ctx, .{ .trimmed = .{ .omitted = 1, .est_tokens = b.estimate(t.transcript.*) } });
-                        continue;
-                    }
-                }
-            }
-            // Keep whatever text arrived, so the stored transcript
-            // matches what the user saw.
-            if (hs.partial.items.len > 0) {
-                const m = model.Message{ .role = .assistant, .content = try alloc.dupe(u8, hs.partial.items) };
-                try appendMessage(t.transcript, alloc, m);
-                try turn_messages.append(alloc, m);
-            }
-            if (e == error.Interrupted) {
-                try persist(t, turn_messages.items);
-                try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
-                return e;
-            }
-            var why = hs.why orelse if (e == error.Stall) "Stall: no data from the model before the timeout" else @errorName(e);
-            // Nothing is pending when tool results were just stored.
-            if (turn_messages.items.len > 0) persist(t, turn_messages.items) catch |unsaved| {
-                why = try std.fmt.allocPrint(alloc, "{s}; the prompt was not saved either ({s})", .{ why, @errorName(unsaved) });
-            };
-            try t.sink.emit(t.sink.ctx, .{ .failed = why });
+    var hs = HandlerState{ .t = t };
+    defer hs.partial.deinit(alloc);
+    return llm.stream(alloc, t.io, t.cfg, r.system, t.transcript.*, r.defs, .{
+        .ctx = @ptrCast(&hs),
+        .on_text = HandlerState.onText,
+        .on_reason = HandlerState.onReason,
+        .on_status = HandlerState.onStatus,
+        .on_error = HandlerState.onError,
+        .tick = HandlerState.onTick,
+    }) catch |e| {
+        if (e == error.ContextLengthExceeded and shortens) return e;
+        // Keep whatever text arrived, so the stored transcript
+        // matches what the user saw.
+        if (hs.partial.items.len > 0) {
+            const m = model.Message{ .role = .assistant, .content = try alloc.dupe(u8, hs.partial.items) };
+            try appendMessage(t.transcript, alloc, m);
+            try turn_messages.append(alloc, m);
+        }
+        if (e == error.Interrupted) {
+            try persist(t, turn_messages.items);
+            try t.sink.emit(t.sink.ctx, .{ .interrupted = {} });
             return e;
+        }
+        var why = hs.why orelse if (e == error.Stall) "Stall: no data from the model before the timeout" else @errorName(e);
+        // Nothing is pending when tool results were just stored.
+        if (turn_messages.items.len > 0) persist(t, turn_messages.items) catch |unsaved| {
+            why = try std.fmt.allocPrint(alloc, "{s}; the prompt was not saved either ({s})", .{ why, @errorName(unsaved) });
         };
-        return reply;
-    }
+        try t.sink.emit(t.sink.ctx, .{ .failed = why });
+        return e;
+    };
 }
 
 /// Bridges llm.Handler callbacks to the sink. Lives on the agent's thread.
@@ -1024,7 +1039,7 @@ pub fn serializeMessagesForTest(alloc: std.mem.Allocator, msgs: []const model.Me
     return serializeMessages(alloc, msgs);
 }
 
-fn serializeMessages(alloc: std.mem.Allocator, msgs: []const model.Message) ![]u8 {
+pub fn serializeMessages(alloc: std.mem.Allocator, msgs: []const model.Message) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(alloc);
     errdefer aw.deinit();
     const w = &aw.writer;
@@ -1087,7 +1102,7 @@ pub fn toolDisplay(alloc: std.mem.Allocator, name: []const u8, arguments_json: [
     } else if (eql(u8, name, "write")) {
         return .{ .what = argString(obj, "path") orelse "", .new = argString(obj, "content") orelse "" };
     }
-    // Everything else (trim, MCP tools): key: value lines.
+    // Everything else (MCP tools, extensions): key: value lines.
     var w: std.Io.Writer.Allocating = .init(alloc);
     var it = obj.iterator();
     while (it.next()) |e| {
