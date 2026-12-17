@@ -1968,6 +1968,51 @@ test "systemPromptMetered carries the meter; bare systemPrompt does not" {
     try testing.expect(std.mem.startsWith(u8, metered, plain));
 }
 
+test "run --system, --tools: its own prompt, the rules of care kept; a tool it was not given does not run" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var mock = try MockLlm.start(io);
+    defer mock.server.deinit(io);
+    mock.reply = .scripted;
+    mock.script = &.{.{ .body = try MockLlm.toolCall(a, "bash", .{ .command = "touch ran" }) }};
+    const server_thread = try std.Thread.spawn(.{}, MockLlm.serve, .{ &mock, io });
+    defer {
+        mock.shutdown(io);
+        server_thread.join();
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "who.md", .data = "You are a careful reader.\n" });
+    var env = procMap(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("ZIGHARNESS_BASE_URL", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{mock.port}));
+    try env.put("ZIGHARNESS_API_KEY", "k");
+    const bin = try harnessBin(a);
+    const r = try std.process.run(a, io, .{ .argv = &.{ bin, "run", "--json", "--system", "who.md", "--tools", "read, x__*", "hi" }, .cwd = .{ .path = home }, .environ_map = &env });
+    try testing.expect(r.term.success());
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "ran", .{}));
+    {
+        mock.body_mutex.lock();
+        defer mock.body_mutex.unlock();
+        const sent = mock.last_body.items;
+        try testing.expect(std.mem.indexOf(u8, sent, "\"content\":\"You are a careful reader.\\n") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "You are zigharness") == null);
+        try testing.expect(std.mem.indexOf(u8, sent, "## Care") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "bash is not one of your tools.") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"read\",\"description\"") != null);
+        try testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"bash\",\"description\"") == null);
+    }
+    const who = agent.Persona{ .tools = &.{"x__*"} };
+    try testing.expect(who.allows("x__y") and !who.allows("xx__y") and !who.allows("read"));
+
+    for ([_][]const []const u8{ &.{ bin, "run", "--system", "none.md", "hi" }, &.{ bin, "run", "--nope", "hi" }, &.{ bin, "run", "--tools", "hi" } }) |argv|
+        try testing.expect(!(try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = home }, .environ_map = &env })).term.success());
+}
+
 test "the meter the model reads holds still while the context grows a little" {
     var arena = testArena();
     defer arena.deinit();
