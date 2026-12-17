@@ -4249,6 +4249,11 @@ test "tui: a call too tall for the rows below is printed when it starts, and nam
 
 extern "c" fn ioctl(fd: std.posix.fd_t, request: c_ulong, ...) c_int;
 
+/// TIOCSWINSZ. std.c.T has it for Linux and the BSDs but, in zig
+/// 0.17.1, not for darwin (only IOCGWINSZ), so the value is spelled
+/// out: the BSD encoding on macOS, the asm-generic one on Linux.
+const TIOCSWINSZ: c_ulong = if (@import("builtin").os.tag == .macos) 0x80087467 else @intCast(std.posix.T.IOCSWINSZ);
+
 test "tui: a low window keeps the prompt in sight, the menu too; a new size is drawn in once it has settled" {
     var arena = testArena();
     defer arena.deinit();
@@ -4270,6 +4275,9 @@ test "tui: a low window keeps the prompt in sight, the menu too; a new size is d
     try tui_pty.send("\x1b");
     try tui_pty.expectQuiet(a, 400);
     try tui_pty.send("\x7f");
+    // The backspace redraws the prompt without the `/`: wait for that,
+    // or the redraw lands inside the next count of "nothing was written".
+    try tui_pty.expectQuiet(a, 400);
 
     // Seen live: lines of a reply were lost while a window was dragged
     // wider. The terminal moves the rows at once and we hear of it later,
@@ -4278,7 +4286,7 @@ test "tui: a low window keeps the prompt in sight, the menu too; a new size is d
     const from = tui_pty.out.items.len;
     for ([_]u16{ 60, 80, 100 }) |cols| {
         const ws = std.posix.winsize{ .row = 24, .col = cols, .xpixel = 0, .ypixel = 0 };
-        try testing.expectEqual(@as(c_int, 0), ioctl(tui_pty.master, @intCast(std.posix.T.IOCSWINSZ), &ws));
+        try testing.expectEqual(@as(c_int, 0), ioctl(tui_pty.master, TIOCSWINSZ, &ws));
         try tui_pty.send("x");
         tui_pty.settle(a, 3);
         try testing.expectEqual(from, tui_pty.out.items.len);
