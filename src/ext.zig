@@ -1,0 +1,827 @@
+//! Extensions: a subprocess the harness talks to over stdio, one JSON
+//! line per frame. An extension is a directory with a
+//! `zigharness-ext.json` manifest and an entry it runs; what it can do
+//! for the harness is a CATALOG it announces when it starts: tools the
+//! model may call (named `<id>__<tool>`, as MCP tools are), slash
+//! commands (`/ext <id> <command> [args]`), key chords the terminal
+//! hands it (press AND release, so one can be held), and hooks
+//! (session_start, turn_end, tool_result). The harness owns the
+//! terminal, the model and the session; an extension owns its own
+//! process and sees only what a frame carries.
+//!
+//! No discovery: an extension runs because ZIGHARNESS_EXTENSIONS names
+//! its directory (a user-only key, like ZIGHARNESS_MCP — a cloned
+//! repo's .env cannot start a program) or ~/.zigharness/extensions/
+//! holds it. Everything is explicit, and a fault in one extension
+//! removes its contributions and leaves the rest of the session alone.
+const std = @import("std");
+const llm = @import("llm.zig");
+const tools = @import("tools.zig");
+
+pub const api_version: u8 = 1;
+/// A frame longer than this is an extension run wild, not a reply.
+pub const max_line_bytes: usize = 4 * 1024 * 1024;
+/// How long an extension may take to announce its catalog.
+const start_timeout_ms: i64 = 10_000;
+/// How long a command, a hook or a key event may take.
+const call_timeout_ms: i64 = 120_000;
+/// How long an extension gets to exit on its own before it is killed.
+const exit_grace_ms: i64 = 2_000;
+
+pub const ExtError = error{
+    SpawnFailed,
+    ProtocolError,
+    BadJson,
+    OutOfMemory,
+    Timeout,
+    Interrupted,
+    /// The extension answered `ok: false`; `last_error` has its words.
+    Failed,
+    ManifestInvalid,
+};
+
+// ---- manifest -------------------------------------------------------------
+
+/// What the manifest file says. All strings live in the manifest arena.
+pub const Manifest = struct {
+    id: []const u8,
+    version: []const u8 = "0.0.0",
+    /// What to run: a path relative to the manifest's directory, or the
+    /// name of a program on PATH when it has no separator.
+    entry: []const u8,
+    dir: []const u8,
+    /// Extra arguments before anything the harness appends.
+    args: []const []const u8 = &.{},
+};
+
+fn validId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 32) return false;
+    for (id) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-';
+        if (!ok) return false;
+    }
+    return id[0] >= 'a' and id[0] <= 'z';
+}
+
+/// Read and validate `dir/zigharness-ext.json`. The manifest is small
+/// on purpose: id, version, entry, optional args. An `entry` with a
+/// slash must stay inside `dir` (no `..`, no absolute path): the
+/// manifest chose the directory, and the directory is what was trusted.
+pub fn loadManifest(alloc: std.mem.Allocator, io: std.Io, dir: []const u8) ExtError!Manifest {
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return error.ManifestInvalid;
+    defer d.close(io);
+    const text = d.readFileAlloc(io, "zigharness-ext.json", alloc, .limited(64 * 1024)) catch return error.ManifestInvalid;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{}) catch return error.ManifestInvalid;
+    if (parsed != .object) return error.ManifestInvalid;
+    const o = parsed.object;
+    const id_v = o.get("id") orelse return error.ManifestInvalid;
+    const entry_v = o.get("entry") orelse return error.ManifestInvalid;
+    if (id_v != .string or entry_v != .string) return error.ManifestInvalid;
+    if (!validId(id_v.string)) return error.ManifestInvalid;
+    if (entry_v.string.len == 0 or std.fs.path.isAbsolute(entry_v.string)) return error.ManifestInvalid;
+    var it = std.mem.splitScalar(u8, entry_v.string, '/');
+    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return error.ManifestInvalid;
+    if (o.get("api")) |api| {
+        if (api != .integer or api.integer != api_version) return error.ManifestInvalid;
+    }
+    var m = Manifest{
+        .id = id_v.string,
+        .entry = entry_v.string,
+        .dir = try alloc.dupe(u8, dir),
+    };
+    if (o.get("version")) |v| if (v == .string) {
+        m.version = v.string;
+    };
+    if (o.get("args")) |a| {
+        if (a != .array) return error.ManifestInvalid;
+        var list: std.ArrayList([]const u8) = .empty;
+        for (a.array.items) |x| {
+            if (x != .string) return error.ManifestInvalid;
+            try list.append(alloc, x.string);
+        }
+        m.args = try list.toOwnedSlice(alloc);
+    }
+    return m;
+}
+
+/// The directories ZIGHARNESS_EXTENSIONS names (`:`-separated, as
+/// PATH is) plus every directory under ~/.zigharness/extensions that
+/// holds a manifest. Order: the env list first, then the user's.
+pub fn discover(alloc: std.mem.Allocator, io: std.Io, home: ?[]const u8, spec: ?[]const u8, notes: ?*std.ArrayList([]const u8)) ![]Manifest {
+    var out: std.ArrayList(Manifest) = .empty;
+    var seen: std.ArrayList([]const u8) = .empty;
+    if (spec) |s| {
+        var it = std.mem.splitScalar(u8, s, ':');
+        while (it.next()) |raw| {
+            const dir = std.mem.trim(u8, raw, " \t");
+            if (dir.len == 0) continue;
+            addManifest(alloc, io, &out, &seen, dir, notes);
+        }
+    }
+    if (home) |h| {
+        const root = try std.fmt.allocPrint(alloc, "{s}/.zigharness/extensions", .{h});
+        if (std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true })) |root_dir| {
+            var rd = root_dir;
+            defer rd.close(io);
+            var walk = rd.iterate(io);
+            while (walk.next(io) catch null) |entry| {
+                if (entry.kind != .directory) continue;
+                const dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, entry.name });
+                if (std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(alloc, "{s}/zigharness-ext.json", .{dir}), .{})) |_| {
+                    addManifest(alloc, io, &out, &seen, dir, notes);
+                } else |_| {}
+            }
+        } else |_| {}
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn addManifest(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    out: *std.ArrayList(Manifest),
+    seen: *std.ArrayList([]const u8),
+    dir: []const u8,
+    notes: ?*std.ArrayList([]const u8),
+) void {
+    const m = loadManifest(alloc, io, dir) catch |e| {
+        if (notes) |n| n.append(alloc, std.fmt.allocPrint(alloc, "extension {s}: skipped ({s})", .{ dir, @errorName(e) }) catch return) catch {};
+        return;
+    };
+    for (seen.items) |s| if (std.mem.eql(u8, s, m.id)) {
+        if (notes) |n| n.append(alloc, std.fmt.allocPrint(alloc, "extension {s}: skipped (a second one with this id)", .{m.id}) catch return) catch {};
+        return;
+    };
+    seen.append(alloc, m.id) catch return;
+    out.append(alloc, m) catch {};
+}
+
+// ---- catalog --------------------------------------------------------------
+
+pub const Command = struct { name: []const u8, description: []const u8 };
+
+/// A key chord an extension wants to hear: `ctrl+alt+v`, `shift+f2`.
+/// The harness tells it when the chord is pressed and when it is
+/// released, so a chord can be held.
+pub const Chord = struct {
+    /// The key itself: a letter, digit, or `f1`..`f12`, `space`, `tab`,
+    /// `enter`, lower-case.
+    key: []const u8,
+    ctrl: bool = false,
+    alt: bool = false,
+    shift: bool = false,
+    /// A chord must be held down by the terminal's own report of the
+    /// release (the kitty keyboard protocol); without it, the chord
+    /// toggles on each press.
+    holds: bool = true,
+
+    pub fn parse(alloc: std.mem.Allocator, s: []const u8) ?Chord {
+        var c = Chord{ .key = "" };
+        var it = std.mem.splitScalar(u8, s, '+');
+        var last: []const u8 = "";
+        while (it.next()) |part_raw| {
+            const part = std.mem.trim(u8, part_raw, " ");
+            if (part.len == 0) return null;
+            if (std.ascii.eqlIgnoreCase(part, "ctrl")) {
+                if (c.ctrl) return null;
+                c.ctrl = true;
+            } else if (std.ascii.eqlIgnoreCase(part, "alt") or std.ascii.eqlIgnoreCase(part, "meta") or std.ascii.eqlIgnoreCase(part, "option")) {
+                if (c.alt) return null;
+                c.alt = true;
+            } else if (std.ascii.eqlIgnoreCase(part, "shift")) {
+                if (c.shift) return null;
+                c.shift = true;
+            } else {
+                if (last.len > 0) return null;
+                last = part;
+            }
+        }
+        // The key is one character, or f1..f12 (case-folded below).
+        const ok = last.len == 1 and std.ascii.isAlphanumeric(last[0]) or
+            last.len <= 3 and (last[0] == 'f' or last[0] == 'F') and
+            std.fmt.parseInt(u8, last[1..], 10) catch 0 >= 1 and
+            (std.fmt.parseInt(u8, last[1..], 10) catch 0) <= 12;
+        if (!ok) return null;
+        c.key = std.ascii.allocLowerString(alloc, last) catch return null;
+        return c;
+    }
+
+    pub fn format(self: Chord, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.ctrl) try w.writeAll("ctrl+");
+        if (self.alt) try w.writeAll("alt+");
+        if (self.shift) try w.writeAll("shift+");
+        try w.writeAll(self.key);
+    }
+};
+
+pub const Hook = enum {
+    session_start,
+    turn_end,
+    tool_result,
+    key_down,
+    key_up,
+
+    pub fn parse(s: []const u8) ?Hook {
+        inline for (std.enums.values(Hook)) |h| {
+            if (std.mem.eql(u8, s, @tagName(h))) return h;
+        }
+        return null;
+    }
+};
+
+// ---- one live extension ---------------------------------------------------
+
+/// A running extension: its process, what it offers, and the line
+/// reader's carry. Strings are duped into `alloc` as they arrive.
+pub const Extension = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    child: std.process.Child,
+    manifest: Manifest,
+    tools: []llm.Tool = &.{},
+    /// The extension's own name for each entry of `tools`.
+    tool_names: [][]const u8 = &.{},
+    commands: []Command = &.{},
+    chords: []Chord = &.{},
+    hooks: []Hook = &.{},
+    next_id: i64 = 1,
+    closed: bool = false,
+    faulted: bool = false,
+    /// Why it was faulted, for the UI's one line.
+    why: []const u8 = "",
+    interrupt: ?*std.atomic.Value(bool) = null,
+    timeout_ms: i64 = start_timeout_ms,
+    /// Events the extension pushed that nobody has read yet (JSON
+    /// payloads, owned here).
+    inbox: std.ArrayList([]const u8) = .empty,
+    /// Read from the process and not yet used up.
+    carry: std.ArrayList(u8) = .empty,
+    used: usize = 0,
+    /// The words of the last `ok:false`, for the caller's message.
+    last_error: []const u8 = "",
+
+    pub fn deinit(self: *Extension) void {
+        if (self.closed) return;
+        self.closed = true;
+        if (self.child.id) |id| {
+            const pid: std.posix.pid_t = @intCast(id);
+            std.posix.kill(pid, .TERM) catch {};
+            (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(@intCast(exit_grace_ms)), .clock = .boot } }).sleep(self.io) catch {};
+            std.posix.kill(pid, .KILL) catch {};
+            _ = self.child.wait(self.io) catch {};
+        }
+    }
+
+    /// Take the extension out: its contributions go with it, and the
+    /// caller learns the cause, not just that something went wrong.
+    fn fault(self: *Extension, err: ExtError) ExtError {
+        if (!self.faulted) {
+            self.faulted = true;
+            self.why = self.alloc.dupe(u8, @errorName(err)) catch @errorName(err);
+        }
+        self.deinit();
+        return err;
+    }
+
+    /// The same, for a frame that is well-formed enough to read but
+    /// says something the harness cannot accept: the reason is kept.
+    fn refuse(self: *Extension, why: []const u8) ExtError {
+        if (!self.faulted) {
+            self.faulted = true;
+            self.why = self.alloc.dupe(u8, why) catch why;
+        }
+        self.deinit();
+        return error.ProtocolError;
+    }
+
+    /// Launch the entry and read the catalog. The process inherits the
+    /// harness's environment and cwd; its stderr passes through, as an
+    /// MCP server's does. On any error the child is gone when this
+    /// returns.
+    pub fn start(alloc: std.mem.Allocator, io: std.Io, m: Manifest) ExtError!Extension {
+        var argv: std.ArrayList([]const u8) = .empty;
+        argv.append(alloc, entryPath(alloc, m)) catch return error.OutOfMemory;
+        argv.appendSlice(alloc, m.args) catch return error.OutOfMemory;
+        const child = std.process.spawn(io, .{
+            .argv = argv.items,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+            .pgid = 0,
+        }) catch return error.SpawnFailed;
+        var self = Extension{ .alloc = alloc, .io = io, .child = child, .manifest = m };
+        errdefer self.deinit();
+        try self.handshake();
+        return self;
+    }
+
+    /// A relative entry resolves against the manifest directory; one
+    /// without a separator is a program on PATH and runs as named.
+    fn entryPath(alloc: std.mem.Allocator, m: Manifest) []const u8 {
+        if (std.mem.indexOfScalar(u8, m.entry, '/') == null) return m.entry;
+        return std.fmt.allocPrint(alloc, "{s}/{s}", .{ m.dir, std.mem.trimStart(u8, m.entry, "./") }) catch m.entry;
+    }
+
+    /// `{"type":"hello","api":1,...}` in; the catalog out.
+    fn handshake(self: *Extension) ExtError!void {
+        self.timeout_ms = start_timeout_ms;
+        var aw: std.Io.Writer.Allocating = .init(self.alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("{\"type\":\"hello\",\"api\":1,\"id\":") catch return error.OutOfMemory;
+        std.json.Stringify.value(self.manifest.id, .{}, w) catch return error.OutOfMemory;
+        w.writeAll(",\"version\":") catch return error.OutOfMemory;
+        std.json.Stringify.value(self.manifest.version, .{}, w) catch return error.OutOfMemory;
+        w.writeAll("}\n") catch return error.OutOfMemory;
+        self.send(aw.written()) catch |e| return if (e == error.Interrupted) e else self.fault(e);
+        const deadline = nowMs(self.io) + start_timeout_ms;
+        const line = self.nextLine(deadline) catch |e| return self.fault(e);
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, line, .{}) catch return self.fault(error.BadJson);
+        if (parsed != .object) return self.refuse("catalog is not an object");
+        const o = parsed.object;
+        const kind = o.get("type") orelse return self.refuse("no type");
+        if (kind != .string or !std.mem.eql(u8, kind.string, "catalog")) return self.refuse("expected a catalog");
+        if (o.get("api")) |api| if (api != .integer or api.integer != api_version) return self.refuse("api version");
+        try self.readCatalog(o);
+        self.timeout_ms = call_timeout_ms;
+    }
+
+    fn readCatalog(self: *Extension, o: std.json.ObjectMap) ExtError!void {
+        var ts: std.ArrayList(llm.Tool) = .empty;
+        var names: std.ArrayList([]const u8) = .empty;
+        if (o.get("tools")) |t| {
+            if (t != .array) return self.refuse("tools is not an array");
+            for (t.array.items) |item| {
+                if (item != .object) return self.refuse("a tool is not an object");
+                const ti = item.object;
+                const name_v = ti.get("name") orelse return self.refuse("a tool has no name");
+                if (name_v != .string or name_v.string.len == 0 or !validId(name_v.string)) return self.refuse("a tool's name");
+                const desc = if (ti.get("description")) |d| (if (d == .string) d.string else "") else "";
+                var schema: []const u8 = "{\"type\":\"object\",\"properties\":{}}";
+                if (ti.get("parameters")) |p| {
+                    var aw: std.Io.Writer.Allocating = .init(self.alloc);
+                    std.json.Stringify.value(p, .{}, &aw.writer) catch return error.OutOfMemory;
+                    schema = aw.toOwnedSlice() catch return error.OutOfMemory;
+                }
+                ts.append(self.alloc, .{
+                    .name = std.fmt.allocPrint(self.alloc, "{s}__{s}", .{ self.manifest.id, name_v.string }) catch return error.OutOfMemory,
+                    .description = self.alloc.dupe(u8, desc) catch return error.OutOfMemory,
+                    .parameters_json = schema,
+                }) catch return error.OutOfMemory;
+                names.append(self.alloc, self.alloc.dupe(u8, name_v.string) catch return error.OutOfMemory) catch return error.OutOfMemory;
+            }
+        }
+        self.tools = ts.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+        self.tool_names = names.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+
+        var cmds: std.ArrayList(Command) = .empty;
+        if (o.get("commands")) |c| {
+            if (c != .array) return self.refuse("commands is not an array");
+            for (c.array.items) |item| {
+                if (item != .object) return self.refuse("a command is not an object");
+                const ci = item.object;
+                const name_v = ci.get("name") orelse return self.refuse("a command has no name");
+                if (name_v != .string or !validId(name_v.string)) return self.refuse("a command's name");
+                const desc = if (ci.get("description")) |d| (if (d == .string) d.string else "") else "";
+                cmds.append(self.alloc, .{
+                    .name = self.alloc.dupe(u8, name_v.string) catch return error.OutOfMemory,
+                    .description = self.alloc.dupe(u8, desc) catch return error.OutOfMemory,
+                }) catch return error.OutOfMemory;
+            }
+        }
+        self.commands = cmds.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+
+        var chords: std.ArrayList(Chord) = .empty;
+        if (o.get("keys")) |k| {
+            if (k != .array) return self.refuse("keys is not an array");
+            for (k.array.items) |item| {
+                if (item != .string) return self.refuse("a key is not a chord string");
+                const chord = Chord.parse(self.alloc, item.string) orelse return self.refuse("a key chord");
+                chords.append(self.alloc, chord) catch return error.OutOfMemory;
+            }
+        }
+        self.chords = chords.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+
+        var hooks: std.ArrayList(Hook) = .empty;
+        if (o.get("hooks")) |h| {
+            if (h != .array) return self.refuse("hooks is not an array");
+            for (h.array.items) |item| {
+                if (item != .string) return self.refuse("a hook is not a name");
+                const hook = Hook.parse(item.string) orelse return self.refuse("a hook's name");
+                hooks.append(self.alloc, hook) catch return error.OutOfMemory;
+            }
+        }
+        self.hooks = hooks.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+    }
+
+    pub fn hasHook(self: *const Extension, h: Hook) bool {
+        for (self.hooks) |x| if (x == h) return true;
+        return false;
+    }
+
+    /// The chord matching a key, if the extension listens for one.
+    pub fn chordFor(self: *const Extension, c: Chord) ?Chord {
+        for (self.chords) |x| {
+            if (x.ctrl == c.ctrl and x.alt == c.alt and x.shift == c.shift and std.mem.eql(u8, x.key, c.key)) return x;
+        }
+        return null;
+    }
+
+
+    fn nextRequestId(self: *Extension) i64 {
+        const id = self.next_id;
+        self.next_id += 1;
+        return id;
+    }
+
+    fn send(self: *Extension, message: []const u8) ExtError!void {
+        const stdin = self.child.stdin orelse return error.ProtocolError;
+        var rest = message;
+        const deadline = nowMs(self.io) + 10_000;
+        while (rest.len > 0) {
+            self.waitReady(stdin, std.posix.POLL.OUT, deadline) catch |e| return e;
+            const part = rest[0..@min(rest.len, 512)];
+            stdin.writeStreamingAll(self.io, part) catch return error.ProtocolError;
+            rest = rest[part.len..];
+        }
+    }
+
+    fn waitReady(self: *Extension, file: std.Io.File, events: i16, deadline: i64) ExtError!void {
+        while (true) {
+            if (self.interrupt) |flag| if (flag.load(.acquire)) return error.Interrupted;
+            if (nowMs(self.io) >= deadline) return error.Timeout;
+            var fds = [1]std.posix.pollfd{.{ .fd = file.handle, .events = events, .revents = 0 }};
+            const ready = std.posix.poll(&fds, 100) catch return error.ProtocolError;
+            if (ready > 0) return;
+        }
+    }
+
+    /// The next frame from the extension, valid until the next call.
+    fn nextLine(self: *Extension, deadline: i64) ExtError![]const u8 {
+        const stdout = self.child.stdout orelse return error.ProtocolError;
+        self.carry.replaceRangeAssumeCapacity(0, self.used, &.{});
+        self.used = 0;
+        var seen: usize = 0;
+        while (true) {
+            if (std.mem.indexOfScalarPos(u8, self.carry.items, seen, '\n')) |end| {
+                self.used = end + 1;
+                return self.carry.items[0..end];
+            }
+            seen = self.carry.items.len;
+            if (seen > max_line_bytes) return error.ProtocolError;
+            try self.waitReady(stdout, std.posix.POLL.IN, deadline);
+            var buf: [16 * 1024]u8 = undefined;
+            const n = std.posix.read(stdout.handle, &buf) catch return error.ProtocolError;
+            if (n == 0) return error.ProtocolError; // it hung up
+            try self.carry.appendSlice(self.alloc, buf[0..n]);
+        }
+    }
+
+    /// One request and its response, as the `result` object. Frames the
+    /// extension pushes meanwhile (events) are queued in `inbox`.
+    pub fn request(self: *Extension, op: []const u8, payload_json: []const u8) ExtError!std.json.Value {
+        if (self.closed or self.faulted) return error.SpawnFailed;
+        const deadline = nowMs(self.io) + self.timeout_ms;
+        const id = self.nextRequestId();
+        var aw: std.Io.Writer.Allocating = .init(self.alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.print("{{\"type\":\"request\",\"id\":{d},\"op\":", .{id}) catch return error.OutOfMemory;
+        std.json.Stringify.value(op, .{}, w) catch return error.OutOfMemory;
+        w.writeAll(",\"payload\":") catch return error.OutOfMemory;
+        w.writeAll(if (payload_json.len > 0) payload_json else "{}") catch return error.OutOfMemory;
+        w.writeAll("}\n") catch return error.OutOfMemory;
+        self.send(aw.written()) catch |e| return if (e == error.Interrupted) e else self.fault(e);
+        while (true) {
+            const line = self.nextLine(deadline) catch |e| return switch (e) {
+                // The user cut the call; the extension is still sound.
+                error.Interrupted => e,
+                else => self.fault(e),
+            };
+            const trimmed = std.mem.trim(u8, line, " \r\n\t");
+            if (trimmed.len == 0) continue;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.alloc, trimmed, .{}) catch return self.fault(error.BadJson);
+            if (parsed != .object) return self.refuse("a frame is not an object");
+            const o = parsed.object;
+            const kind = o.get("type") orelse return self.refuse("a frame has no type");
+            if (kind != .string) return self.refuse("a frame's type");
+            if (std.mem.eql(u8, kind.string, "event")) {
+                // Kept for the UI, as one JSON object of our own making:
+                // the frame's bytes are the reader's carry, reused.
+                var ew: std.Io.Writer.Allocating = .init(self.alloc);
+                w2: {
+                    const ew_w = &ew.writer;
+                    ew_w.writeAll("{\"name\":") catch break :w2;
+                    std.json.Stringify.value(if (o.get("name")) |n| (if (n == .string) n.string else "") else "", .{}, ew_w) catch break :w2;
+                    ew_w.writeAll(",\"event\":") catch break :w2;
+                    std.json.Stringify.value(o.get("event") orelse .null, .{}, ew_w) catch break :w2;
+                    ew_w.writeAll("}") catch break :w2;
+                }
+                const body = ew.toOwnedSlice() catch "";
+                if (body.len > 0) self.inbox.append(self.alloc, body) catch {};
+                continue;
+            }
+            const rid = o.get("id") orelse return self.refuse("a response has no id");
+            if (rid != .integer or rid.integer != id) {
+                // A late answer to one we gave up on: not this one's.
+                continue;
+            }
+            if (o.get("ok")) |ok| {
+                if (ok == .bool and !ok.bool) {
+                    self.last_error = if (o.get("error")) |e| (if (e == .string) self.alloc.dupe(u8, e.string) catch "" else "") else "";
+                    return error.Failed;
+                }
+            }
+            return o.get("result") orelse .null;
+        }
+    }
+
+    /// Fire-and-forget: a notification needs no answer.
+    pub fn notify(self: *Extension, op: []const u8, payload_json: []const u8) ExtError!void {
+        if (self.closed or self.faulted) return error.SpawnFailed;
+        var aw: std.Io.Writer.Allocating = .init(self.alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("{\"type\":\"notify\",\"op\":") catch return error.OutOfMemory;
+        std.json.Stringify.value(op, .{}, w) catch return error.OutOfMemory;
+        w.writeAll(",\"payload\":") catch return error.OutOfMemory;
+        w.writeAll(if (payload_json.len > 0) payload_json else "{}") catch return error.OutOfMemory;
+        w.writeAll("}\n") catch return error.OutOfMemory;
+        self.send(aw.written()) catch |e| return if (e == error.Interrupted) e else self.fault(e);
+    }
+
+    /// Call one of its tools for the model. `tool` is the extension's
+    /// own name (not the prefixed one the model sees).
+    pub fn callTool(self: *Extension, tool: []const u8, args_json: []const u8) ExtError!tools.Result {
+        var aw: std.Io.Writer.Allocating = .init(self.alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("{\"tool\":") catch return error.OutOfMemory;
+        std.json.Stringify.value(tool, .{}, w) catch return error.OutOfMemory;
+        w.writeAll(",\"arguments\":") catch return error.OutOfMemory;
+        w.writeAll(if (args_json.len > 0) args_json else "{}") catch return error.OutOfMemory;
+        w.writeAll("}") catch return error.OutOfMemory;
+        const result = try self.request("tool_call", aw.written());
+        if (result != .object) return self.refuse("a tool result is not an object");
+        const text = if (result.object.get("text")) |t| (if (t == .string) t.string else "") else "";
+        const failed = if (result.object.get("isError")) |e| (e == .bool and e.bool) else false;
+        return .{ .text = self.alloc.dupe(u8, text) catch return error.OutOfMemory, .failed = failed };
+    }
+
+    /// Run one of its commands for the user; the text prints.
+    pub fn runCommand(self: *Extension, command: []const u8, args: []const u8) ExtError![]const u8 {
+        var aw: std.Io.Writer.Allocating = .init(self.alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("{\"command\":") catch return error.OutOfMemory;
+        std.json.Stringify.value(command, .{}, w) catch return error.OutOfMemory;
+        w.writeAll(",\"args\":") catch return error.OutOfMemory;
+        std.json.Stringify.value(args, .{}, w) catch return error.OutOfMemory;
+        w.writeAll("}") catch return error.OutOfMemory;
+        const result = try self.request("command", aw.written());
+        if (result != .object) return self.refuse("a command result is not an object");
+        const text = if (result.object.get("text")) |t| (if (t == .string) t.string else "") else "";
+        return self.alloc.dupe(u8, text) catch return error.OutOfMemory;
+    }
+
+    /// Run a hook. Observer hooks may return `{"text":"..."}` the UI
+    /// shows, or nothing.
+    pub fn runHook(self: *Extension, hook: Hook, payload_json: []const u8) ExtError!?[]const u8 {
+        const result = try self.request(@tagName(hook), payload_json);
+        if (result != .object) return null;
+        const text = if (result.object.get("text")) |t| (if (t == .string) t.string else "") else "";
+        if (text.len == 0) return null;
+        return self.alloc.dupe(u8, text) catch return error.OutOfMemory;
+    }
+};
+
+// ---- all of them ------------------------------------------------------------
+
+/// Every live extension, for a Turn to offer and dispatch through,
+/// alongside `McpServers`. A faulted one is skipped by every method.
+pub const Extensions = struct {
+    list: []*Extension = &.{},
+
+    /// The tool definitions the model sees, prefixed `<id>__<tool>`.
+    pub fn defs(self: *const Extensions, alloc: std.mem.Allocator) ![]const llm.Tool {
+        var total: usize = 0;
+        for (self.list) |e| if (!e.faulted) {
+            total += e.tools.len;
+        };
+        const out = try alloc.alloc(llm.Tool, total);
+        var i: usize = 0;
+        for (self.list) |e| {
+            if (e.faulted) continue;
+            @memcpy(out[i .. i + e.tools.len], e.tools);
+            i += e.tools.len;
+        }
+        return out;
+    }
+
+    fn owner(self: *const Extensions, name: []const u8) ?*Extension {
+        for (self.list) |e| {
+            if (e.faulted) continue;
+            if (!std.mem.startsWith(u8, name, e.manifest.id)) continue;
+            const rest = name[e.manifest.id.len..];
+            if (std.mem.startsWith(u8, rest, "__")) return e;
+        }
+        return null;
+    }
+
+    /// Dispatch a model call to the extension owning `name`; null when
+    /// no extension does (the caller falls through to the built-ins).
+    pub fn dispatch(self: *const Extensions, alloc: std.mem.Allocator, name: []const u8, args_json: []const u8) ?tools.Result {
+        const e = self.owner(name) orelse return null;
+        const tool = name[e.manifest.id.len + 2 ..];
+        const res = e.callTool(tool, args_json) catch |err| {
+            const why: []const u8 = if (err == error.Failed and e.last_error.len > 0)
+                e.last_error
+            else switch (err) {
+                error.Timeout => "timed out waiting for the extension; it may still be working on the call",
+                error.Interrupted => "interrupted by user; the extension may still be working on the call",
+                else => @errorName(err),
+            };
+            const text = std.fmt.allocPrint(alloc, "extension {s} failed: {s}", .{ e.manifest.id, why }) catch "extension call failed.";
+            if (err != error.Failed and err != error.Timeout and err != error.Interrupted) e.refuse(why) catch {};
+            return .{ .text = text, .failed = true };
+        };
+        const text = tools.clip(alloc, res.text, tools.max_output_bytes, "ask the tool for less at a time") catch res.text;
+        return .{ .text = text, .failed = res.failed };
+    }
+
+    /// Tell every extension that subscribed to `hook`. A fault in one
+    /// is noted and the rest still run; texts are returned for the UI.
+    pub fn hook(self: *Extensions, alloc: std.mem.Allocator, h: Hook, payload_json: []const u8, notes: ?*std.ArrayList([]const u8)) void {
+        for (self.list) |e| {
+            if (e.faulted or !e.hasHook(h)) continue;
+            const text = e.runHook(h, payload_json) catch |err| {
+                if (notes) |n| n.append(alloc, std.fmt.allocPrint(alloc, "extension {s}: {s} ({s})", .{ e.manifest.id, @tagName(h), @errorName(err) }) catch continue) catch {};
+                if (err != error.Failed and err != error.Timeout and err != error.Interrupted) _ = e.fault(err);
+                continue;
+            };
+            if (text) |t| if (notes) |n| {
+                n.append(alloc, std.fmt.allocPrint(alloc, "{s}: {s}", .{ e.manifest.id, t }) catch continue) catch {};
+            };
+        }
+    }
+
+    pub fn closeAll(self: *Extensions) void {
+        for (self.list) |e| e.deinit();
+    }
+};
+
+fn nowMs(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+
+// ---- tests ----------------------------------------------------------------
+
+const testing = std.testing;
+
+/// A manifest directory holding the echo script (copied from src/).
+fn echoDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
+    const tmp = testing.tmpDir(.{});
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    // The test cwd is the repo root.
+    const src = try std.Io.Dir.cwd().readFileAlloc(io, "src/ext_echo.py", a, .limited(1 << 20));
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
+    defer d.close(io);
+    try d.writeFile(io, .{ .sub_path = "echo.py", .data = src });
+    // An entry is run as it is: the file must be executable.
+    {
+        const z = try std.fmt.allocPrintSentinel(a, "{s}/echo.py", .{dir}, 0);
+        try testing.expectEqual(@as(c_int, 0), std.c.fchmodat(std.posix.AT.FDCWD, z, 0o755, 0));
+    }
+    try d.writeFile(io, .{ .sub_path = "zigharness-ext.json", .data =
+        \\{"id":"echo","version":"0.1.0","entry":"./echo.py","args":["ignored"]}
+    });
+    return dir;
+}
+
+test "manifest: id, entry and args; a bad id, a path out, or a wrong api is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const dir = try echoDir(a, io);
+    const m = try loadManifest(a, io, dir);
+    try testing.expectEqualStrings("echo", m.id);
+    try testing.expectEqualStrings("./echo.py", m.entry);
+    try testing.expectEqualStrings("ignored", m.args[0]);
+
+    const tmp = testing.tmpDir(.{});
+    const bad = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var d = try std.Io.Dir.cwd().openDir(io, bad, .{});
+    defer d.close(io);
+    const cases = [_][]const u8{
+        \\{"id":"Echo","entry":"x"}
+        ,
+        \\{"id":"ok","entry":"../elsewhere/x"}
+        ,
+        \\{"id":"ok","entry":"/bin/sh"}
+        ,
+        \\{"id":"ok","entry":"x","api":2}
+        ,
+        \\{"id":"ok"}
+        ,
+        \\{"id":"ok","entry":"x","args":"nope"}
+        ,
+        "not json",
+    };
+    for (cases) |text| {
+        try d.writeFile(io, .{ .sub_path = "zigharness-ext.json", .data = text });
+        try testing.expectError(error.ManifestInvalid, loadManifest(a, io, bad));
+    }
+}
+
+test "chord: parsed and printed; junk and doubles refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const c = Chord.parse(arena.allocator(), "Ctrl+Alt+V").?;
+    try testing.expect(c.ctrl and c.alt and !c.shift);
+    try testing.expectEqualStrings("v", c.key);
+    const f = Chord.parse(arena.allocator(), "shift+f2").?;
+    try testing.expect(f.shift and !f.ctrl);
+    try testing.expectEqualStrings("f2", f.key);
+    const ca = arena.allocator();
+    try testing.expect(Chord.parse(ca, "v") != null);
+    try testing.expect(Chord.parse(ca, "ctrl+ctrl+v") == null);
+    try testing.expect(Chord.parse(ca, "a+b") == null);
+    try testing.expect(Chord.parse(ca, "") == null);
+    try testing.expect(Chord.parse(ca, "ctrl+") == null);
+    try testing.expect(Chord.parse(ca, "ctrl+escape") == null);
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try c.format(&w);
+    try testing.expectEqualStrings("ctrl+alt+v", w.buffered());
+}
+
+test "extension: hello, catalog, a tool call, a failure, an event, a command, a hook" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var e = try Extension.start(a, io, try loadManifest(a, io, try echoDir(a, io)));
+    defer e.deinit();
+    try testing.expectEqual(@as(usize, 4), e.tools.len);
+    try testing.expectEqualStrings("echo__echo", e.tools[0].name);
+    try testing.expectEqualStrings("push", e.tool_names[1]);
+    try testing.expectEqual(@as(usize, 1), e.commands.len);
+    try testing.expectEqual(@as(usize, 1), e.chords.len);
+    try testing.expect(e.hasHook(.key_up));
+    try testing.expect(e.hasHook(.session_start));
+
+    // Through the set, as the agent would.
+    var set = Extensions{ .list = try a.dupe(*Extension, &.{&e}) };
+    const defs = try set.defs(a);
+    try testing.expectEqual(@as(usize, 4), defs.len);
+    try testing.expect(set.dispatch(a, "read", "{}") == null);
+    try testing.expect(set.dispatch(a, "other__echo", "{}") == null);
+    const r = set.dispatch(a, "echo__echo", "{\"text\":\"hi\"}").?;
+    try testing.expect(!r.failed);
+    try testing.expectEqualStrings("{\"text\": \"hi\"}", r.text);
+    const f = set.dispatch(a, "echo__fail", "{}").?;
+    try testing.expect(f.failed);
+    try testing.expect(std.mem.indexOf(u8, f.text, "it refuses on principle") != null);
+    // A failed tool is a failed result, not a fault: the next call works.
+    _ = set.dispatch(a, "echo__echo", "{}").?;
+    // An event pushed while a call was in flight is queued for the UI.
+    _ = set.dispatch(a, "echo__push", "{\"text\":\"tap\"}").?;
+    try testing.expectEqual(@as(usize, 1), e.inbox.items.len);
+    try testing.expectEqualStrings("{\"name\":\"transcript\",\"event\":{\"text\":\"tap\"}}", e.inbox.items[0]);
+
+    const said = try e.runCommand("hello", "there");
+    try testing.expectEqualStrings("hello there", said);
+    const note = try e.runHook(.turn_end, "{}");
+    try testing.expect(note == null);
+    const t = try e.runHook(.tool_result, "{}");
+    try testing.expect(t == null);
+}
+
+test "extension: a slow call is cut by the timeout, and the extension is then faulted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var e = try Extension.start(a, io, try loadManifest(a, io, try echoDir(a, io)));
+    defer e.deinit();
+    e.timeout_ms = 300;
+    try testing.expectError(error.Timeout, e.callTool("slow", "{\"ms\":5000}"));
+    try testing.expect(e.faulted);
+    try testing.expect(e.closed);
+    var set = Extensions{ .list = try a.dupe(*Extension, &.{&e}) };
+    try testing.expectEqual(@as(usize, 0), (try set.defs(a)).len);
+}
+
+test "extension: an interrupt ends the call in flight, without a fault" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var e = try Extension.start(a, io, try loadManifest(a, io, try echoDir(a, io)));
+    defer e.deinit();
+    var flag = std.atomic.Value(bool).init(true);
+    e.interrupt = &flag;
+    try testing.expectError(error.Interrupted, e.callTool("slow", "{\"ms\":5000}"));
+    try testing.expect(!e.faulted);
+}
