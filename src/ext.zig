@@ -830,7 +830,7 @@ pub const Extensions = struct {
                 e.last_error
             else switch (err) {
                 error.Timeout => "timed out waiting for the extension; it may still be working on the call",
-                error.Interrupted => "interrupted by user; the extension may still be working on the call",
+                error.Interrupted => "interrupted by user; the extension was told to stop",
                 else => @errorName(err),
             };
             const text = std.fmt.allocPrint(alloc, "extension {s} failed: {s}", .{ e.manifest.id, why }) catch "extension call failed.";
