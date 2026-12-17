@@ -50,6 +50,8 @@ pub const Store = struct {
         model: []const u8,
         created_ms: i64,
         turn_count: usize,
+        /// How its first prompt begins.
+        title: []const u8,
     };
 
     /// List all sessions newest-first. Strings are duped from `alloc`.
@@ -63,8 +65,12 @@ pub const Store = struct {
             const s = e.member;
             const turns = (try tx.get(s, .turns)).?;
             const n = try tx.seqCount(turns);
+            var title: []const u8 = "";
+            var first = try tx.seqIter(turns);
+            if (first.next()) |t| title = try openingWords(alloc, try tx.get(t.member, .messages_json));
             try out.append(alloc, .{
                 .serial = s.oid.serial,
+                .title = title,
                 .cwd = try alloc.dupe(u8, try tx.get(s, .cwd)),
                 .model = try alloc.dupe(u8, try tx.get(s, .model)),
                 .created_ms = try tx.get(s, .created_ms),
@@ -163,6 +169,19 @@ pub const Store = struct {
 /// builds the Ref for us).
 fn rootName(alloc: std.mem.Allocator, serial: u64) ![]u8 {
     return std.fmt.allocPrint(alloc, "session.{d}", .{serial});
+}
+
+/// The start of the prompt in a stored turn, without parsing what follows:
+/// that can be a megabyte of tool output, and this is for every session.
+fn openingWords(alloc: std.mem.Allocator, json: []const u8) ![]const u8 {
+    const lead = "[{\"role\":\"user\",\"content\":\"";
+    if (!std.mem.startsWith(u8, json, lead)) return "";
+    var i = lead.len;
+    while (i < json.len and json[i] != '"' and i < lead.len + 400) i += if (json[i] == '\\' and i + 1 < json.len) (if (json[i + 1] == 'u') 6 else 2) else 1;
+    i = @min(i, json.len);
+    while (i > lead.len and i < json.len and json[i] & 0xC0 == 0x80) i -= 1;
+    const quoted = try std.mem.concat(alloc, u8, &.{ json[lead.len - 1 .. i], "\"" });
+    return std.json.parseFromSliceLeaky([]const u8, alloc, quoted, .{}) catch "";
 }
 
 /// Parse a stored turn's JSON array into Messages (strings duped into alloc).
