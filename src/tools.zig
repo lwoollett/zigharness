@@ -52,7 +52,7 @@ pub const Context = struct {
 // ---- Tool schemas (JSON Schema for the arguments object).
 
 pub const read_schema =
-    \\{"type":"object","properties":{"path":{"type":"string","description":"File path, absolute or relative to the working directory."},"offset":{"type":"integer","description":"1-based line number to start from.","default":1},"limit":{"type":"integer","description":"Maximum number of lines to return."}},"required":["path"]}
+    \\{"type":"object","properties":{"path":{"type":"string","description":"File path, absolute or relative to the working directory."},"offset":{"type":"integer","description":"1-based line number to start from.","default":1},"limit":{"type":"integer","description":"Maximum number of lines to return. Default: all that fit."}},"required":["path"]}
 ++ "";
 
 pub const bash_schema =
@@ -60,7 +60,7 @@ pub const bash_schema =
 ++ "";
 
 pub const edit_schema =
-    \\{"type":"object","properties":{"path":{"type":"string","description":"File to edit."},"oldText":{"type":"string","description":"Exact text to replace. Must match exactly once in the file."},"newText":{"type":"string","description":"Replacement text."}},"required":["path","oldText","newText"]}
+    \\{"type":"object","properties":{"path":{"type":"string","description":"File to edit."},"oldText":{"type":"string","description":"The text to replace, exactly as it is in the file, without line numbers. Must occur once."},"newText":{"type":"string","description":"What to put in its place. Empty deletes it."}},"required":["path","oldText","newText"]}
 ++ "";
 
 pub const trim_schema =
