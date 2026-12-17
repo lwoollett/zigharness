@@ -120,18 +120,25 @@ pub fn discover(alloc: std.mem.Allocator, io: std.Io, home: ?[]const u8, spec: ?
     }
     if (home) |h| {
         const root = try std.fmt.allocPrint(alloc, "{s}/.zigharness/extensions", .{h});
+        // Names first, the directory closed, then each manifest probed:
+        // the Threaded Io backend reuses fd numbers, and a file open
+        // nested inside a live readdir hands the directory's fd back.
+        var names: std.ArrayList([]const u8) = .empty;
         if (std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true })) |root_dir| {
             var rd = root_dir;
             defer rd.close(io);
-            var walk = rd.iterate(io);
-            while (walk.next(io) catch null) |entry| {
+            var it = rd.iterateAssumeFirstIteration();
+            while (it.next(io) catch null) |entry| {
                 if (entry.kind != .directory) continue;
-                const dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, entry.name });
-                if (std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(alloc, "{s}/zigharness-ext.json", .{dir}), .{})) |_| {
-                    addManifest(alloc, io, &out, &seen, dir, notes);
-                } else |_| {}
+                try names.append(alloc, try alloc.dupe(u8, entry.name));
             }
         } else |_| {}
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        for (names.items) |name| addManifest(alloc, io, &out, &seen, try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, name }), notes);
     }
     return out.toOwnedSlice(alloc);
 }
@@ -196,13 +203,13 @@ pub const Chord = struct {
                 last = part;
             }
         }
-        // The key is one character, or f1..f12 (case-folded below).
-        const ok = last.len == 1 and std.ascii.isAlphanumeric(last[0]) or
-            last.len <= 3 and (last[0] == 'f' or last[0] == 'F') and
-            std.fmt.parseInt(u8, last[1..], 10) catch 0 >= 1 and
-            (std.fmt.parseInt(u8, last[1..], 10) catch 0) <= 12;
-        if (!ok) return null;
-        c.key = std.ascii.allocLowerString(alloc, last) catch return null;
+        // The key is one character, or a name: f1..f12, enter, tab, space.
+        const lower_hint = std.ascii.allocLowerString(alloc, last) catch return null;
+        if (keyCode(lower_hint) == null) {
+            alloc.free(lower_hint);
+            return null;
+        }
+        c.key = lower_hint;
         return c;
     }
 
@@ -229,6 +236,35 @@ pub const Hook = enum {
     }
 };
 
+/// The chord name for a CSI-u code point: the letter, digit, `f<n>`,
+/// or a special key's name; null for one no chord can name.
+pub fn keyName(alloc: std.mem.Allocator, code: u21) ?[]const u8 {
+    if (code == 13) return alloc.dupe(u8, "enter") catch null;
+    if (code == 9) return alloc.dupe(u8, "tab") catch null;
+    if (code == 32) return alloc.dupe(u8, "space") catch null;
+    if (code >= 'a' and code <= 'z') return alloc.dupe(u8, &[1]u8{@intCast(code)}) catch null;
+    if (code >= '0' and code <= '9') return alloc.dupe(u8, &[1]u8{@intCast(code)}) catch null;
+    if (code >= 57344 and code <= 57355) return std.fmt.allocPrint(alloc, "f{d}", .{code - 57343}) catch null;
+    return null;
+}
+
+/// The code point a chord's key names, as CSI u reports it.
+pub fn keyCode(name: []const u8) ?u21 {
+    if (name.len == 1) {
+        const c = name[0];
+        if (c >= 'a' and c <= 'z' or c >= '0' and c <= '9') return c;
+        return null;
+    }
+    if (std.mem.eql(u8, name, "enter")) return 13;
+    if (std.mem.eql(u8, name, "tab")) return 9;
+    if (std.mem.eql(u8, name, "space")) return 32;
+    if (name[0] == 'f') {
+        const n = std.fmt.parseInt(u21, name[1..], 10) catch return null;
+        if (n >= 1 and n <= 12) return 57343 + n;
+    }
+    return null;
+}
+
 // ---- one live extension ---------------------------------------------------
 
 /// A running extension: its process, what it offers, and the line
@@ -236,7 +272,8 @@ pub const Hook = enum {
 pub const Extension = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    child: std.process.Child,
+    /// Null once it was closed, or for one that never started.
+    child: ?std.process.Child,
     manifest: Manifest,
     tools: []llm.Tool = &.{},
     /// The extension's own name for each entry of `tools`.
@@ -263,18 +300,18 @@ pub const Extension = struct {
     pub fn deinit(self: *Extension) void {
         if (self.closed) return;
         self.closed = true;
-        if (self.child.id) |id| {
+        if (self.child) |*child| if (child.id) |id| {
             const pid: std.posix.pid_t = @intCast(id);
             std.posix.kill(pid, .TERM) catch {};
             (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(@intCast(exit_grace_ms)), .clock = .boot } }).sleep(self.io) catch {};
             std.posix.kill(pid, .KILL) catch {};
-            _ = self.child.wait(self.io) catch {};
-        }
+            _ = child.wait(self.io) catch {};
+        };
     }
 
     /// Take the extension out: its contributions go with it, and the
     /// caller learns the cause, not just that something went wrong.
-    fn fault(self: *Extension, err: ExtError) ExtError {
+    pub fn fault(self: *Extension, err: ExtError) ExtError {
         if (!self.faulted) {
             self.faulted = true;
             self.why = self.alloc.dupe(u8, @errorName(err)) catch @errorName(err);
@@ -292,6 +329,20 @@ pub const Extension = struct {
         }
         self.deinit();
         return error.ProtocolError;
+    }
+
+    /// A record of one that could not start: faulted from birth, so
+    /// every method skips it and the UI can say why.
+    pub fn unavailable(alloc: std.mem.Allocator, io: std.Io, m: Manifest, why: []const u8) Extension {
+        return .{
+            .alloc = alloc,
+            .io = io,
+            .child = null,
+            .manifest = m,
+            .closed = true,
+            .faulted = true,
+            .why = alloc.dupe(u8, why) catch why,
+        };
     }
 
     /// Launch the entry and read the catalog. The process inherits the
@@ -435,7 +486,7 @@ pub const Extension = struct {
     }
 
     fn send(self: *Extension, message: []const u8) ExtError!void {
-        const stdin = self.child.stdin orelse return error.ProtocolError;
+        const stdin = (self.child orelse return error.ProtocolError).stdin orelse return error.ProtocolError;
         var rest = message;
         const deadline = nowMs(self.io) + 10_000;
         while (rest.len > 0) {
@@ -458,7 +509,7 @@ pub const Extension = struct {
 
     /// The next frame from the extension, valid until the next call.
     fn nextLine(self: *Extension, deadline: i64) ExtError![]const u8 {
-        const stdout = self.child.stdout orelse return error.ProtocolError;
+        const stdout = (self.child orelse return error.ProtocolError).stdout orelse return error.ProtocolError;
         self.carry.replaceRangeAssumeCapacity(0, self.used, &.{});
         self.used = 0;
         var seen: usize = 0;
@@ -649,6 +700,13 @@ pub const Extensions = struct {
         return .{ .text = text, .failed = res.failed };
     }
 
+    /// Whether any live extension asked for this hook, so a caller
+    /// can skip building its payload.
+    pub fn wants(self: *const Extensions, h: Hook) bool {
+        for (self.list) |e| if (!e.faulted and e.hasHook(h)) return true;
+        return false;
+    }
+
     /// Tell every extension that subscribed to `hook`. A fault in one
     /// is noted and the rest still run; texts are returned for the UI.
     pub fn hook(self: *Extensions, alloc: std.mem.Allocator, h: Hook, payload_json: []const u8, notes: ?*std.ArrayList([]const u8)) void {
@@ -656,7 +714,7 @@ pub const Extensions = struct {
             if (e.faulted or !e.hasHook(h)) continue;
             const text = e.runHook(h, payload_json) catch |err| {
                 if (notes) |n| n.append(alloc, std.fmt.allocPrint(alloc, "extension {s}: {s} ({s})", .{ e.manifest.id, @tagName(h), @errorName(err) }) catch continue) catch {};
-                if (err != error.Failed and err != error.Timeout and err != error.Interrupted) _ = e.fault(err);
+                if (err != error.Failed and err != error.Timeout and err != error.Interrupted) e.fault(err) catch {};
                 continue;
             };
             if (text) |t| if (notes) |n| {
@@ -824,4 +882,23 @@ test "extension: an interrupt ends the call in flight, without a fault" {
     e.interrupt = &flag;
     try testing.expectError(error.Interrupted, e.callTool("slow", "{\"ms\":5000}"));
     try testing.expect(!e.faulted);
+}
+
+test "key names: every chord key has a code and back" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "a", "z", "0", "9", "f1", "f12", "enter", "tab", "space" }) |n| {
+        const code = keyCode(n).?;
+        const back = keyName(a, code).?;
+        try testing.expectEqualStrings(n, back);
+    }
+    try testing.expect(keyCode("f0") == null);
+    try testing.expect(keyCode("f13") == null);
+    try testing.expect(keyCode("escape") == null);
+    try testing.expect(keyName(a, 57356) == null);
+    // A chord may name enter and f-keys, not escape.
+    try testing.expect(Chord.parse(a, "ctrl+enter") != null);
+    try testing.expect(Chord.parse(a, "alt+f5") != null);
+    try testing.expect(Chord.parse(a, "ctrl+escape") == null);
 }

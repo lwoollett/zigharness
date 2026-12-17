@@ -8,6 +8,7 @@ const llm = @import("llm.zig");
 const tools = @import("tools.zig");
 const store_mod = @import("store.zig");
 const mcp = @import("mcp.zig");
+const ext = @import("ext.zig");
 
 pub const tool_defs: []const llm.Tool = &.{
     .{ .name = "read", .description = "Read a file from disk. Returns numbered lines.", .parameters_json = tools.read_schema },
@@ -596,6 +597,9 @@ pub const Turn = struct {
     budget: ?*ContextBudget = null,
     /// Live MCP server connections; empty when none are configured.
     mcp_servers: *const McpServers = &.{},
+    /// Live extensions; empty when none are loaded. Their tools join the
+    /// turn as `<id>__<tool>`, beside MCP's.
+    extensions: *const ext.Extensions = &.{},
     tools_ctx: tools.Context,
     /// Set by a UI between steps to cut the turn short. This is the only
     /// way a turn ends early: there is no cap on model round-trips.
@@ -645,6 +649,7 @@ pub fn runTurn(t: Turn) !void {
     var tctx = t.tools_ctx;
     tctx.interrupt = t.interrupt;
     for (t.mcp_servers.conns) |c| c.interrupt = t.interrupt;
+    for (t.extensions.list) |e| e.interrupt = t.interrupt;
     try appendMessage(t.transcript, alloc, .{ .role = .user, .content = t.prompt });
     try t.sink.emit(t.sink.ctx, .{ .prompt = t.prompt });
 
@@ -677,6 +682,7 @@ pub fn runTurn(t: Turn) !void {
         try all_defs.appendSlice(alloc, tool_defs);
         if (t.budget != null) try all_defs.append(alloc, trim_tool_def);
         try all_defs.appendSlice(alloc, try t.mcp_servers.defs(alloc));
+        try all_defs.appendSlice(alloc, try t.extensions.defs(alloc));
         const defs = try all_defs.toOwnedSlice(alloc);
         if (t.budget) |b| {
             const dropped = try trimToFit(alloc, t.transcript, b, system.len / 4);
@@ -752,6 +758,8 @@ pub fn runTurn(t: Turn) !void {
             const res = if (std.mem.eql(u8, name, "trim"))
                 trim(&t, tctx, resArgs(call.arguments_json))
             else if (t.mcp_servers.dispatch(alloc, name, resArgs(call.arguments_json))) |r|
+                r
+            else if (t.extensions.dispatch(alloc, name, resArgs(call.arguments_json))) |r|
                 r
             else
                 tools.dispatch(tctx, name, resArgs(call.arguments_json));
