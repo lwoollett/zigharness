@@ -292,8 +292,10 @@ extension answers with its catalog:
   `enter`, `tab`, `space`) — the harness forwards as notifications
   `key_down` / `key_up`. Press *and* release need the kitty keyboard
   protocol (Ghostty, kitty, foot, WezTerm, iTerm2 with it on); the
-  harness asks the terminal once at startup, and without an answer a
-  chord toggles on each press instead.
+  harness asks the terminal once at startup, and `key_down` carries
+  `{"releases":true}` if it answered. Letting go of the key ends the
+  hold, whichever modifiers are still down; a second press does too,
+  which is how a chord works in a terminal that reports no release.
 - **hooks** are requests at the session's edges (`session_start`,
   `turn_end`, `tool_result` with the call's name, `failed`, `ms` and the
   first 8 KB of its text); a hook may answer `{"text":"..."}`, which
@@ -301,7 +303,8 @@ extension answers with its catalog:
 
 At any time an extension may push
 `{"type":"event","name":"transcript","event":{"text":"...","action":"insert"}}`
-— `"action"` is `insert` (the prompt) or `submit` (send it now); any
+— `"action"` is `insert` (the prompt) or `submit` (send it now, or leave
+it in the prompt while a turn runs); any
 other event's `text` prints as a dim `<id>: ...` line (a status, an
 error). The harness polls each
 extension once per loop, so nothing waits for a call to be open.

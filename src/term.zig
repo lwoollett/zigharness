@@ -37,7 +37,7 @@ pub const ansi = struct {
     /// types" so a key with modifiers arrives as one CSI-u frame carrying
     /// press or release, pop it on exit. A terminal without it ignores
     /// both (it may print a stray `=` or `<`; see `keysSupported`).
-    pub const keys_push = "\x1b[=3;1u";
+    pub const keys_push = "\x1b[>3u";
     pub const keys_pop = "\x1b[<u";
     /// Ask which flags the terminal has set; the reply is `CSI ? flags u`.
     pub const keys_query = "\x1b[?u";
@@ -151,6 +151,36 @@ pub const Chord = struct {
     alt: bool = false,
     shift: bool = false,
     release: bool = false,
+
+    /// The key this frame would have been without the protocol. Under it
+    /// the terminal sends ctrl+c and the like ONLY as CSI u, so a chord
+    /// nobody claims must still be that key. Null for a release, and for
+    /// one the legacy encoding gave no meaning here.
+    pub fn plain(c: Chord) ?Key {
+        if (c.release) return null;
+        switch (c.code) {
+            13 => return if (c.alt or c.shift) .alt_enter else .enter,
+            9 => return if (c.ctrl or c.alt or c.shift) null else .tab,
+            27 => return .esc,
+            8, 127 => return if (c.alt) null else .backspace,
+            else => {},
+        }
+        if (c.alt) return null;
+        if (c.ctrl) return switch (c.code) {
+            // These share a byte with another key in the legacy encoding.
+            'h' => .backspace,
+            'i' => .tab,
+            'm' => .enter,
+            '[' => .esc,
+            'a'...'g', 'j'...'l', 'n'...'z' => .{ .ctrl = @intCast(c.code) },
+            else => null,
+        };
+        // Private use: the protocol's numbers for keys without a character.
+        if (c.code >= 57344 and c.code <= 63743) return null;
+        if (c.code < 0x20 or (c.code >= 0x80 and c.code <= 0x9f)) return null;
+        if (c.shift and c.code != ' ') return null;
+        return .{ .char = c.code };
+    }
 };
 
 /// Incremental decoder for raw-mode stdin. ESC also prefixes every
@@ -249,6 +279,12 @@ pub const KeyDecoder = struct {
                         try out.append(alloc, .alt_enter);
                         return 2;
                     },
+                    // ctrl+alt+letter where the protocol is not spoken:
+                    // ESC, then the control byte.
+                    0x01...0x07, 0x0b...0x0c, 0x0e...0x1a => {
+                        try out.append(alloc, .{ .chord = .{ .code = b[1] + 'a' - 1, .ctrl = true, .alt = true } });
+                        return 2;
+                    },
                     else => {
                         try out.append(alloc, .unknown);
                         return 2;
@@ -301,7 +337,8 @@ pub const KeyDecoder = struct {
         var c = Chord{ .code = code };
         if (it.next()) |mods_str| {
             var mit = std.mem.splitScalar(u8, mods_str, ':');
-            const bits = std.fmt.parseInt(u8, mit.next() orelse "1", 10) catch return null;
+            // Up to 1+255: caps and num lock are bits here too.
+            const bits = std.fmt.parseInt(u16, mit.next() orelse "1", 10) catch return null;
             const m = bits -| 1;
             c.shift = m & 1 != 0;
             c.alt = m & 2 != 0;
@@ -330,7 +367,18 @@ pub const KeyDecoder = struct {
         return n;
     }
 
-    fn csiKey(params: []const u8, final: u8) ?Key {
+    /// `params` may carry modifiers and an event type (`1;1:3`): a release
+    /// is not a second press, and a repeat is one.
+    fn csiKey(all_params: []const u8, final: u8) ?Key {
+        var fields = std.mem.splitScalar(u8, all_params, ';');
+        const params = fields.first();
+        const mods = fields.next() orelse "";
+        const key = csiKeyName(params, final) orelse return null;
+        if (std.mem.endsWith(u8, mods, ":3")) return .unknown;
+        return key;
+    }
+
+    fn csiKeyName(params: []const u8, final: u8) ?Key {
         return switch (final) {
             'A' => .up,
             'B' => .down,
@@ -776,10 +824,32 @@ test "CSI u frames decode to chords: press, release, modifiers, repeats dropped"
     try feed(&d, alloc, &out, "\x1b[?3u");
     try testing.expectEqual(@as(usize, 1), out.items.len);
     try testing.expect(out.items[0] == .unknown);
+    // caps and num lock are modifier bits too: 1 + ctrl + both = 197
+    try feed(&d, alloc, &out, "\x1b[99;197u");
+    try testing.expectEqual(Key{ .ctrl = 'c' }, out.items[0].chord.plain().?);
+    // ctrl+alt+v where the protocol is not spoken
+    try feed(&d, alloc, &out, "\x1b\x16");
+    try testing.expectEqual(Key{ .chord = .{ .code = 'v', .ctrl = true, .alt = true } }, out.items[0]);
+    // an arrow let go is not a second press; a repeat is one
+    try feed(&d, alloc, &out, "\x1b[1;1:3A\x1b[3;1:3~\x1b[1;1:2B\x1b[3;1:2~");
+    try testing.expectEqualSlices(Key, &.{ .unknown, .unknown, .down, .delete }, out.items);
     // legacy sequences still decode beside them
     try feed(&d, alloc, &out, "\x1b[A\x1b[B\x7f");
     try testing.expectEqual(@as(usize, 3), out.items.len);
     try testing.expectEqual(Key.up, out.items[0]);
     try testing.expectEqual(Key.down, out.items[1]);
     try testing.expectEqual(Key.backspace, out.items[2]);
+}
+
+test "a chord nobody claims is the key it would have been" {
+    const testing = std.testing;
+    try testing.expectEqual(Key{ .ctrl = 'c' }, (Chord{ .code = 'c', .ctrl = true }).plain().?);
+    try testing.expectEqual(Key{ .ctrl = 'd' }, (Chord{ .code = 'd', .ctrl = true }).plain().?);
+    try testing.expectEqual(Key.alt_enter, (Chord{ .code = 13, .alt = true }).plain().?);
+    try testing.expectEqual(Key.esc, (Chord{ .code = 27 }).plain().?);
+    try testing.expectEqual(Key.backspace, (Chord{ .code = 'h', .ctrl = true }).plain().?);
+    try testing.expectEqual(Key{ .char = 'a' }, (Chord{ .code = 'a' }).plain().?);
+    try testing.expectEqual(null, (Chord{ .code = 'c', .ctrl = true, .release = true }).plain());
+    try testing.expectEqual(null, (Chord{ .code = 'v', .ctrl = true, .alt = true }).plain());
+    try testing.expectEqual(null, (Chord{ .code = 57376 }).plain());
 }

@@ -2697,6 +2697,11 @@ const PtyTui = struct {
     /// row arithmetic only goes wrong at some margins (cycles 33, 34),
     /// so a repro must match the user's terminal.
     fn spawnSized(a: std.mem.Allocator, io: std.Io, base_url: []const u8, row: u16, col: u16) !PtyTui {
+        return spawnExt(a, io, base_url, row, col, null);
+    }
+
+    /// With the extension in `ext_dir` (absolute) loaded.
+    fn spawnExt(a: std.mem.Allocator, io: std.Io, base_url: []const u8, row: u16, col: u16, ext_dir: ?[]const u8) !PtyTui {
         const bin = try harnessBin(a);
         var home = std.testing.tmpDir(.{});
         errdefer home.cleanup();
@@ -2720,6 +2725,7 @@ const PtyTui = struct {
         try env.put("ZIGHARNESS_BASE_URL", base_url);
         try env.put("ZIGHARNESS_API_KEY", "k");
         try env.put("ZIGHARNESS_MODEL", "m");
+        if (ext_dir) |d| try env.put("ZIGHARNESS_EXTENSIONS", d);
 
         const child = try std.process.spawn(io, .{
             .argv = &.{ bin, "tui" },
@@ -4394,6 +4400,49 @@ test "tui: hidden reasoning leaves a line that says how much there was" {
     try testing.expectEqual(@as(usize, 2), try seen.count(a, "▸ Thought (~6 tokens)"));
     try tui_pty.expectQuiet(a, 400);
     try tui_pty.finish(a, io);
+}
+
+test "tui: a held chord ends when its key is let go, and unclaimed keys still work" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const here = try std.process.currentPathAlloc(io, a);
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ here, try @import("ext.zig").echoDir(a, io) });
+    var tui_pty = try PtyTui.spawnExt(a, io, "http://127.0.0.1:1", 24, 100, dir);
+    defer tui_pty.abort(io);
+
+    // ctrl let go before v: the release names alt alone.
+    try tui_pty.send("\x1b[118;7u");
+    tui_pty.settle(a, 10);
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, "said while held") == null);
+    try tui_pty.send("\x1b[118;3:3u");
+    try tui_pty.expect(a, "said while held", 100);
+    // A lost release: the next press ends the hold, and its own release
+    // is then nobody's. The words join the line as words.
+    try tui_pty.send("\x1b[118;7u");
+    tui_pty.settle(a, 10);
+    try tui_pty.send("\x1b[118;7u\x1b[118;7:3u");
+    try tui_pty.expect(a, "said while held said while held", 100);
+    // Without the protocol: ESC and the control byte, twice.
+    try tui_pty.send("\x1b\x16");
+    tui_pty.settle(a, 10);
+    try tui_pty.send("\x1b\x16");
+    try tui_pty.expect(a, "said while held said while held said while held", 100);
+    tui_pty.settle(a, 10);
+
+    // ctrl+c comes only as CSI u under the protocol: it clears the line.
+    const from = tui_pty.out.items.len;
+    try tui_pty.send("\x1b[99;5u\x1b[99;5:3u");
+    tui_pty.settle(a, 10);
+    try tui_pty.send("ok");
+    const seen = try tui_pty.screen(a, from, "ok", 100);
+    try testing.expectEqual(@as(usize, 0), try seen.count(a, "held"));
+    try tui_pty.send("\x1b[99;5u");
+    tui_pty.settle(a, 10);
+    try tui_pty.finish(a, io);
+    // The mode is taken back even though this terminal never answered.
+    try testing.expect(std.mem.indexOf(u8, tui_pty.out.items, term.ansi.keys_pop) != null);
 }
 
 test "tui: piped in, a line waits for the !command before it" {

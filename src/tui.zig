@@ -428,9 +428,9 @@ const Ui = struct {
     extensions: ext.Extensions = .{},
     /// True once the terminal answered the keyboard-protocol query, so
     /// a chord's release is real; otherwise a chord toggles on press.
+    /// Only told to the extension: `onChord` handles either.
     key_releases: bool = false,
-    /// Chords held down (toggle state without release reports): the
-    /// extension's chord, by index into its list.
+    /// Chords held down: the extension's chord, by index into its list.
     held: std.ArrayList(Held) = .empty,
     show_reasoning: bool = false,
     /// Reasoning not printed yet: the start of a row, and whether an empty
@@ -1338,33 +1338,31 @@ const Ui = struct {
 
     /// A key frame from the kitty protocol. Only a chord some extension
     /// listens for is acted on; everything else falls through to the
-    /// usual keys so the decoder's extra detail costs nothing. With
-    /// release reports, down and up are sent as they come; without, a
-    /// press toggles.
+    /// usual keys so the decoder's extra detail costs nothing. Letting go
+    /// of the KEY ends the hold, whichever modifiers are still down: they
+    /// are often let go first, and the release then names fewer. A press
+    /// while it is already held is the release: the toggle of a terminal
+    /// that reports none, and the way out when one got lost (the window
+    /// changed while the key was down).
     fn onChord(self: *Ui, c: term.Chord) !void {
-        const key_name = ext.keyName(self.ui_alloc, c.code) orelse return;
+        const key_name = ext.keyName(self.ui_alloc, c.code) orelse return self.plainChord(c);
         defer self.ui_alloc.free(key_name);
         var found = false;
         for (self.extensions.list, 0..) |e, ei| {
             if (e.faulted) continue;
             for (e.chords, 0..) |ch, ci| {
-                if (ch.ctrl != c.ctrl or ch.alt != c.alt or ch.shift != c.shift or !std.mem.eql(u8, ch.key, key_name)) continue;
-                found = true;
+                if (!std.mem.eql(u8, ch.key, key_name)) continue;
                 const held_i = self.heldIndex(ei, ci);
-                if (!c.release) {
-                    if (!self.key_releases) {
-                        // Toggle: a second press is the release.
-                        if (held_i) |h| {
-                            _ = self.held.orderedRemove(h);
-                            e.notify("key_up", "{}") catch {};
-                            continue;
-                        }
-                        self.held.append(self.ui_alloc, .{ .ext_i = ei, .chord_i = ci }) catch {};
-                    }
-                    e.notify("key_down", "{}") catch {};
-                } else {
-                    if (held_i) |h| _ = self.held.orderedRemove(h);
+                const same_mods = ch.ctrl == c.ctrl and ch.alt == c.alt and ch.shift == c.shift;
+                if (!c.release and !same_mods) continue;
+                found = true;
+                if (held_i) |h| {
+                    _ = self.held.orderedRemove(h);
                     e.notify("key_up", "{}") catch {};
+                } else if (!c.release) {
+                    try self.held.append(self.ui_alloc, .{ .ext_i = ei, .chord_i = ci });
+                    // So it can say how the hold ends: let go, or press again.
+                    e.notify("key_down", if (self.key_releases) "{\"releases\":true}" else "{\"releases\":false}") catch {};
                 }
             }
         }
@@ -1380,26 +1378,10 @@ const Ui = struct {
         return null;
     }
 
-    /// A CSI-u frame nobody claimed: a modifier-free key is its plain
-    /// self (the terminal sends them this way under disambiguate mode
-    /// for keys like enter or tab); a chord with modifiers is left
-    /// alone — the legacy encoding of it also arrives, and acting on
-    /// both would do it twice.
+    /// A CSI-u frame nobody claimed is the key it stands for: under the
+    /// protocol ctrl+c arrives in no other form.
     fn plainChord(self: *Ui, c: term.Chord) !void {
-        if (c.ctrl or c.alt or c.shift or c.release) return;
-        const k: Key = switch (c.code) {
-            13 => .enter,
-            9 => .tab,
-            27 => .esc,
-            127 => .backspace,
-            else => blk: {
-                const cp: u21 = c.code;
-                const printable = cp >= 0x20 and cp != 0x7f and !(cp >= 0x80 and cp <= 0x9f);
-                if (!printable) return;
-                break :blk .{ .char = cp };
-            },
-        };
-        try self.onKey(k);
+        if (c.plain()) |k| try self.onKey(k);
     }
 
     /// `/ext`: with nothing, what is loaded; with an id and a command,
@@ -1473,8 +1455,13 @@ const Ui = struct {
                     // The model should see what was said, so a stale
                     // typed line waits rather than being lost.
                     const action = if (parsed.object.get("event")) |ev| (if (ev == .object) (if (ev.object.get("action")) |a| (if (a == .string) a.string else "insert") else "insert") else "insert") else "insert";
+                    // Words join a typed line as words, not onto its last one.
+                    if (self.input.cursor > 0 and !std.ascii.isWhitespace(self.input.buf.items[self.input.cursor - 1]) and !std.ascii.isWhitespace(text[0]))
+                        try self.input.insert(self.ui_alloc, " ");
                     try self.input.insert(self.ui_alloc, text);
-                    if (std.mem.eql(u8, action, "submit")) {
+                    // While something runs it is type-ahead, as typing is:
+                    // a second turn cannot start beside the first.
+                    if (std.mem.eql(u8, action, "submit") and !self.running()) {
                         const typed = try self.input.take(self.ui_alloc);
                         defer self.ui_alloc.free(typed);
                         if (typed.len > 0) try self.submit(typed);
@@ -1630,7 +1617,8 @@ fn keysSupported(io: std.Io, decoder: *term.KeyDecoder, alloc: std.mem.Allocator
         if (n == 0) return false;
         const before = keys.items.len;
         decoder.feed(alloc, buf[0..n], &keys) catch return false;
-        if (keys.items.len > before) return true; // something answered
+        // The reply, not a key typed meanwhile.
+        for (keys.items[before..]) |k| if (k == .unknown) return true;
     }
     return false;
 }
@@ -1721,6 +1709,7 @@ pub fn run(o: Options) !u8 {
     // wait (a name lookup cannot be cut short), the terminal is already
     // out of raw mode and ctrl+c works.
     var raw = term.RawMode{};
+    var keys_pushed = false;
     if (ui.raw_in) {
         try raw.enter();
         try term.writeOut(o.io, term.ansi.paste_on);
@@ -1732,13 +1721,16 @@ pub fn run(o: Options) !u8 {
             chords = true;
         };
         if (chords) {
+            keys_pushed = true;
             ui.key_releases = keysSupported(o.io, &ui.decoder, o.ui_alloc);
         }
     }
     defer {
         ui.close();
         if (ui.raw_in) {
-            if (ui.key_releases) term.writeOut(o.io, term.ansi.keys_pop) catch {};
+            // Pushed means popped, even when the reply came too late to
+            // be seen: the shell must not inherit the mode.
+            if (keys_pushed) term.writeOut(o.io, term.ansi.keys_pop) catch {};
             term.writeOut(o.io, term.ansi.paste_off) catch {};
             raw.exit();
         }

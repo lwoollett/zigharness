@@ -804,7 +804,7 @@ fn nowMs(io: std.Io) i64 {
 const testing = std.testing;
 
 /// A manifest directory holding the echo script (copied from src/).
-fn echoDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
+pub fn echoDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {
     const tmp = testing.tmpDir(.{});
     const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     // The test cwd is the repo root.
