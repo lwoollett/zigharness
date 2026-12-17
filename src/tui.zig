@@ -1442,11 +1442,10 @@ const Ui = struct {
     fn drainExtEvents(self: *Ui) !void {
         for (self.extensions.list) |e| {
             e.pollEvents();
-            if (e.inbox.items.len == 0) continue;
-            const items = e.inbox.toOwnedSlice(self.ui_alloc) catch continue;
+            const items = e.takeEvents(self.ui_alloc);
             defer self.ui_alloc.free(items);
             for (items) |frame| {
-                defer self.ui_alloc.free(frame);
+                defer e.alloc.free(frame);
                 const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.ui_alloc, frame, .{}) catch continue;
                 if (parsed != .object) continue;
                 const name = if (parsed.object.get("name")) |n| (if (n == .string) n.string else "") else "";

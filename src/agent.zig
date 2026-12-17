@@ -649,7 +649,10 @@ pub fn runTurn(t: Turn) !void {
     var tctx = t.tools_ctx;
     tctx.interrupt = t.interrupt;
     for (t.mcp_servers.conns) |c| c.interrupt = t.interrupt;
-    for (t.extensions.list) |e| e.interrupt = t.interrupt;
+    for (t.extensions.list) |e| {
+        e.interrupt = t.interrupt;
+        e.cwd = t.tools_ctx.cwd;
+    }
     try appendMessage(t.transcript, alloc, .{ .role = .user, .content = t.prompt });
     try t.sink.emit(t.sink.ctx, .{ .prompt = t.prompt });
 
