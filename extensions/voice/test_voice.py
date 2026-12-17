@@ -20,17 +20,17 @@ case "$*" in *list_devices*)
 esac
 echo $$ >> "$FAKE/ffmpeg.pids"
 if [ -f "$FAKE/mic-fails" ]; then echo 'Input/output error' >&2; exit 1; fi
-if [ -f "$FAKE/mic-hangs" ]; then trap '' INT; while :; do sleep 0.1; done; fi
+if [ -f "$FAKE/mic-hangs" ]; then trap '' INT; : > "$FAKE/hanging"; while :; do sleep 0.1; done; fi
 for out; do :; done
 cp "$FAKE/sample.wav" "$out"
 trap 'exit 0' INT TERM
 while :; do sleep 0.02; done
 """
 
-# Takes a while, and answers with what the file beside it says.
+# Answers with what the file beside it says, once nothing holds it back.
 WHISPER = """#!/bin/sh
 echo "$*" >> "$FAKE/whisper.args"
-sleep "${FAKE_DELAY:-0}"
+while [ -f "$FAKE/whisper-waits" ]; do sleep 0.02; done
 cat "$FAKE/says"
 """
 
@@ -105,18 +105,18 @@ class Voice(unittest.TestCase):
     def recordings(self):
         return glob.glob(self.at("zigharness-voice-*"))
 
-    def wait_no_recordings(self):
-        end = time.monotonic() + 5
-        while self.recordings() and time.monotonic() < end:
+    def wait_for(self, done):
+        end = time.monotonic() + 10
+        while not done() and time.monotonic() < end:
             time.sleep(0.02)
-        self.assertEqual(self.recordings(), [])
+        self.assertTrue(done())
 
     def test_held_key_becomes_text(self):
         self.start()
         self.hold()
         self.assertEqual(self.note(), "transcribing…")
         self.assertEqual(self.next()["event"], {"text": "Add a test, then run it.", "action": "insert"})
-        self.wait_no_recordings()
+        self.wait_for(lambda: not self.recordings())
         with open(self.at("whisper.args")) as f:
             self.assertIn("-m %s" % self.at("model.bin"), f.read())
 
@@ -126,10 +126,12 @@ class Voice(unittest.TestCase):
         self.assertIn("press the key again", self.note())
 
     def test_second_hold_while_the_first_is_transcribed(self):
-        self.start(FAKE_DELAY="0.5")
+        self.write("whisper-waits", "")
+        self.start()
         self.hold()
         self.assertEqual(self.note(), "transcribing…")
         self.hold()
+        os.unlink(self.at("whisper-waits"))
         got = [self.next() for _ in range(3)]
         self.assertEqual(sum(f["name"] == "transcript" for f in got), 2, got)
 
@@ -157,12 +159,12 @@ class Voice(unittest.TestCase):
         self.write("mic-hangs", "")
         self.start()
         self.key("key_down")
-        time.sleep(0.3)
+        self.wait_for(lambda: os.path.exists(self.at("hanging")))
         self.key("key_up")
         self.assertIn("it did not open", self.note())
 
     def test_safety_stop_still_delivers(self):
-        self.start(VOICE_MAX_SECONDS="0.2")
+        self.start(VOICE_MAX_SECONDS="2")
         self.key("key_down")
         self.note()
         self.assertIn("stopped after", self.note())

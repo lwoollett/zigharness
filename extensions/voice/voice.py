@@ -348,6 +348,7 @@ def main():
     for r in left:
         if r.proc.poll() is None:
             r.proc.kill()
+            r.proc.wait()
         r.discard()
 
 def make_stt():
