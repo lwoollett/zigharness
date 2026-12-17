@@ -179,10 +179,6 @@ pub const Chord = struct {
     ctrl: bool = false,
     alt: bool = false,
     shift: bool = false,
-    /// A chord must be held down by the terminal's own report of the
-    /// release (the kitty keyboard protocol); without it, the chord
-    /// toggles on each press.
-    holds: bool = true,
 
     pub fn parse(alloc: std.mem.Allocator, s: []const u8) ?Chord {
         var c = Chord{ .key = "" };
@@ -779,9 +775,9 @@ pub const Extensions = struct {
         return false;
     }
 
-    /// Tell every extension that subscribed to `hook`. A fault in one
-    /// is noted and the rest still run; texts are returned for the UI.
-    pub fn hook(self: *Extensions, alloc: std.mem.Allocator, h: Hook, payload_json: []const u8, notes: ?*std.ArrayList([]const u8)) void {
+    /// Tell every extension that subscribed to `h`. A fault in one is
+    /// noted and the rest still run; returned texts print as notes.
+    pub fn fire(self: *Extensions, alloc: std.mem.Allocator, h: Hook, payload_json: []const u8, notes: ?*std.ArrayList([]const u8)) void {
         for (self.list) |e| {
             if (e.faulted or !e.hasHook(h)) continue;
             const text = e.runHook(h, payload_json) catch |err| {
