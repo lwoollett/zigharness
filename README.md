@@ -81,6 +81,7 @@ export ZIGHARNESS_API_KEY=... ZIGHARNESS_MODEL=moonshotai/kimi-k3.1-pro
 ./zig-out/bin/zigharness resume       # back into the TUI on the last session
 ./zig-out/bin/zigharness run "..."    # one turn, exit
 ./zig-out/bin/zigharness run --json "..."  # the same for programs: a JSON line per tool call, then one with the answer
+./zig-out/bin/zigharness run --system FILE --tools read,bash "..."  # its own system prompt, and only these tools
 ./zig-out/bin/zigharness improve      # a self-improvement cycle on this repo
 ./zig-out/bin/zigharness list
 ./zig-out/bin/zigharness show 7

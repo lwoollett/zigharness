@@ -35,6 +35,8 @@ const usage =
     \\  (no command)          same as tui
     \\  run "prompt"          start a session and run one turn
     \\  run --json "prompt"   the same, one JSON line per event (for programs)
+    \\      --system FILE       with this as its system prompt
+    \\      --tools a,b         and only these tools (x__* for all of x's)
     \\  resume "prompt"       continue the last session (no prompt: the TUI)
     \\  resume N "prompt"     continue session N
     \\  improve [hint]        run a self-improvement cycle on this repo
@@ -109,6 +111,7 @@ pub fn main(init: std.process.Init) !u8 {
     var cwd_override: ?[]const u8 = null;
     // One JSON line per event on stdout, for a program that runs this one.
     var json = false;
+    var persona: agent.Persona = .{};
     if (is_resume) {
         if (argv.len == 2) {
             prompt = argv[1];
@@ -119,11 +122,29 @@ pub fn main(init: std.process.Init) !u8 {
             try writeOut(io, usage);
             return 1;
         }
-    } else if (std.mem.eql(u8, cmd, "run") and argv.len == 2) {
-        prompt = argv[1];
-    } else if (std.mem.eql(u8, cmd, "run") and argv.len == 3 and std.mem.eql(u8, argv[1], "--json")) {
-        json = true;
-        prompt = argv[2];
+    } else if (std.mem.eql(u8, cmd, "run") and argv.len >= 2) {
+        var i: usize = 1;
+        while (i + 1 < argv.len) : (i += 1) {
+            if (std.mem.eql(u8, argv[i], "--json")) {
+                json = true;
+            } else if (std.mem.eql(u8, argv[i], "--system") and i + 2 < argv.len) {
+                i += 1;
+                persona.system = std.Io.Dir.cwd().readFileAlloc(io, argv[i], arena_alloc, .limited(1 << 20)) catch |e| {
+                    try writeOut(io, try std.fmt.allocPrint(arena_alloc, "run: cannot read {s}: {s}\n", .{ argv[i], @errorName(e) }));
+                    return 1;
+                };
+            } else if (std.mem.eql(u8, argv[i], "--tools") and i + 2 < argv.len) {
+                i += 1;
+                var names: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.tokenizeAny(u8, argv[i], ", ");
+                while (it.next()) |n| try names.append(arena_alloc, n);
+                persona.tools = names.items;
+            } else {
+                try writeOut(io, usage);
+                return 1;
+            }
+        }
+        prompt = argv[argv.len - 1];
     } else if (is_improve and argv.len <= 2) {
         // A self-improvement cycle: a normal session whose working
         // directory is the harness's own source tree and whose first
@@ -244,6 +265,7 @@ pub fn main(init: std.process.Init) !u8 {
         .prompt = prompt,
         .home = init.environ_map.get("HOME"),
         .active_conventions = &active,
+        .persona = persona,
         .budget = &budget,
         .mcp_servers = &mcp_servers,
         .extensions = &exts,
