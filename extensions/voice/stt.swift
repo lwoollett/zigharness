@@ -7,7 +7,16 @@ import Speech
 
 let path = CommandLine.arguments[1]
 let url = URL(fileURLWithPath: path)
-let sem = DispatchSemaphore(value: 0)
+// Speech delivers its callbacks on the main run loop: the main thread
+// must keep pumping it (RunLoop.main.run) rather than block on a
+// semaphore, or nothing ever comes back.
+func pumpUntil(_ done: () -> Bool, _ seconds: Double) -> Bool {
+  let deadline = Date().addingTimeInterval(seconds)
+  while !done() && Date() < deadline {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+  }
+  return done()
+}
 let locale = Locale(identifier: ProcessInfo.processInfo.environment["VOICE_LOCALE"] ?? "en-US")
 
 // Ask first: without authorization the task never calls back, which
@@ -15,12 +24,10 @@ let locale = Locale(identifier: ProcessInfo.processInfo.environment["VOICE_LOCAL
 // allow it under System Settings > Privacy & Security > Speech
 // Recognition (or Microphone, for the recording itself).
 var authStatus: SFSpeechRecognizerAuthorizationStatus = .notDetermined
-let authSem = DispatchSemaphore(value: 0)
 SFSpeechRecognizer.requestAuthorization { status in
   authStatus = status
-  authSem.signal()
 }
-_ = authSem.wait(timeout: .now() + 10)
+_ = pumpUntil({ authStatus != .notDetermined }, 10)
 if authStatus != .authorized {
   switch authStatus {
   case .denied: print("ERR speech recognition is denied for this terminal (System Settings > Privacy & Security > Speech Recognition)")
@@ -43,22 +50,25 @@ if #available(macOS 10.15, *) {
 req.taskHint = .dictation
 
 var settled = false
+var failed = false
 rec.recognitionTask(with: req) { result, error in
   if let e = error {
-    print("ERR \(e)")
+    print("ERR \(e.localizedDescription)")
+    failed = true
     settled = true
-    sem.signal()
     return
   }
   if let r = result, r.isFinal {
     print(r.bestTranscription.formattedString)
     settled = true
-    sem.signal()
   }
 }
 let limit = Double(ProcessInfo.processInfo.environment["VOICE_RECOGNIZE_SECONDS"] ?? "60") ?? 60
-_ = sem.wait(timeout: .now() + limit)
+_ = pumpUntil({ settled }, limit)
 if !settled {
   print("TIMEOUT")
   exit(2)
+}
+if failed {
+  exit(1)
 }
