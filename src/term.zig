@@ -33,6 +33,16 @@ pub const ansi = struct {
     /// does not know these ignores them.
     pub const frame_begin = "\x1b[?2026h";
     pub const frame_end = "\x1b[?2026l";
+    /// The kitty keyboard protocol: push "disambiguate | report event
+    /// types" so a key with modifiers arrives as one CSI-u frame carrying
+    /// press or release, pop it on exit. A terminal without it ignores
+    /// both (it may print a stray `=` or `<`; see `keysSupported`).
+    pub const keys_push = "\x1b[=3;1u";
+    pub const keys_pop = "\x1b[<u";
+    /// Ask which flags the terminal has set; the reply is `CSI ? flags u`.
+    pub const keys_query = "\x1b[?u";
+    /// The reply's shape, as the decoder sees it after `CSI`.
+    pub const keys_reply = "?";
 };
 
 /// Text from outside (the model, a tool, a server) on its way to the
@@ -125,7 +135,22 @@ pub const Key = union(enum) {
     ctrl: u8,
     /// Bracketed-paste payload; owned by the receiver.
     paste: []u8,
+    /// A key with its modifiers, press or release, as the kitty
+    /// keyboard protocol reports it (`CSI code ; mods [:event] u`):
+    /// the only way a terminal can say a chord was let go.
+    chord: Chord,
     unknown,
+};
+
+/// One key event as CSI u reports it. `code` is the key's code point
+/// (a letter's lower-case one, `13` enter, `9` tab, `32` space, `27`
+/// escape, `57344 + n` for `f<n>`), not a name, so comparing is cheap.
+pub const Chord = struct {
+    code: u21,
+    ctrl: bool = false,
+    alt: bool = false,
+    shift: bool = false,
+    release: bool = false,
 };
 
 /// Incremental decoder for raw-mode stdin. ESC also prefixes every
@@ -191,8 +216,19 @@ pub const KeyDecoder = struct {
                         var i: usize = 2;
                         while (i < b.len and !(b[i] >= 0x40 and b[i] <= 0x7e)) : (i += 1) {}
                         if (i >= b.len) return 0;
-                        const key: ?Key = csiKey(b[2..i], b[i]);
-                        if (key) |k| try out.append(alloc, k) else if (std.mem.eql(u8, b[2..i], "200")) self.in_paste = true else try out.append(alloc, .unknown);
+                        const params = b[2..i];
+                        const key: ?Key = csiKey(params, b[i]);
+                        if (key) |k| {
+                            try out.append(alloc, k);
+                        } else if (std.mem.eql(u8, params, "200")) {
+                            self.in_paste = true;
+                        } else if (b[i] == 'u' and params.len > 0 and std.ascii.isDigit(params[0])) {
+                            // A CSI-u key frame: code, then modifiers,
+                            // then the event type after a colon.
+                            try out.append(alloc, csiU(params) orelse .unknown);
+                        } else {
+                            try out.append(alloc, .unknown);
+                        }
                         return i + 1;
                     },
                     'O' => {
@@ -253,6 +289,30 @@ pub const KeyDecoder = struct {
                 return len;
             },
         }
+    }
+
+    /// `CSI <params> u`: the kitty keyboard protocol's key frame. The
+    /// reply to a flags query (`CSI ? flags u`) is not a key: the
+    /// decoder drops it by returning `unknown`, which the UI ignores.
+    fn csiU(params: []const u8) ?Key {
+        var it = std.mem.splitScalar(u8, params, ';');
+        const code_str = it.next() orelse return null;
+        const code = std.fmt.parseInt(u21, code_str, 10) catch return null;
+        var c = Chord{ .code = code };
+        if (it.next()) |mods_str| {
+            var mit = std.mem.splitScalar(u8, mods_str, ':');
+            const bits = std.fmt.parseInt(u8, mit.next() orelse "1", 10) catch return null;
+            const m = bits -| 1;
+            c.shift = m & 1 != 0;
+            c.alt = m & 2 != 0;
+            c.ctrl = m & 4 != 0;
+            if (mit.next()) |ev| {
+                const kind = std.fmt.parseInt(u8, ev, 10) catch 1;
+                c.release = kind == 3;
+                if (kind == 2) return .unknown; // a repeat: the press stands
+            }
+        }
+        return .{ .chord = c };
     }
 
     /// Many terminals paste a line end as CR, the key that enters one.
@@ -672,4 +732,54 @@ pub fn waitStdinReadable(timeout_ms: i32) bool {
     var fds = [1]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
     _ = std.posix.poll(&fds, timeout_ms) catch return false;
     return fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) != 0;
+}
+
+test "CSI u frames decode to chords: press, release, modifiers, repeats dropped" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var d = KeyDecoder{};
+    defer d.deinit(alloc);
+    var out: std.ArrayList(Key) = .empty;
+    defer out.deinit(alloc);
+    const feed = struct {
+        fn go(dd: *KeyDecoder, a: std.mem.Allocator, o: *std.ArrayList(Key), bytes: []const u8) !void {
+            o.clearRetainingCapacity();
+            try dd.feed(a, bytes, o);
+        }
+    }.go;
+    // ctrl+alt+v pressed: 118 ; 1+shift+alt+ctrl = 7 ; event 1
+    try feed(&d, alloc, &out, "\x1b[118;7:1u");
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqual(Key{ .chord = .{ .code = 'v', .ctrl = true, .alt = true } }, out.items[0]);
+    // released: event type 3
+    try feed(&d, alloc, &out, "\x1b[118;7:3u");
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expect(out.items[0].chord.release);
+    try testing.expect(out.items[0].chord.ctrl and out.items[0].chord.alt);
+    // a repeat (2) is dropped: the press stands
+    try feed(&d, alloc, &out, "\x1b[118;7:2u");
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expect(out.items[0] == .unknown);
+    // plain enter under disambiguate mode: 13 ; no modifiers
+    try feed(&d, alloc, &out, "\x1b[13u");
+    try testing.expectEqual(Key{ .chord = .{ .code = 13 } }, out.items[0]);
+    // shift+f2 (58+1=59... f2 = 57346), modifiers 1+shift = 2
+    try feed(&d, alloc, &out, "\x1b[57346;2u");
+    try testing.expectEqual(Key{ .chord = .{ .code = 57346, .shift = true } }, out.items[0]);
+    // split across reads: an incomplete frame waits
+    try feed(&d, alloc, &out, "\x1b[118;7");
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+    try feed(&d, alloc, &out, ":3u");
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expect(out.items[0].chord.release);
+    // the flags-query reply `CSI ? flags u` is not a key
+    try feed(&d, alloc, &out, "\x1b[?3u");
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expect(out.items[0] == .unknown);
+    // legacy sequences still decode beside them
+    try feed(&d, alloc, &out, "\x1b[A\x1b[B\x7f");
+    try testing.expectEqual(@as(usize, 3), out.items.len);
+    try testing.expectEqual(Key.up, out.items[0]);
+    try testing.expectEqual(Key.down, out.items[1]);
+    try testing.expectEqual(Key.backspace, out.items[2]);
 }

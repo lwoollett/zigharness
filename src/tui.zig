@@ -16,6 +16,7 @@ const store_mod = @import("store.zig");
 const agent = @import("agent.zig");
 const term = @import("term.zig");
 const mcp = @import("mcp.zig");
+const ext = @import("ext.zig");
 const markdown = @import("markdown.zig");
 const card = @import("card.zig");
 
@@ -55,6 +56,7 @@ pub const slash_commands = [_]Slash{
     .{ .name = "skills", .hint = "list skills  ·  /skill <name> toggles one" },
     .{ .name = "skill", .hint = "toggle a skill on/off  (/skills lists them)" },
     .{ .name = "conventions", .hint = "the AGENTS.md files that apply here" },
+    .{ .name = "ext", .hint = "an extension's command: /ext <id> <command>  (no args: list)" },
     .{ .name = "help", .hint = "commands and keys" },
     .{ .name = "quit", .hint = "leave" },
 };
@@ -221,10 +223,18 @@ pub const Options = struct {
     trim_mode: agent.TrimMode = .last_resort,
     /// Parsed ZIGHARNESS_MCP server configs; connected inside `run`.
     mcp_cfgs: []mcp.ServerConfig = &.{},
+    /// Extensions started by main, outliving every turn; closed here.
+    extensions: ext.Extensions = .{},
+    /// One line per extension, printed with the banner.
+    ext_notes: []const []const u8 = &.{},
     /// Thread-safe backing for the `!command` job's own arena (the
     /// process GPA). Never used for UI state.
     gpa: std.mem.Allocator = std.heap.smp_allocator,
 };
+
+/// A chord an extension listens for, while it is down: which extension,
+/// and which of its chords.
+pub const Held = struct { ext_i: usize, chord_i: usize };
 
 /// The agent thread's view of the UI: an event queue plus the interrupt
 /// flag it polls between steps. Public so the harness test can pin the
@@ -414,6 +424,14 @@ const Ui = struct {
     branch_buf: [256]u8 = undefined,
     /// MCP connections, owned by run() and outliving every turn.
     servers: agent.McpServers = .{},
+    /// Extensions, the same; their key chords and events are handled here.
+    extensions: ext.Extensions = .{},
+    /// True once the terminal answered the keyboard-protocol query, so
+    /// a chord's release is real; otherwise a chord toggles on press.
+    key_releases: bool = false,
+    /// Chords held down (toggle state without release reports): the
+    /// extension's chord, by index into its list.
+    held: std.ArrayList(Held) = .empty,
     show_reasoning: bool = false,
     /// Reasoning not printed yet: the start of a row, and whether an empty
     /// line goes before it.
@@ -851,6 +869,16 @@ const Ui = struct {
                 try self.above.writer.writeAll(try card.result(a, style, self.cardWidth(), e));
                 self.call = null;
                 self.started_ms = tools.nowMs(self.io);
+                if (self.extensions.wants(.tool_result)) {
+                    var aw: std.Io.Writer.Allocating = .init(a);
+                    const w = &aw.writer;
+                    w.writeAll("{\"name\":") catch {};
+                    std.json.Stringify.value(e.name, .{}, w) catch {};
+                    w.print(",\"failed\":{},\"ms\":{d},\"text\":", .{ e.failed, e.ms }) catch {};
+                    std.json.Stringify.value(tools.clip(a, e.text, 8 * 1024, "") catch e.text, .{}, w) catch {};
+                    w.writeAll("}") catch {};
+                    try self.extHook(.tool_result, aw.written());
+                }
             },
             .status => |s| self.status = s,
             .persisted => |p| self.turns = p.turns,
@@ -904,6 +932,9 @@ const Ui = struct {
             self.worker = null;
             self.busy = false;
             self.call = null;
+            if (self.extensions.wants(.turn_end)) {
+                try self.extHook(.turn_end, try std.fmt.allocPrint(self.session_alloc, "{{\"turns\":{d}}}", .{self.turns}));
+            }
         }
         // The interrupt flag it shared with the turn may be stale now; the
         // next submit or shell() clears it (a running turn keeps it: that
@@ -977,8 +1008,16 @@ const Ui = struct {
         try self.line("{s}context ≈ {d} of {d} tokens · {d} turns omitted{s}\n", .{ self.paint(term.ansi.dim), m.context, self.budget.context_tokens, m.omitted, self.paint(term.ansi.reset) });
     }
 
-    fn onKey(self: *Ui, k: Key) !void {
+    /// Explicit `anyerror`: an extension's chord falls through to the
+    /// key it would have been (`plainChord` calls back in here).
+    fn onKey(self: *Ui, k: Key) anyerror!void {
         const alloc = self.ui_alloc;
+        // An extension's chord is its business whether or not a turn
+        // runs: held down or let go, the extension hears of it.
+        if (k == .chord) {
+            try self.onChord(k.chord);
+            return;
+        }
         // While something runs: esc interrupts it (both, if both run —
         // there is one flag), a slash command or a `!command` runs at
         // once, and anything else is type-ahead.
@@ -1030,6 +1069,8 @@ const Ui = struct {
             return self.syncPicker();
         }
         switch (k) {
+            // Settled above; here only so the switch is complete.
+            .chord => {},
             .char => |c| try self.insertChar(c),
             .paste => |p| {
                 defer alloc.free(p);
@@ -1149,6 +1190,7 @@ const Ui = struct {
             .active_conventions = &self.active,
             .budget = &self.budget,
             .mcp_servers = &self.servers,
+        .extensions = &self.extensions,
             .tools_ctx = .{ .alloc = self.session_alloc, .io = self.io, .cwd = self.cwd },
             .interrupt = &self.shared.interrupt,
             .steer = &self.steer,
@@ -1266,6 +1308,8 @@ const Ui = struct {
             try self.noticeConventions();
         } else if (eql(u8, cmd, "conventions") or eql(u8, cmd, "agents")) {
             try self.noticeConventions();
+        } else if (eql(u8, cmd, "ext")) {
+            try self.extCommand(it.next(), it.next(), std.mem.trim(u8, it.rest(), " "));
         } else if (eql(u8, cmd, "skills")) {
             try self.listSkills();
         } else if (eql(u8, cmd, "skill")) {
@@ -1288,6 +1332,162 @@ const Ui = struct {
         } else {
             try self.complain("unknown command; /help lists them");
         }
+    }
+
+    // ---- extensions
+
+    /// A key frame from the kitty protocol. Only a chord some extension
+    /// listens for is acted on; everything else falls through to the
+    /// usual keys so the decoder's extra detail costs nothing. With
+    /// release reports, down and up are sent as they come; without, a
+    /// press toggles.
+    fn onChord(self: *Ui, c: term.Chord) !void {
+        const key_name = ext.keyName(self.ui_alloc, c.code) orelse return;
+        defer self.ui_alloc.free(key_name);
+        var found = false;
+        for (self.extensions.list, 0..) |e, ei| {
+            if (e.faulted) continue;
+            for (e.chords, 0..) |ch, ci| {
+                if (ch.ctrl != c.ctrl or ch.alt != c.alt or ch.shift != c.shift or !std.mem.eql(u8, ch.key, key_name)) continue;
+                found = true;
+                const held_i = self.heldIndex(ei, ci);
+                if (!c.release) {
+                    if (!self.key_releases) {
+                        // Toggle: a second press is the release.
+                        if (held_i) |h| {
+                            _ = self.held.orderedRemove(h);
+                            e.notify("key_up", "{}") catch {};
+                            continue;
+                        }
+                        self.held.append(self.ui_alloc, .{ .ext_i = ei, .chord_i = ci }) catch {};
+                    }
+                    e.notify("key_down", "{}") catch {};
+                } else {
+                    if (held_i) |h| _ = self.held.orderedRemove(h);
+                    e.notify("key_up", "{}") catch {};
+                }
+            }
+        }
+        if (!found) {
+            // Not an extension's: let the key be what it would have been
+            // (ctrl+c, plain letters, …) when that is unambiguous.
+            try self.plainChord(c);
+        }
+    }
+
+    fn heldIndex(self: *Ui, ei: usize, ci: usize) ?usize {
+        for (self.held.items, 0..) |h, i| if (h.ext_i == ei and h.chord_i == ci) return i;
+        return null;
+    }
+
+    /// A CSI-u frame nobody claimed: a modifier-free key is its plain
+    /// self (the terminal sends them this way under disambiguate mode
+    /// for keys like enter or tab); a chord with modifiers is left
+    /// alone — the legacy encoding of it also arrives, and acting on
+    /// both would do it twice.
+    fn plainChord(self: *Ui, c: term.Chord) !void {
+        if (c.ctrl or c.alt or c.shift or c.release) return;
+        const k: Key = switch (c.code) {
+            13 => .enter,
+            9 => .tab,
+            27 => .esc,
+            127 => .backspace,
+            else => blk: {
+                const cp: u21 = c.code;
+                const printable = cp >= 0x20 and cp != 0x7f and !(cp >= 0x80 and cp <= 0x9f);
+                if (!printable) return;
+                break :blk .{ .char = cp };
+            },
+        };
+        try self.onKey(k);
+    }
+
+    /// `/ext`: with nothing, what is loaded; with an id and a command,
+    /// run it; with only an id, its commands.
+    fn extCommand(self: *Ui, id_in: ?[]const u8, cmd_in: ?[]const u8, args: []const u8) !void {
+        const alloc = self.ui_alloc;
+        if (id_in == null) {
+            var any = false;
+            for (self.extensions.list) |e| {
+                any = true;
+                const state = if (e.faulted) self.paint(term.ansi.red) else self.paint(term.ansi.bold);
+                if (e.faulted) {
+                    try self.line("{s}extension {s}{s} — unavailable ({f}){s}\n", .{ state, e.manifest.id, self.paint(term.ansi.reset), term.visible(e.why), self.paint(term.ansi.reset) });
+                    continue;
+                }
+                try self.line("{s}extension {s}{s} v{s}: {d} tool(s){s}\n", .{ state, e.manifest.id, self.paint(term.ansi.reset), e.manifest.version, e.tools.len, if (e.chords.len > 0) ", a key chord" else "" });
+                for (e.commands) |c| try self.line("    {s} {s}  {s}{s}\n", .{ self.paint(term.ansi.bold), c.name, c.description, self.paint(term.ansi.reset) });
+                for (e.chords) |ch| {
+                    var buf: [64]u8 = undefined;
+                    var w: std.Io.Writer = .fixed(&buf);
+                    ch.format(&w) catch {};
+                    try self.line("    key {s}{s}{s}\n", .{ self.paint(term.ansi.bold), w.buffered(), self.paint(term.ansi.reset) });
+                }
+            }
+            if (!any) try self.line("{s}no extensions loaded (ZIGHARNESS_EXTENSIONS, or ~/.zigharness/extensions/){s}\n", .{ self.paint(term.ansi.dim), self.paint(term.ansi.reset) });
+            return;
+        }
+        const id = id_in.?;
+        for (self.extensions.list) |e| {
+            if (!std.mem.eql(u8, e.manifest.id, id)) continue;
+            if (e.faulted) return self.complain("that extension is unavailable ({s})");
+            const cmd = cmd_in orelse {
+                for (e.commands) |c| try self.line("    {s} {s}  {s}{s}\n", .{ self.paint(term.ansi.bold), c.name, c.description, self.paint(term.ansi.reset) });
+                return;
+            };
+            const text = e.runCommand(cmd, args) catch |err| {
+                const why: []const u8 = if (err == error.Failed and e.last_error.len > 0) e.last_error else @errorName(err);
+                if (err != error.Failed and err != error.Interrupted) _ = e.fault(err) catch {};
+                return self.complain(try std.fmt.allocPrint(alloc, "extension {s} {s} failed: {s}", .{ id, cmd, why }));
+            };
+            if (text.len > 0) try self.line("{s}{f}{s}\n", .{ self.paint(term.ansi.dim), term.visible(text), self.paint(term.ansi.reset) });
+            return;
+        }
+        try self.complain(try std.fmt.allocPrint(alloc, "no extension named {s}; /ext lists them", .{id}));
+    }
+
+    /// What extensions pushed since last time: a `transcript` is put in
+    /// the prompt or sent, as the extension asked; anything else is a
+    /// line. Called once per loop, idle or not.
+    fn drainExtEvents(self: *Ui) !void {
+        for (self.extensions.list) |e| {
+            if (e.inbox.items.len == 0) continue;
+            const items = e.inbox.toOwnedSlice(self.ui_alloc) catch continue;
+            defer self.ui_alloc.free(items);
+            for (items) |frame| {
+                defer self.ui_alloc.free(frame);
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.ui_alloc, frame, .{}) catch continue;
+                if (parsed != .object) continue;
+                const name = if (parsed.object.get("name")) |n| (if (n == .string) n.string else "") else "";
+                const text = if (parsed.object.get("event")) |ev| (if (ev == .object) (if (ev.object.get("text")) |t| (if (t == .string) t.string else "") else "") else "") else "";
+                if (std.mem.eql(u8, name, "transcript") and text.len > 0) {
+                    // The model should see what was said, so a stale
+                    // typed line waits rather than being lost.
+                    const action = if (parsed.object.get("event")) |ev| (if (ev == .object) (if (ev.object.get("action")) |a| (if (a == .string) a.string else "insert") else "insert") else "insert") else "insert";
+                    try self.input.insert(self.ui_alloc, text);
+                    if (std.mem.eql(u8, action, "submit")) {
+                        const typed = try self.input.take(self.ui_alloc);
+                        defer self.ui_alloc.free(typed);
+                        if (typed.len > 0) try self.submit(typed);
+                    } else {
+                        self.dirty = true;
+                    }
+                    continue;
+                }
+                if (text.len > 0) {
+                    try self.line("{s}{s}: {f}{s}\n", .{ self.paint(term.ansi.dim), e.manifest.id, term.visible(text), self.paint(term.ansi.reset) });
+                }
+            }
+        }
+    }
+
+    /// The hooks a turn's edges mean: `session_start` once the session
+    /// exists, `turn_end` after each, `tool_result` as results come in.
+    fn extHook(self: *Ui, h: ext.Hook, payload_json: []const u8) !void {
+        var notes: std.ArrayList([]const u8) = .empty;
+        defer notes.deinit(self.ui_alloc);
+        self.extensions.hook(self.ui_alloc, h, payload_json, &notes);
+        for (notes.items) |n| try self.line("{s}{f}{s}\n", .{ self.paint(term.ansi.dim), term.visible(n), self.paint(term.ansi.reset) });
     }
 
     fn complain(self: *Ui, msg: []const u8) !void {
@@ -1354,6 +1554,7 @@ const Ui = struct {
             \\  /resume N    switch to session N   /list to see them
             \\  /model [name]  show or switch the model
             \\  /stop        interrupt the running turn (same as esc)
+            \\  /ext <id> <cmd> [args]  an extension's command; /ext lists them
             \\  /btw <note>  reach the model on its next call, without stopping
             \\  /quit        leave
             \\  /conventions  the AGENTS.md files that apply here
@@ -1404,6 +1605,27 @@ const LineReader = struct {
     }
 };
 
+/// Whether the terminal speaks the kitty keyboard protocol: push the
+/// flags, ask, and wait briefly for `CSI ? flags u`. The decoder hands
+/// the reply back as `unknown` keys, which is how it is recognised.
+fn keysSupported(io: std.Io, decoder: *term.KeyDecoder, alloc: std.mem.Allocator) bool {
+    term.writeOut(io, term.ansi.keys_push) catch return false;
+    term.writeOut(io, term.ansi.keys_query) catch return false;
+    const deadline = tools.nowMs(io) + 150;
+    var keys: std.ArrayList(Key) = .empty;
+    defer keys.deinit(alloc);
+    while (tools.nowMs(io) < deadline) {
+        if (!term.waitStdinReadable(50)) continue;
+        var buf: [256]u8 = undefined;
+        const n = std.posix.read(0, &buf) catch return false;
+        if (n == 0) return false;
+        const before = keys.items.len;
+        decoder.feed(alloc, buf[0..n], &keys) catch return false;
+        if (keys.items.len > before) return true; // something answered
+    }
+    return false;
+}
+
 pub fn run(o: Options) !u8 {
     // Connect MCP servers before the loop: notes print with the banner,
     // and the connections outlive every turn.
@@ -1416,6 +1638,9 @@ pub fn run(o: Options) !u8 {
     }
     const servers = agent.McpServers{ .conns = mcp_conns };
     defer mcp.closeAll(mcp_conns);
+    // Extensions were started by main; they end with the UI.
+    var extensions = o.extensions;
+    defer extensions.closeAll();
 
     var ui = Ui{
         .io = o.io,
@@ -1431,6 +1656,7 @@ pub fn run(o: Options) !u8 {
         .model_explicit = o.model_explicit,
         .budget = .{ .context_tokens = o.context_tokens, .trim_mode = o.trim_mode },
         .servers = servers,
+        .extensions = extensions,
         .shared = .{ .alloc = o.session_alloc },
         .above = .init(o.gpa),
         .frames = .{ .init(o.gpa), .init(o.gpa) },
@@ -1489,13 +1715,25 @@ pub fn run(o: Options) !u8 {
     if (ui.raw_in) {
         try raw.enter();
         try term.writeOut(o.io, term.ansi.paste_on);
+        // The keyboard protocol only when an extension has a chord to
+        // hear; a terminal that does not know it ignores the push, and
+        // the query's silence says so (chords then toggle on press).
+        var chords = false;
+        for (extensions.list) |e| if (!e.faulted and e.chords.len > 0) {
+            chords = true;
+        };
+        if (chords) {
+            ui.key_releases = keysSupported(o.io, &ui.decoder, o.ui_alloc);
+        }
     }
     defer {
         ui.close();
         if (ui.raw_in) {
+            if (ui.key_releases) term.writeOut(o.io, term.ansi.keys_pop) catch {};
             term.writeOut(o.io, term.ansi.paste_off) catch {};
             raw.exit();
         }
+        extensions.closeAll();
     }
 
     if (o.resume_session) |target| {
@@ -1508,8 +1746,11 @@ pub fn run(o: Options) !u8 {
     }
     try ui.line("{s}zigharness · session {d} · {s} · /help{s}\n", .{ ui.paint(term.ansi.dim), ui.session_serial, ui.cfg.model, ui.paint(term.ansi.reset) });
     for (mcp_notes.items) |note| try ui.line("{s}{f}{s}\n", .{ ui.paint(term.ansi.dim), term.visible(note), ui.paint(term.ansi.reset) });
+    for (o.ext_notes) |note| try ui.line("{s}{f}{s}\n", .{ ui.paint(term.ansi.dim), term.visible(note), ui.paint(term.ansi.reset) });
     try ui.noticeConventions();
     ui.refresh();
+    // Extensions that asked for it hear the session is open.
+    try ui.extHook(.session_start, try std.fmt.allocPrint(o.session_alloc, "{{\"session\":{d}}}", .{ui.session_serial}));
 
     var keys: std.ArrayList(Key) = .empty;
     defer keys.deinit(o.ui_alloc);
@@ -1517,6 +1758,7 @@ pub fn run(o: Options) !u8 {
     var ticked: i64 = 0;
     while (!ui.quit) {
         try ui.pump();
+        try ui.drainExtEvents();
         if (ui.running() and tools.nowMs(o.io) - ticked >= tick_ms) {
             ticked = tools.nowMs(o.io);
             ui.dirty = true;

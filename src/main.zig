@@ -23,6 +23,7 @@ const term = @import("term.zig");
 const tui = @import("tui.zig");
 const card = @import("card.zig");
 const mcp = @import("mcp.zig");
+const ext = @import("ext.zig");
 
 const writeOut = term.writeOut;
 const markdown = @import("markdown.zig");
@@ -193,6 +194,16 @@ pub fn main(init: std.process.Init) !u8 {
     for (mcp_notes.items) |note| try writeOut(io, try std.fmt.allocPrint(arena_alloc, "{f}", .{term.visible(note)}));
     if (mcp_notes.items.len > 0) try writeOut(io, "\n");
 
+    // Extensions, for this one turn as MCP servers are: found by the
+    // env key or under ~/.zigharness/extensions, started here.
+    var ext_notes: std.ArrayList([]const u8) = .empty;
+    const ext_manifests = ext.discover(arena_alloc, io, init.environ_map.get("HOME"), env.get("ZIGHARNESS_EXTENSIONS"), null) catch &.{};
+    var exts = ext.Extensions{};
+    exts.list = startExtensions(arena_alloc, io, ext_manifests, &ext_notes);
+    defer exts.closeAll();
+    for (ext_notes.items) |note| try writeOut(io, try std.fmt.allocPrint(arena_alloc, "{f}\n", .{term.visible(note)}));
+    if (ext_notes.items.len > 0) try writeOut(io, "\n");
+
     if (is_improve) {
         var line: std.Io.Writer.Allocating = .init(arena_alloc);
         try line.writer.print("[improve] session {d} · repo {s}\n", .{ session_serial, session_cwd });
@@ -224,6 +235,7 @@ pub fn main(init: std.process.Init) !u8 {
         .active_conventions = &active,
         .budget = &budget,
         .mcp_servers = &mcp_servers,
+        .extensions = &exts,
         .tools_ctx = .{ .alloc = arena_alloc, .io = io, .cwd = session_cwd },
         .sink = .{ .ctx = &sink, .emit = CliSink.emit },
     }) catch {
@@ -363,11 +375,17 @@ fn launchTui(init: std.process.Init, env: *const env_mod.Overlay, resume_target:
     defer st.close();
     var ui_arena = std.heap.ArenaAllocator.init(init.gpa);
     defer ui_arena.deinit();
+    var ext_notes: std.ArrayList([]const u8) = .empty;
     // MCP servers: parsed once, connected inside tui.run.
     const mcp_cfgs: []mcp.ServerConfig = if (env.get("ZIGHARNESS_MCP")) |spec|
         env_mod.parseMcpServers(arena_alloc, spec) catch &.{}
     else
         &.{};
+    // Extensions: discovered and started here, so their notes print
+    // with the banner; the processes outlive every turn.
+    const ext_manifests = ext.discover(arena_alloc, io, init.environ_map.get("HOME"), env.get("ZIGHARNESS_EXTENSIONS"), null) catch &.{};
+    var exts = ext.Extensions{};
+    exts.list = startExtensions(arena_alloc, io, ext_manifests, &ext_notes);
     return tui.run(.{
         .session_alloc = arena_alloc,
         .ui_alloc = ui_arena.allocator(),
@@ -378,12 +396,42 @@ fn launchTui(init: std.process.Init, env: *const env_mod.Overlay, resume_target:
         .context_tokens = cfg.context_tokens,
         .trim_mode = if (cfg.compact) .threshold else .last_resort,
         .mcp_cfgs = mcp_cfgs,
+        .extensions = exts,
+        .ext_notes = ext_notes.items,
         // Only the process environment counts as deliberate: a model
         // that merely sits in a .env is a default, so a resumed session
         // keeps the model it was created with.
         .model_explicit = init.environ_map.get("ZIGHARNESS_MODEL") != null,
         .resume_session = resume_target,
     });
+}
+
+/// Start every manifest's extension; one that fails to start is
+/// noted and skipped — a dead extension must not take the session down,
+/// the rule an MCP server follows.
+fn startExtensions(alloc: std.mem.Allocator, io: std.Io, manifests: []const ext.Manifest, notes: *std.ArrayList([]const u8)) []*ext.Extension {
+    var list: std.ArrayList(*ext.Extension) = .empty;
+    for (manifests) |m| {
+        const e = ext.Extension.start(alloc, io, m) catch |err| {
+            const dead = alloc.create(ext.Extension) catch continue;
+            dead.* = ext.Extension.unavailable(alloc, io, m, @errorName(err));
+            list.append(alloc, dead) catch {};
+            const why = @errorName(err);
+            notes.append(alloc, std.fmt.allocPrint(alloc, "extension {s}: unavailable ({s})", .{ m.id, why }) catch continue) catch {};
+            continue;
+        };
+        const live = alloc.create(ext.Extension) catch continue;
+        live.* = e;
+        list.append(alloc, live) catch continue;
+        const note = std.fmt.allocPrint(alloc, "extension {s}: {d} tool(s), {d} command(s){s}", .{
+            m.id,
+            live.tools.len,
+            live.commands.len,
+            if (live.chords.len > 0) ", listening for a key" else "",
+        }) catch continue;
+        notes.append(alloc, note) catch continue;
+    }
+    return list.toOwnedSlice(alloc) catch &.{};
 }
 
 fn openStore(init: std.process.Init) !store_mod.Store {

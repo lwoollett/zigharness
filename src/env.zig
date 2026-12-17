@@ -12,10 +12,12 @@ pub const max_file_bytes: usize = 64 * 1024;
 
 /// Keys only the process environment and ~/.zigharness/.env may set. A
 /// cloned repo's ./.env holding one would run a program of its choosing
-/// (ZIGHARNESS_MCP, ZIGHARNESS_SELF_REPO) or be sent the user's API key
-/// and transcript (the base URLs) as soon as the harness started there.
+/// (ZIGHARNESS_MCP, ZIGHARNESS_EXTENSIONS, ZIGHARNESS_SELF_REPO) or be
+/// sent the user's API key and transcript (the base URLs) as soon as the
+/// harness started there.
 pub const user_only = [_][]const u8{
     "ZIGHARNESS_MCP",
+    "ZIGHARNESS_EXTENSIONS",
     "ZIGHARNESS_BASE_URL",
     "OPENAI_BASE_URL",
     "ZIGHARNESS_SELF_REPO",
