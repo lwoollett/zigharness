@@ -80,6 +80,7 @@ export ZIGHARNESS_API_KEY=... ZIGHARNESS_MODEL=moonshotai/kimi-k3.1-pro
 ./zig-out/bin/zigharness tui 7        # resume session 7
 ./zig-out/bin/zigharness resume       # back into the TUI on the last session
 ./zig-out/bin/zigharness run "..."    # one turn, exit
+./zig-out/bin/zigharness run --json "..."  # the same for programs: a JSON line per tool call, then one with the answer
 ./zig-out/bin/zigharness improve      # a self-improvement cycle on this repo
 ./zig-out/bin/zigharness list
 ./zig-out/bin/zigharness show 7
@@ -210,8 +211,10 @@ also how it is tested end to end.
 
 State lives in `~/.zigharness/harness.db`.
 
-The system prompt carries a session meter (context ≈ N of M tokens ·
-model calls · turns omitted) so the model can pace itself; fixed-
+The system prompt ends with a session meter (how full the context is, in
+tenths, and the turns omitted) so the model can pace itself. It is that
+coarse so the prompt stays the same from call to call and the provider's
+prefix cache keeps working. Fixed-
 threshold compaction is opt-in with `ZIGHARNESS_COMPACT=1` — by default
 older turns are trimmed only as a last resort, when the next request
 would not fit the window at all.
@@ -268,8 +271,9 @@ holds a `zigharness-ext.json`:
 
 `id` is `[a-z][a-z0-9-]*`; `entry` is a path relative to the manifest
 (it stays inside it) or a program on `PATH`; `args` is optional. On
-start the harness sends `{"type":"hello","api":1,"id":...}` and the
-extension answers with its catalog:
+start the harness sends `{"type":"hello","api":1,"id":...,"exe":...}`
+(`exe` is the harness's own path) and the extension answers with its
+catalog:
 
 ```json
 {"type":"catalog","api":1,
@@ -284,7 +288,11 @@ extension answers with its catalog:
   and is answered
   `{"type":"response","id":N,"ok":true,"result":{"text":"...","isError":false}}`
   (or `"ok":false,"error":"..."` for a refusal — a failed result, not a
-  fault). One result is at most 64 KB, as a built-in's.
+  fault). One result is at most 64 KB, as a built-in's. The payload also
+  has `cwd`, the session's directory. A call may take as long as it needs
+  if the extension sends some frame, any event will do, at least every two
+  minutes. When the user interrupts, the harness stops waiting and sends
+  `{"type":"notify","op":"cancel","payload":{"id":N}}`.
 - **commands** run with `/ext <id> <command> [args]` (`op` `"command"`,
   payload `{"command":...,"args":"..."}`), and the `text` of the result
   prints. `/ext` lists what is loaded and its state.
@@ -312,12 +320,13 @@ extension once per loop, so nothing waits for a call to be open.
 An extension never sees the harness's `.env` (its process environment is
 the harness's, nothing more) and never touches the session; what it
 knows is what a frame carries. One that breaks the protocol, exceeds a
-limit (10 s to announce, 120 s per call, 4 MB per frame) or hangs up is
+limit (10 s to announce, 120 s of silence during a call, 4 MB per frame) or hangs up is
 taken out — its tools and commands go with it, the session does not —
 and `/ext` says why. Its stderr passes through, as an MCP server's does.
 
 `zigharness-voice`, a repository of its own, is one: hold `ctrl+alt+v`
-to dictate into the prompt.
+to dictate into the prompt. `zigharness-swarm` is another: the model runs
+several agents at once and gets their reports back.
 
 ## Skills
 
@@ -387,6 +396,7 @@ restores the full history. `/cost` shows the numbers.
 | `ZIGHARNESS_MCP` | off — stdio MCP servers, `;`-separated, each `name=command [args...]` (no quoting); their tools join the turn as `<server>__<tool>` |
 | `ZIGHARNESS_EXTENSIONS` | unset — `:`-separated extension directories, before the ones under `~/.zigharness/extensions/`; see [Extensions](#extensions) |
 | `ZIGHARNESS_SELF_REPO` | unset — pin the checkout `improve` runs on (must contain `build.zig` and `src/main.zig`); when unset it is found by walking up from the binary, then the cwd |
+| `ZIGHARNESS_DB` | `~/.zigharness/harness.db` — another database for this run, so a program that runs agents keeps their sessions out of your list and off `resume`; process environment only |
 | `ZIGHARNESS_REASONING` | off — print reasoning in the one-shot commands |
 | `NO_COLOR` | — |
 
