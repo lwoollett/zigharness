@@ -22,7 +22,7 @@ emit({
                "parameters": {"type": "object", "properties": {"ms": {"type": "integer"}}}}],
     "commands": [{"name": "hello", "description": "Say hello"}],
     "keys": ["ctrl+alt+v"],
-    "hooks": ["session_start", "turn_end", "tool_result", "key_down", "key_up"],
+    "hooks": ["session_start", "turn_end", "tool_result"],
 })
 
 for line in sys.stdin:

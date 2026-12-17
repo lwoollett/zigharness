@@ -29,6 +29,10 @@ is rebuilt from the stored turns on every start.
   short note so the facts survive the cut, and every later one
 - MCP tools — servers from `ZIGHARNESS_MCP` join every turn as
   `<server>__<tool>`, dispatched to the server's `tools/call`
+- Extensions — subprocesses under `~/.zigharness/extensions/` or
+  `ZIGHARNESS_EXTENSIONS` (see [Extensions](#extensions)): their tools
+  join the turn as `<id>__<tool>`, `/ext <id> <command>` runs a command,
+  a held key chord reaches them, and they can put text in the prompt
 
 Limits, so a refusal is never a surprise: `read`, `edit` and `write` work
 up to 16 MiB per file (`read` pages within it by line; over it, the
@@ -194,8 +198,8 @@ note.txt
 
 The slash commands, as the menu lists them: `/new` `/resume N` `/list`
 `/model [name]` `/cost` `/btw <note>` `/stop` `/skills` `/skill <name>`
-`/conventions` `/help` `/quit` (aliases `/exit` `/q` `/agents` complete
-too). `/model` alone shows the model; with a
+`/conventions` `/ext [id [command [args]]]` `/help` `/quit` (aliases
+`/exit` `/q` `/agents` complete too). `/model` alone shows the model; with a
 name it switches mid-session, applies from the next turn and is stored on
 the session so a resume keeps it. `ctrl+r` shows or hides the model's
 reasoning as it streams.
@@ -249,6 +253,68 @@ once:
 
 Each file appears under a `### path` heading; 48 KB in total, larger files
 are cut with a marker. `/conventions` lists what applies right now.
+
+## Extensions
+
+An extension is a program the harness runs as a subprocess and talks to
+over stdio, one JSON line per frame — no SDK, any language. It is found
+under `~/.zigharness/extensions/<dir>/` (a symlink to a checkout is
+fine) or wherever `ZIGHARNESS_EXTENSIONS` points, when the directory
+holds a `zigharness-ext.json`:
+
+```json
+{ "id": "voice", "version": "0.1.0", "entry": "./voice.py" }
+```
+
+`id` is `[a-z][a-z0-9-]*`; `entry` is a path relative to the manifest
+(it stays inside it) or a program on `PATH`; `args` is optional. On
+start the harness sends `{"type":"hello","api":1,"id":...}` and the
+extension answers with its catalog:
+
+```json
+{"type":"catalog","api":1,
+ "tools":[{"name":"echo","description":"...","parameters":{...json schema...}}],
+ "commands":[{"name":"hello","description":"..."}],
+ "keys":["ctrl+alt+v"],
+ "hooks":["session_start","turn_end","tool_result"]}
+```
+
+- **tools** join every turn as `<id>__<tool>`; a call arrives as
+  `{"type":"request","id":N,"op":"tool_call","payload":{"tool":...,"arguments":{...}}}`
+  and is answered
+  `{"type":"response","id":N,"ok":true,"result":{"text":"...","isError":false}}`
+  (or `"ok":false,"error":"..."` for a refusal — a failed result, not a
+  fault). One result is at most 64 KB, as a built-in's.
+- **commands** run with `/ext <id> <command> [args]` (`op` `"command"`,
+  payload `{"command":...,"args":"..."}`), and the `text` of the result
+  prints. `/ext` lists what is loaded and its state.
+- **keys** are chords — `ctrl`, `alt`, `shift` and a key (`v`, `f5`,
+  `enter`, `tab`, `space`) — the harness forwards as notifications
+  `key_down` / `key_up`. Press *and* release need the kitty keyboard
+  protocol (Ghostty, kitty, foot, WezTerm, iTerm2 with it on); the
+  harness asks the terminal once at startup, and without an answer a
+  chord toggles on each press instead.
+- **hooks** are requests at the session's edges (`session_start`,
+  `turn_end`, `tool_result` with the call's name, `failed`, `ms` and the
+  first 8 KB of its text); a hook may answer `{"text":"..."}`, which
+  prints as a note. Nothing is waited for that you do not subscribe to.
+
+At any time an extension may push
+`{"type":"event","name":"transcript","event":{"text":"...","action":"insert"}}`
+— `"action"` is `insert` (the prompt) or `submit` (send it now); any
+other event's `text` prints as a dim `<id>: ...` line (a status, an
+error). The harness polls each
+extension once per loop, so nothing waits for a call to be open.
+
+An extension never sees the harness's `.env` (its process environment is
+the harness's, nothing more) and never touches the session; what it
+knows is what a frame carries. One that breaks the protocol, exceeds a
+limit (10 s to announce, 120 s per call, 4 MB per frame) or hangs up is
+taken out — its tools and commands go with it, the session does not —
+and `/ext` says why. Its stderr passes through, as an MCP server's does.
+
+`extensions/voice/` in this repo is one: hold `ctrl+alt+v` to dictate
+into the prompt (`extensions/voice/README.md`).
 
 ## Skills
 
@@ -316,6 +382,7 @@ restores the full history. `/cost` shows the numbers.
 | `ZIGHARNESS_COMPACT` | off — `1` turns on fixed-threshold compaction (trim at 75% down to 50%); the default trims only as a last resort, when the next request would not fit the window at all |
 | `ZIGHARNESS_STALL_TIMEOUT_MS` | `120000` — no data for this long ends a model call |
 | `ZIGHARNESS_MCP` | off — stdio MCP servers, `;`-separated, each `name=command [args...]` (no quoting); their tools join the turn as `<server>__<tool>` |
+| `ZIGHARNESS_EXTENSIONS` | unset — `:`-separated extension directories, before the ones under `~/.zigharness/extensions/`; see [Extensions](#extensions) |
 | `ZIGHARNESS_SELF_REPO` | unset — pin the checkout `improve` runs on (must contain `build.zig` and `src/main.zig`); when unset it is found by walking up from the binary, then the cwd |
 | `ZIGHARNESS_REASONING` | off — print reasoning in the one-shot commands |
 | `NO_COLOR` | — |
@@ -325,8 +392,8 @@ The same keys may live in `~/.zigharness/.env` (global) and `./.env`
 `ZIGHARNESS_*` and `OPENAI_*` keys are read from those files — a coding
 agent runs inside other people's repos, whose `.env` must not be able to
 repoint `PATH` or `HOME`. For the same reason `./.env` cannot set
-`ZIGHARNESS_MCP`, `ZIGHARNESS_BASE_URL`, `OPENAI_BASE_URL` or
-`ZIGHARNESS_SELF_REPO`, which choose the programs that start and the
+`ZIGHARNESS_MCP`, `ZIGHARNESS_EXTENSIONS`, `ZIGHARNESS_BASE_URL`,
+`OPENAI_BASE_URL` or `ZIGHARNESS_SELF_REPO`, which choose the programs that start and the
 server your API key is sent to: they are ignored there, with a notice at
 startup. Set them in the global file or the process environment.
 
@@ -355,6 +422,8 @@ src/term.zig      terminal primitives: raw mode, key decoder, line editor, rows 
 src/agent.zig     the loop, UI-agnostic: events in, persistence out
 src/llm.zig       SSE chat-completions client (std.http, TLS), stream assembly
 src/tools.zig     the tools (built-ins, trim, schemas)
+src/mcp.zig       stdio MCP servers
+src/ext.zig       extensions: manifests, the subprocess host, catalog, chords, hooks
 src/model.zig     zom classes: Session owns a Seq of Turn
 src/store.zig     persistence; transcript rebuild
 src/harness_test.zig
