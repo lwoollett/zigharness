@@ -223,12 +223,12 @@ pub const Chord = struct {
     }
 };
 
+/// The edges of a session an extension may be told about. Key chords
+/// are not hooks: `keys` alone has them forwarded, as notifications.
 pub const Hook = enum {
     session_start,
     turn_end,
     tool_result,
-    key_down,
-    key_up,
 
     pub fn parse(s: []const u8) ?Hook {
         inline for (std.enums.values(Hook)) |h| {
@@ -869,7 +869,6 @@ test "extension: hello, catalog, a tool call, a failure, an event, a command, a 
     try testing.expectEqualStrings("push", e.tool_names[1]);
     try testing.expectEqual(@as(usize, 1), e.commands.len);
     try testing.expectEqual(@as(usize, 1), e.chords.len);
-    try testing.expect(e.hasHook(.key_up));
     try testing.expect(e.hasHook(.session_start));
 
     // Through the set, as the agent would.
