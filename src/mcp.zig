@@ -72,6 +72,10 @@ pub const Connection = struct {
     tool_names: [][]const u8,
     next_id: i64 = 1,
     closed: bool = false,
+    /// A timed-out call leaves the wire in an unknown state — a stale
+    /// reply or a dead server. The connection answers ProtocolError from
+    /// then on; the caller reconnects for a fresh process.
+    broken: bool = false,
     /// Set to give up on the request in flight; the turn points it at its
     /// own flag.
     interrupt: ?*std.atomic.Value(bool) = null,
@@ -118,6 +122,7 @@ pub const Connection = struct {
     /// (and ignoring) any notifications that arrive first. Returns the
     /// raw `result` JSON object; a JSON-RPC error reply is McpError.
     pub fn request(self: *Connection, method: []const u8, params_json: []const u8) McpError!std.json.Value {
+        if (self.broken) return error.ProtocolError;
         const deadline = nowMs(self.io) + self.timeout_ms;
         const id = self.requestId();
         var aw: std.Io.Writer.Allocating = .init(self.alloc);
@@ -128,8 +133,43 @@ pub const Connection = struct {
         try w.writeAll(",\"params\":");
         try w.writeAll(if (params_json.len > 0) params_json else "{}");
         try w.writeAll("}\n");
-        try self.send(aw.written(), deadline);
-        return self.waitResponse(id, deadline);
+        self.send(aw.written(), deadline) catch |e| {
+            // A send that gave up mid-message leaves the server reading
+            // a partial request: every later reply would be shifted.
+            if (e == error.Timeout) self.broken = true;
+            return e;
+        };
+        return self.waitResponse(id, deadline) catch |e| {
+            // A response timeout on a server that has stopped or died
+            // means the wire is unusable — every later call would just
+            // time out again. A live-but-slow server keeps running and
+            // draining: not broken.
+            if (e == error.Timeout and self.childNotRunning()) self.broken = true;
+            return e;
+        };
+    }
+
+    /// True when the server process is stopped (job-control STOP) or
+    /// exited but unreaped. A merely slow server stays runnable: false.
+    fn childNotRunning(self: *Connection) bool {
+        const id = self.child.id orelse return true;
+        const pid: std.posix.pid_t = @intCast(id);
+        var buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "/proc/{d}/stat", .{pid}) catch return false;
+        var stat: [256]u8 = undefined;
+        const n = blk: {
+            const file = std.Io.Dir.cwd().openFile(self.io, path, .{}) catch
+                return true; // no /proc entry: the process is gone (and unreaped)
+            defer file.close(self.io);
+            var r = file.reader(self.io, &.{});
+            const read = r.interface.readSliceShort(&stat) catch break :blk 0;
+            break :blk read;
+        };
+        if (n == 0) return true;
+        // Field 3 (state) sits after the comm paren: ") " then one char.
+        const close_paren = std.mem.indexOf(u8, stat[0..n], ") ") orelse return false;
+        const state = stat[close_paren + 2 .. close_paren + 3];
+        return state[0] == 'T' or state[0] == 'Z';
     }
 
     /// Write a whole message. A server that has stopped reading lets the
