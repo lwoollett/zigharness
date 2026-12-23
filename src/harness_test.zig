@@ -2319,19 +2319,49 @@ test "skills: discover across roots, first root wins, find by name" {
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/deploy/SKILL.md", .data = "user deploy rules" });
     try tmp.dir.createDirPath(io, "home/.agents/skills/review");
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/review/SKILL.md", .data = "review checklist" });
+    // The protocol's place for a project's own, and one that is a link.
+    try tmp.dir.createDirPath(io, "proj/.agents/skills/lint");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.agents/skills/lint/SKILL.md", .data = "---\ndescription: \"Use when: linting\"\n---\nrun it" });
+    try tmp.dir.createDirPath(io, "elsewhere/linked");
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/linked/SKILL.md", .data = "---\ndescription: by hand\ndisable-model-invocation: true\n---\nx" });
+    try tmp.dir.symLink(io, "../../../elsewhere/linked", "home/.agents/skills/linked", .{});
     // A dir WITHOUT SKILL.md is not a skill.
     try tmp.dir.createDirPath(io, "proj/skills/empty");
 
-    const skills = try agent.listSkills(a, io, cwd, home);
-    try testing.expectEqual(@as(usize, 2), skills.len); // empty dir excluded, dupes collapsed
+    const skills = try skills_mod.list(a, io, cwd, home);
+    try testing.expectEqual(@as(usize, 4), skills.len); // empty dir excluded, dupes collapsed
     try testing.expectEqualStrings("deploy", skills[0].name); // name-sorted
-    try testing.expectEqualStrings("review", skills[1].name);
+    try testing.expectEqualStrings("linked", skills[1].name);
+    try testing.expectEqualStrings("lint", skills[2].name);
+    try testing.expectEqualStrings("review", skills[3].name);
     try testing.expect(std.mem.indexOf(u8, skills[0].path, "proj/skills/deploy") != null); // project wins
 
-    const found = try agent.findSkill(a, io, cwd, home, "review");
+    const found = try skills_mod.find(a, io, cwd, home, "review");
     try testing.expect(found != null);
     try testing.expect(std.mem.indexOf(u8, found.?.path, "home/.agents/skills/review") != null);
-    try testing.expect((try agent.findSkill(a, io, cwd, home, "nope")) == null);
+    try testing.expect((try skills_mod.find(a, io, cwd, home, "nope")) == null);
+
+    // The model is told of those it may use, by the file to read. Not of
+    // one that is in its prompt whole, nor if it has no way to read them.
+    const sp = try agent.systemPrompt(a, io, cwd, home, &.{});
+    try testing.expect(std.mem.indexOf(u8, sp, try std.fmt.allocPrint(a, "\n- lint ({s}/.agents/skills/lint/SKILL.md): Use when: linting\n", .{cwd})) != null);
+    try testing.expect(std.mem.indexOf(u8, sp, ": project deploy rules\n") != null);
+    try testing.expect(std.mem.indexOf(u8, sp, "user deploy rules") == null);
+    try testing.expect(std.mem.indexOf(u8, sp, "- linked (") == null);
+    const on = try agent.systemPrompt(a, io, cwd, home, &.{skills[2].path});
+    try testing.expect(std.mem.indexOf(u8, on, "- lint (") == null and std.mem.indexOf(u8, on, "\nrun it\n") != null);
+    for ([_]struct { []const []const u8, bool }{ .{ &.{"write"}, false }, .{ &.{"read"}, true } }) |c|
+        try testing.expectEqual(c[1], std.mem.indexOf(u8, try agent.systemPromptFor(a, io, cwd, home, &.{}, .{ .tools = c[0] }), "\n## Skills\n") != null);
+}
+
+test "card: reading a skill says so, and which file it was" {
+    var arena = testArena();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = "/h/.agents/skills/zmk/SKILL.md";
+    try testing.expectEqualStrings("● Skill zmk (/h/.agents/skills/zmk/SKILL.md)\n", try card.call(a, .{}, null, .running, "read", .{ .what = path }));
+    try testing.expectEqualStrings("● Skill zmk (/h/.agents/skills/zmk/SKILL.md, line 2)\n", try card.call(a, .{}, null, .running, "read", .{ .what = path, .note = "line 2" }));
+    try testing.expectEqualStrings("● Edit " ++ path ++ "\n", try card.call(a, .{}, null, .running, "edit", .{ .what = path }));
 }
 
 test "mcp: discover, list, call round trip over stdio" {
@@ -2596,6 +2626,8 @@ test "mcp connectAll: a live server is connected, a dead one is skipped with a n
 // failing, and run() never returns with the agent thread live.
 
 const tui = @import("tui.zig");
+const skills_mod = @import("skills.zig");
+const card = @import("card.zig");
 
 /// The built harness, next to the MCP echo server (see build.zig).
 /// Missing is a failure, never a skip (see echoServerPath).
